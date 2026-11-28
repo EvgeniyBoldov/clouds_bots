@@ -44,15 +44,31 @@
   let templates = [];
   let integrations = [];
   let activeSection = 'botx';
+  let topologyRequest = 0;
+  const openLogs = new Set();
+  const jobStatuses = {
+    pending: 'В очереди', processing: 'Отправляется', polling: 'Отправляется',
+    completed: 'Принято BotX', failed: 'Ошибка доставки',
+  };
+  const eventKinds = {
+    accepted: 'Поручение принято', waiting_timer: 'Промежуточный ответ', running: 'Промежуточный ответ',
+    progress: 'Промежуточный ответ', question: 'Уточнение', waiting_input: 'Уточнение',
+    waiting_confirmation: 'Запрос подтверждения', final: 'Итог поручения',
+    completed: 'Итог поручения', failed: 'Ошибка поручения', cancelled: 'Поручение отменено',
+  };
 
   async function api(path, options = {}) {
-    const response = await fetch(path, {
-      credentials: 'include',
-      ...options,
-      headers: { 'Content-Type': 'application/json', ...options.headers },
-    });
+    const { headers, ...rest } = options;
+    const requestHeaders = { ...headers };
+    if (rest.body !== undefined) requestHeaders['Content-Type'] = 'application/json';
+    let response;
+    try {
+      response = await fetch(path, { credentials: 'include', ...rest, headers: requestHeaders });
+    } catch (_) {
+      throw new Error('Нет связи с сервером. Проверьте подключение.');
+    }
     if (response.status === 401 && path !== '/api/v1/admin/login') {
-      showLogin();
+      showLogin('Сессия завершена. Войдите снова.');
       throw new Error('Сессия завершена. Войдите снова.');
     }
     if (!response.ok) {
@@ -74,6 +90,8 @@
 
   function showLogin(message = '') {
     document.querySelector('dialog[open]')?.close();
+    botsList.replaceChildren();
+    document.getElementById('internal-bots-list').replaceChildren();
     integrationsList.replaceChildren();
     adminView.hidden = true;
     loginView.hidden = false;
@@ -123,29 +141,29 @@
     return empty;
   }
 
-  function connectionCheck(name, url, pending, success, configured = true) {
+  function connectionCheck(name, url, pending, success, configured = true, disabledTitle = 'Сначала сохраните адрес системы.') {
     const button = integrationButton('Проверить связь');
     button.setAttribute('aria-label', `Проверить связь с «${name}»`);
     button.disabled = !configured;
-    if (!configured) button.title = 'Сначала сохраните адрес системы.';
-    const notice = integrationText('p', '', 'notice botx-check-result');
-    notice.setAttribute('role', 'status');
-    notice.hidden = true;
+    if (!configured) button.title = disabledTitle;
+    const resultNotice = integrationText('p', '', 'notice botx-check-result');
+    resultNotice.setAttribute('role', 'status');
+    resultNotice.hidden = true;
     button.addEventListener('click', async () => {
       button.disabled = true;
-      notice.hidden = false;
-      notice.classList.remove('error');
-      notice.textContent = pending;
+      resultNotice.hidden = false;
+      resultNotice.classList.remove('error');
+      resultNotice.textContent = pending;
       try {
-        notice.textContent = success(await api(url, { method: 'POST' }));
+        resultNotice.textContent = success(await api(url, { method: 'POST' }));
       } catch (error) {
-        notice.classList.add('error');
-        notice.textContent = error.message;
+        resultNotice.classList.add('error');
+        resultNotice.textContent = error.message;
       } finally {
         button.disabled = false;
       }
     });
-    return { button, notice };
+    return { button, notice: resultNotice };
   }
 
   function renderBots() {
@@ -163,6 +181,8 @@
       const { button: check, notice: checkResult } = connectionCheck(
         bot.name, `/api/v1/admin/botx/${bot.bot_id}/check`, 'Проверяем доступ к CTS…',
         result => `CTS доступен. Доступных чатов: ${result.chat_count}.`,
+        bot.notification_ready,
+        'Сначала сохраните учётные данные BotX.',
       );
       const key = integrationButton('Установить ключ');
       key.id = `set-botx-key-${bot.bot_id}`;
@@ -200,7 +220,7 @@
     const fields = new FormData(form);
     const botxId = fields.get('botx_id');
     return {
-      name: fields.get('name').trim(),
+      name: (fields.get('name') || '').trim(),
       botx_id: botxId === 'unlinked' ? null : botxId,
       external_system_id: Number(fields.get('external_system_id')) || null,
       template_id: fields.get('template_id'),
@@ -254,13 +274,11 @@
         card.append(recordDetails('Команды', commandList));
       }
       const entries = integrationText('div', '', 'data-list');
-      entries.setAttribute('aria-live', 'polite');
       const details = recordDetails('Выданные доступы', entries);
       details.open = expanded.has(handler.id);
       const summary = details.firstElementChild;
       grantViews.set(handler.id, { details, summary, entries });
       card.append(details);
-      if (connection) card.append(deliveryLog(`/api/v1/admin/botx/${connection.bot_id}/logs`));
       list.append(card);
     }
     renderGrants();
@@ -464,7 +482,6 @@
   function deliveryLog(url) {
     const entries = document.createElement('div');
     entries.className = 'data-list';
-    entries.setAttribute('aria-live', 'polite');
     const refresh = integrationButton('Обновить журнал');
     const more = integrationButton('Показать ещё');
     more.hidden = true;
@@ -481,18 +498,11 @@
           entries.append(makeEmpty('Отправок пока нет', 'Здесь появятся ответы бота, события поручений и уведомления.'));
         }
         for (const entry of result.entries) {
-          const statuses = { pending: 'В очереди', processing: 'Отправляется', polling: 'Отправляется', completed: 'Принято BotX', failed: 'Ошибка доставки' };
-          const eventKinds = {
-            accepted: 'Поручение принято', waiting_timer: 'Промежуточный ответ', running: 'Промежуточный ответ',
-            progress: 'Промежуточный ответ', question: 'Уточнение', waiting_input: 'Уточнение',
-            waiting_confirmation: 'Запрос подтверждения', final: 'Итог поручения',
-            completed: 'Итог поручения', failed: 'Ошибка поручения', cancelled: 'Поручение отменено',
-          };
           const source = entry.kind === 'assignment_event'
             ? (eventKinds[entry.event_kind] || 'Ответ по поручению')
             : entry.kind === 'notification' ? 'Уведомление' : 'Ответ бота';
           const status = entry.status === 'completed' && ['message', 'summary'].includes(entry.kind)
-            ? 'Доставка подтверждена' : (statuses[entry.status] || entry.status);
+            ? 'Доставка подтверждена' : (jobStatuses[entry.status] || entry.status);
           const context = [formatDate(entry.delivered_at || entry.created_at), entry.bot_name];
           if (entry.token_prefix) context.push(`API-ключ ${entry.token_prefix}…`);
           const row = integrationText('div', '', 'data-row data-main');
@@ -520,7 +530,14 @@
     const actions = integrationText('div', '', 'form-actions');
     actions.append(refresh, more);
     const details = recordDetails('Журнал доставки', actions, entries);
-    details.addEventListener('toggle', () => { if (details.open) load(); });
+    details.dataset.logKey = url;
+    details.open = openLogs.has(url);
+    details.addEventListener('toggle', () => {
+      if (!details.isConnected) return;
+      if (details.open) { openLogs.add(url); load(); }
+      else openLogs.delete(url);
+    });
+    if (details.open) load();
     return details;
   }
 
@@ -555,7 +572,7 @@
       row.append(revoke);
       tokenList.append(row);
     }
-    const issue = integrationButton('Выпустить API-ключ для уведомлений');
+    const issue = integrationButton('Выпустить API-ключ');
     issue.id = `issue-token-${integration.id}`;
     issue.setAttribute('aria-haspopup', 'dialog');
     issue.addEventListener('click', () => openTokenDialog(integration));
@@ -596,13 +613,19 @@
   }
 
   async function loadTopology() {
-    [bots, internalBots, templates, integrations] = await Promise.all([
+    const requestId = ++topologyRequest;
+    const [nextBots, nextInternalBots, nextTemplates, nextIntegrations] = await Promise.all([
       api('/api/v1/admin/botx'),
       api('/api/v1/admin/internal-bots'),
       api('/api/v1/admin/bot-templates'),
       api(integrationsUrl),
     ]);
-    if (adminView.hidden) return;
+    // A slower earlier request must never overwrite a newer snapshot.
+    if (requestId !== topologyRequest || adminView.hidden) return;
+    bots = nextBots;
+    internalBots = nextInternalBots;
+    templates = nextTemplates;
+    integrations = nextIntegrations;
     const templateSelect = document.getElementById('bot-template');
     fillTemplates(templateSelect, templateSelect.value || 'echo');
     renderBots();
@@ -913,14 +936,21 @@
   function addRouteFields(route = null) {
     const row = document.createElement('div');
     row.className = 'route-fields';
-    row.innerHTML = `
-      <label class="field-label">Подключение BotX<select required></select></label>
-      <button class="remove-button" type="button">Убрать маршрут</button>`;
-    const select = row.querySelector('select');
+    const label = document.createElement('label');
+    label.className = 'field-label';
+    label.append('Подключение BotX');
+    const select = document.createElement('select');
+    select.required = true;
+    label.append(select);
+    const remove = document.createElement('button');
+    remove.className = 'remove-button';
+    remove.type = 'button';
+    remove.textContent = 'Убрать маршрут';
+    row.append(label, remove);
     select.add(new Option(bots.length ? 'Выберите BotX' : 'Сначала подключите BotX', ''));
     for (const bot of bots) select.add(new Option(bot.name, bot.bot_id));
     select.value = route?.bot_id || '';
-    row.querySelector('button').addEventListener('click', () => {
+    remove.addEventListener('click', () => {
       const next = row.nextElementSibling || row.previousElementSibling;
       row.remove();
       updateAddRouteButton();
@@ -944,9 +974,9 @@
     }
     const fields = new FormData(form);
     return {
-      name: fields.get('name'),
+      name: (fields.get('name') || '').trim(),
       description: fields.get('description'),
-      outbound_url: fields.get('outbound_url').trim() || null,
+      outbound_url: (fields.get('outbound_url') || '').trim() || null,
       routes,
     };
   }
@@ -957,6 +987,9 @@
   const confirmTokenButton = document.getElementById('confirm-issue-token');
   const copyTokenButton = document.getElementById('copy-issued-token');
   const tokenMessage = document.getElementById('token-dialog-message');
+  const tokenPurpose = document.getElementById('token-purpose');
+  const tokenBot = document.getElementById('token-bot');
+  const tokenBotField = document.getElementById('token-bot-field');
   let tokenTarget;
 
   function showTokenMessage(message, error = false) {
@@ -965,10 +998,22 @@
     tokenMessage.hidden = !message;
   }
 
+  function updateTokenScope() {
+    const assignment = tokenPurpose.value === 'assignment_events';
+    tokenBotField.hidden = assignment;
+    tokenBot.disabled = assignment;
+  }
+
   function openTokenDialog(system) {
     if (confirmTokenButton.disabled) return;
     tokenTarget = system;
     document.getElementById('token-system-name').textContent = system.name;
+    tokenPurpose.value = 'notification';
+    tokenPurpose.disabled = false;
+    tokenBot.replaceChildren(new Option('Все маршруты системы', ''));
+    for (const route of system.routes) tokenBot.add(new Option(route.bot_name, route.bot_id));
+    tokenBot.value = '';
+    updateTokenScope();
     issuedToken.value = '';
     tokenResult.hidden = copyTokenButton.hidden = true;
     confirmTokenButton.hidden = false;
@@ -976,6 +1021,7 @@
     showTokenMessage('');
     tokenDialog.showModal();
   }
+  tokenPurpose.addEventListener('change', updateTokenScope);
 
   closeTokenButton.addEventListener('click', () => tokenDialog.close());
   tokenDialog.addEventListener('cancel', event => {
@@ -993,10 +1039,19 @@
     confirmTokenButton.disabled = closeTokenButton.disabled = true;
     showTokenMessage('');
     try {
-      const result = await api(`${integrationsUrl}/${system.id}/tokens`, { method: 'POST' });
+      const scope = tokenPurpose.value === 'assignment_events'
+        ? { purpose: 'assignment_events' }
+        : { purpose: 'notification', bot_id: tokenBot.value || null };
+      const result = await api(`${integrationsUrl}/${system.id}/tokens`, {
+        method: 'POST',
+        body: JSON.stringify(scope),
+      });
       if (tokenDialog.open && tokenTarget === system) {
         issuedToken.value = result.token;
         tokenResult.hidden = copyTokenButton.hidden = false;
+        // The scope is now fixed for the issued key, so the controls must not suggest otherwise.
+        tokenPurpose.disabled = true;
+        tokenBot.disabled = true;
         confirmTokenButton.hidden = true;
         closeTokenButton.textContent = 'Готово';
         issuedToken.focus();
@@ -1060,10 +1115,10 @@
     const grant = {
       internal_bot_id: botId,
       identity_type: fields.get('identity_type'),
-      identity: fields.get('identity').trim(),
+      identity: (fields.get('identity') || '').trim(),
       permission: 'use',
     };
-    if (grant.identity_type === 'ad') grant.ad_domain = fields.get('ad_domain').trim();
+    if (grant.identity_type === 'ad') grant.ad_domain = (fields.get('ad_domain') || '').trim();
     await api('/api/v1/admin/grants', { method: 'POST', body: JSON.stringify(grant) });
     const view = grantViews.get(botId);
     if (view) view.details.open = true;
@@ -1072,12 +1127,13 @@
   document.getElementById('grant-identity-type').addEventListener('change', updateIdentityFields);
   document.getElementById('refresh-button').addEventListener('click', loadAll);
   document.getElementById('logout-button').addEventListener('click', async event => {
-    event.currentTarget.disabled = true;
+    const button = event.currentTarget;
+    button.disabled = true;
     try { await api('/api/v1/admin/logout', { method: 'POST' }); }
     catch (_) { /* credentials still leave the page even if the session expired */ }
     showLogin('');
     document.getElementById('admin-token').focus();
-    event.currentTarget.disabled = false;
+    button.disabled = false;
   });
 
   updateIdentityFields();

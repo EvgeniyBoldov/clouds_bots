@@ -65,7 +65,7 @@
                     <button type="button" class="button button-quiet help-icon" data-help-section="botx" aria-label="Справка по подключениям BotX" aria-haspopup="dialog" title="Справка">?</button>
                   </div>
                 </div>
-                <div id="bots-list" class="data-list" aria-live="polite"></div>
+                <div id="bots-list" class="data-list"></div>
               </section>
             </section>
 
@@ -84,7 +84,7 @@
                   <div><h2 id="integrations-heading">Внешние системы</h2><p>Настройте уведомления в BotX и запросы внутренних ботов к внешним API.</p></div>
                   <button type="button" class="button button-quiet help-icon" data-help-section="integrations" aria-label="Справка по внешним системам" aria-haspopup="dialog" title="Справка">?</button>
                 </div>
-                <div id="integrations-list" class="data-list" aria-live="polite"></div>
+                <div id="integrations-list" class="data-list"></div>
               </section>
             </section>
           </div>
@@ -95,7 +95,7 @@
         <form id="bot-form" class="bot-form">
           <div class="form-field">
             <label class="field-label" for="bot-id">Bot ID</label>
-            <input autofocus id="bot-id" name="bot_id" placeholder="UUID бота" autocomplete="off" required>
+            <input id="bot-id" name="bot_id" placeholder="UUID бота" autocomplete="off" required>
           </div>
           <div class="form-field">
             <label class="field-label" for="bot-cts-url">CTS URL</label>
@@ -121,7 +121,7 @@
         <form class="bot-form">
           <div class="form-field">
             <label class="field-label" for="botx-new-key">Секретный ключ BotX</label>
-            <input autofocus id="botx-new-key" name="secret_key" type="password" maxlength="4096" autocomplete="new-password" required>
+            <input id="botx-new-key" name="secret_key" type="password" maxlength="4096" autocomplete="new-password" required>
           </div>
           <p class="create-error" role="alert" hidden></p>
           <div class="form-actions modal-actions">
@@ -135,7 +135,7 @@
         <form id="internal-bot-form" class="bot-form">
           <div class="form-field">
             <label class="field-label" for="internal-name">Название</label>
-            <input autofocus id="internal-name" name="name" maxlength="200" required>
+            <input id="internal-name" name="name" maxlength="200" required>
           </div>
           <div class="form-field">
             <label class="field-label" for="bot-template">Тип бота</label>
@@ -165,7 +165,7 @@
         <form id="integration-form" class="bot-form">
           <div class="form-field">
             <label class="field-label" for="integration-name">Система</label>
-            <input autofocus id="integration-name" name="name" maxlength="200" required>
+            <input id="integration-name" name="name" maxlength="200" required>
           </div>
           <div class="form-field form-field-wide">
             <label class="field-label" for="integration-description">Назначение</label>
@@ -233,11 +233,23 @@
       <dialog id="token-dialog" class="panel create-dialog" aria-labelledby="token-dialog-heading">
         <div class="panel-heading">
           <div>
-            <h2 id="token-dialog-heading">Выпустить API-ключ для уведомлений</h2>
+            <h2 id="token-dialog-heading">Выпустить API-ключ</h2>
             <p id="token-system-name"></p>
           </div>
         </div>
         <p class="field-help">Передавайте API-ключ в заголовке <code>X-API-Key</code>. Полное значение ключа можно скопировать сразу после выпуска.</p>
+        <div class="form-field">
+          <label class="field-label" for="token-purpose">Назначение</label>
+          <select id="token-purpose">
+            <option value="notification">Уведомления и сообщения</option>
+            <option value="assignment_events">События поручений (Копатыч)</option>
+          </select>
+        </div>
+        <div class="form-field" id="token-bot-field">
+          <label class="field-label" for="token-bot">Ограничить маршрутом BotX</label>
+          <select id="token-bot"></select>
+          <p class="field-help">Без ограничения ключ работает со всеми маршрутами системы.</p>
+        </div>
         <div id="issued-token-result" class="form-field" hidden>
           <label class="field-label" for="issued-token">API-ключ</label>
           <input id="issued-token" class="mono" readonly autocomplete="off">
