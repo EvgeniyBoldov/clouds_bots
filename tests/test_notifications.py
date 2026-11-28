@@ -355,3 +355,64 @@ async def test_personal_notifications_reuse_inbound_chat_until_cts_removes_it(mo
             assert records[chat_id].user_huid == records[new_chat_id].user_huid == user_huid
     finally:
         await engine.dispose()
+
+
+async def test_api_keys_are_scoped_to_their_purpose_and_route(monkeypatch, tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'tokens.db'}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(main, "Session", sessions)
+    monkeypatch.setattr(main.settings, "admin_token", "admin-secret")
+    admin = {"X-Admin-Token": "admin-secret"}
+    bot_id, other_bot_id, chat_id = uuid4(), uuid4(), uuid4()
+
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with sessions.begin() as session:
+            session.add_all([
+                Bot(id=bot_id, name="route", cts_url="https://cts.test", secret_key="bot-secret"),
+                Bot(id=other_bot_id, name="other", cts_url="https://cts.test", secret_key="bot-secret"),
+                NotificationIntegration(name="System", description=""),
+            ])
+            await session.flush()
+            system = await session.scalar(select(NotificationIntegration))
+            session.add(NotificationRoute(integration_id=system.id, bot_id=bot_id, chat_ids=[]))
+            system_id = system.id
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+            issue_url = f"/api/v1/admin/notification-integrations/{system_id}/tokens"
+
+            # Assignment event keys belong to the whole system and cannot be limited to one route.
+            rejected = await client.post(
+                issue_url, headers=admin, json={"purpose": "assignment_events", "bot_id": str(bot_id)},
+            )
+            assert rejected.status_code == 422, rejected.text
+            # A route that was never configured for the system cannot be used as a scope either.
+            assert (await client.post(
+                issue_url, headers=admin, json={"purpose": "notification", "bot_id": str(other_bot_id)},
+            )).status_code == 404
+
+            scoped = (await client.post(issue_url, headers=admin, json={"bot_id": str(bot_id)})).json()
+            system_wide = (await client.post(issue_url, headers=admin, json={})).json()
+            listed = (await client.get("/api/v1/admin/notification-integrations", headers=admin)).json()
+            stored = {token["id"]: token for token in listed[0]["tokens"]}
+            assert stored[scoped["id"]]["purpose"] == "notification"
+            assert stored[scoped["id"]]["bot_id"] == str(bot_id)
+            assert stored[system_wide["id"]]["bot_id"] is None
+
+            payload = {"chat_id": str(chat_id), "text": "Deploy finished"}
+            # A route-scoped key cannot send through another BotX connection.
+            forbidden = await client.post(
+                "/api/v1/notifications", headers={"X-API-Key": scoped["token"]},
+                json=payload | {"bot_id": str(other_bot_id)},
+            )
+            assert forbidden.status_code == 403
+            assert (await client.post(
+                "/api/v1/notifications", headers={"X-API-Key": scoped["token"]}, json=payload,
+            )).status_code == 202
+            assert (await client.post(
+                "/api/v1/notifications", headers={"X-API-Key": system_wide["token"]},
+                json=payload | {"bot_id": str(other_bot_id)},
+            )).status_code == 403
+    finally:
+        await engine.dispose()

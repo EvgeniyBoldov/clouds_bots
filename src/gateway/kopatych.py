@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import httpx
@@ -141,7 +141,7 @@ def _portal(system: ExternalSystem, bot_id: UUID, sender_id: str, *, stored_url:
         if token is None or system.url.rstrip("/") != stored_url.rstrip("/"):
             return None
         return PortalClient(replace(system, auth_type="bearer", _token=token.get_secret_value()), legacy=True)
-    if system.auth_type != "bearer" or not system._token:
+    if system.auth_type != "bearer" or not system.token:
         return None
     client = PortalClient(system)
     return client if stored_url is None or stored_url == str(client.base_url) else None
@@ -516,7 +516,14 @@ async def _start_poll_delivery(session_factory, run: KopatychRun, event: PortalE
                 Job.bot_id == run.bot_id,
                 Job.payload["request_id"].as_string() == str(run.request_id),
                 Job.payload["event_id"].as_string() == str(event.event_id),
-            ))).one()
+            ))).first()
+            if job is None:
+                # A previous crash may have saved the event without its job.
+                job = Job(
+                    bot_id=run.bot_id, chat_id=run.chat_id,
+                    payload=_assignment_job_payload(run, event.event_id, event.kind, body),
+                )
+                session.add(job)
         # The poller owns these deliveries, including retries after a restart.
         job.status = "polling"
         job.attempts = (job.attempts or 0) + 1
@@ -562,11 +569,14 @@ async def _poll_run(session_factory, bot_client, request_id: UUID) -> None:
             except Exception as exc:
                 async with session_factory.begin() as session:
                     job = await session.get(Job, job_id)
-                    job.status = "failed"
-                    job.payload = {**job.payload, "delivery_error": "timeout" if isinstance(exc, TimeoutError) else "send_failed"}
+                    if job is not None:
+                        job.status = "failed"
+                        job.payload = {**job.payload, "delivery_error": "timeout" if isinstance(exc, TimeoutError) else "send_failed"}
                 raise
         async with session_factory.begin() as session:
             current = await session.get(KopatychRun, request_id)
+            if current is None:
+                return
             current.cursor = event.sequence
             current.status = "queued" if event.kind == "accepted" else event.kind
             current.pause_id = pause_id
@@ -577,13 +587,15 @@ async def _poll_run(session_factory, bot_client, request_id: UUID) -> None:
                 current.last_message_id = message_id
                 current.pending_ack_id = event.event_id
                 saved = await session.get(AssignmentEvent, (request_id, event.event_id))
-                saved.delivered_message_id = message_id
+                if saved is not None:
+                    saved.delivered_message_id = message_id
                 job = await session.get(Job, job_id)
-                job.status = "completed"
-                job.payload = {
-                    **job.payload, "delivered_at": datetime.now(timezone.utc).isoformat(),
-                    "delivered_message_id": str(message_id),
-                }
+                if job is not None:
+                    job.status = "completed"
+                    job.payload = {
+                        **job.payload, "delivered_at": datetime.now(UTC).isoformat(),
+                        "delivered_message_id": str(message_id),
+                    }
         if message_id:
             await client.ack(run_id, event.event_id, message_id)
             async with session_factory.begin() as session:
@@ -600,20 +612,20 @@ async def poll_portal_runs(session_factory, bot_client) -> None:
                 ready = (await session.scalars(select(KopatychRun).where(
                     KopatychRun.delivery_mode == "poll", KopatychRun.run_id.is_not(None),
                     or_(KopatychRun.terminal.is_(False), KopatychRun.pending_ack_id.is_not(None)),
-                    KopatychRun.poll_after <= datetime.now(timezone.utc),
+                    KopatychRun.poll_after <= datetime.now(UTC),
                 ).order_by(KopatychRun.poll_after).limit(10))).all()
                 for run in ready:
-                    run.poll_after = datetime.now(timezone.utc) + timedelta(seconds=5)
+                    run.poll_after = datetime.now(UTC) + timedelta(seconds=5)
                 request_ids = [run.request_id for run in ready]
             for request_id in request_ids:
                 try:
                     await _poll_run(session_factory, bot_client, request_id)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - any failure must be recorded, not crash the loop
                     logger.warning("Kopatych event delivery failed for request %s (%s)", request_id, type(exc).__name__)
                     async with session_factory.begin() as session:
                         row = await session.get(KopatychRun, request_id)
                         if row is not None:
-                            row.poll_after = datetime.now(timezone.utc) + timedelta(seconds=30)
+                            row.poll_after = datetime.now(UTC) + timedelta(seconds=30)
         except Exception:
             logger.exception("Kopatych poll failed")
         await asyncio.sleep(settings.worker_poll_seconds)

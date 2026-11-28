@@ -1,16 +1,16 @@
 """pybotx BotX ingress with a database-refreshed local credential snapshot."""
-from threading import RLock
 import uuid
 from collections.abc import Iterator
+from threading import RLock
 from urllib.parse import urlsplit
 
 from pybotx import (
     Bot,
+    BotAccountKey,
+    BotAccountProvider,
     BotAccountWithSecret,
     HandlerCollector,
     IncomingMessage,
-    BotAccountKey,
-    BotAccountProvider,
     UnknownBotAccountError,
 )
 from pybotx.bot.exceptions import AmbiguousBotAccountError
@@ -112,7 +112,8 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
     is_group = not personal
     user_huid = _identifier(message.sender.huid) if personal else None
     from .main import Session
-    from .models import Bot as BotRecord, InternalBot, Message, InboundEvent, Job, UserGrant
+    from .models import Bot as BotRecord
+    from .models import InboundEvent, InternalBot, Job, Message, UserGrant
     async with Session() as session:
         bot_record = await session.get(BotRecord, bot_id)
         if bot_record is None or not bot_record.enabled:
@@ -120,6 +121,7 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
         internal_bot = await session.scalar(select(InternalBot).where(InternalBot.botx_id == bot_id))
         if internal_bot is None or (is_group and not internal_bot.groups_enabled):
             return
+        can_dispatch = True
         if not is_group or internal_bot.template_id == "kopatych":
             grant_id = await session.scalar(
                 select(UserGrant.id)
@@ -130,7 +132,8 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
                 )
                 .limit(1)
             )
-            if grant_id is None:
+            can_dispatch = grant_id is not None
+            if personal and not can_dispatch:
                 return
         await lock_chat(session, bot_id, user_huid or chat_id)
         prior = await session.scalar(select(InboundEvent).where(InboundEvent.bot_id == bot_id, InboundEvent.message_id == message_id))
@@ -138,6 +141,8 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
             return
         chat = await record_chat(session, bot_id, chat_id, chat_type, user_huid=user_huid)
         keep_history = chat.history_enabled and (not is_group or internal_bot.group_history_enabled)
+        if not keep_history and not can_dispatch:
+            return
         session.add(InboundEvent(bot_id=bot_id, message_id=message_id, chat_id=chat_id,
                                  payload={"sender_id": user_id, "chat_type": chat_type,
                                           "is_group": is_group, "is_mentioned": is_mentioned,
@@ -147,6 +152,9 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
                                 sender_id=user_id, direction="incoming", body=body,
                                 metadata_json={"chat_type": chat_type, "is_mentioned": is_mentioned,
                                                "is_reply_to_bot": is_reply_to_bot}))
+        if not can_dispatch:
+            await session.commit()
+            return
         command = body.split(maxsplit=1)[0].lower() if body.startswith("/") else ""
         session.add(Job(bot_id=bot_id, chat_id=chat_id, payload={"kind": "message", "text": body,
                     "internal_bot_id": str(internal_bot.id),

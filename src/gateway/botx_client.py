@@ -6,7 +6,8 @@ behaviour of the proven standalone reference client:
 * HS256 token minted per request: ``iss`` = bot id, ``aud`` = CTS host,
   ``iat``/``nbf`` = now, ``exp`` = now + 60, ``jti`` and ``version`` = 2;
 * ``Content-Type``/``Accept: application/json`` headers;
-* ``verify=False`` and a 30 second timeout;
+* TLS verification controlled by ``GATEWAY_BOTX_VERIFY_TLS`` (off by default for
+  CTS servers with internal CAs) and a 30 second timeout;
 * CTS base URL always keeps a trailing slash.
 
 Every request, response and failure is logged through the ``gateway.botx_client``
@@ -21,6 +22,8 @@ from urllib.parse import urlsplit
 
 import httpx
 import jwt
+
+from .config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +75,7 @@ class BotXClient:
         cts_url: str,
         secret_key: str,
         timeout: float = REQUEST_TIMEOUT_SECONDS,
-        verify: bool = False,
+        verify: bool | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.bot_id = bot_id
@@ -82,7 +85,7 @@ class BotXClient:
         self._client = httpx.AsyncClient(
             base_url=self._base_url,
             timeout=timeout,
-            verify=verify,
+            verify=settings.botx_verify_tls if verify is None else verify,
             headers={"Content-Type": "application/json", "Accept": "application/json"},
             transport=transport,
         )
@@ -239,15 +242,37 @@ class BotXClient:
         except (TypeError, ValueError) as exc:
             raise BotXResponseError("BotX chats/create result is missing a usable chat_id") from exc
 
-    async def send_notification(self, chat_id: uuid.UUID, text: str) -> dict:
+    async def send_notification(
+        self, chat_id: uuid.UUID, text: str, *, mention_huid: uuid.UUID | None = None,
+    ) -> dict:
         """POST /api/v4/botx/notifications/direct — returns the delivery result."""
+        notification = {"body": text}
+        if mention_huid is not None:
+            path = "api/v3/botx/users/by_huid"
+            user_payload = await self._request(
+                "GET", path, params={"user_huid": str(mention_huid)}, not_found_ok=True,
+            )
+            user = self._user_record(self._result(user_payload, path), path) if user_payload is not None else None
+            name = user.get("name") if user else None
+            mention_id = str(uuid.uuid5(mention_huid, "botx-user-mention"))
+            notification = {
+                "body": f"@{{mention:{mention_id}}} {text}",
+                "mentions": [{
+                    "mention_id": mention_id,
+                    "mention_type": "user",
+                    "mention_data": {
+                        "user_huid": str(mention_huid),
+                        "name": name if isinstance(name, str) and name.strip() else "Пользователь",
+                    },
+                }],
+            }
         result = self._result(
             await self._request(
                 "POST",
                 "api/v4/botx/notifications/direct",
                 json_body={
                     "group_chat_id": str(chat_id),
-                    "notification": {"body": text},
+                    "notification": notification,
                 },
             ),
             "notifications/direct",

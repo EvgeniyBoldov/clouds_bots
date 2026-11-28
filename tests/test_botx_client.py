@@ -1,7 +1,7 @@
 """Unit tests for the in-house BotX client against a mocked eXpress (CTS) server."""
 import json
 import re
-from uuid import uuid4
+from uuid import uuid4, uuid5
 
 import httpx
 import jwt
@@ -176,6 +176,43 @@ async def test_send_notification_posts_the_reference_body():
         "group_chat_id": str(chat_id),
         "notification": {"body": "Deploy finished\n"},
     }
+
+
+async def test_group_notification_mentions_the_author_with_the_name_resolved_on_cts():
+    chat_id, huid = uuid4(), uuid4()
+    cts = CTS(json_body={"result": {"user_huid": str(huid), "name": "Иван"}})
+    async with make_client(cts) as client:
+        await client.send_notification(chat_id, "Готово", mention_huid=huid)
+    lookup, send = cts.requests
+    assert lookup.url.path == "/api/v3/botx/users/by_huid" and dict(lookup.url.params) == {"user_huid": str(huid)}
+    mention_id = str(uuid5(huid, "botx-user-mention"))
+    assert json.loads(send.content) == {
+        "group_chat_id": str(chat_id),
+        "notification": {
+            "body": f"@{{mention:{mention_id}}} Готово",
+            "mentions": [{
+                "mention_id": mention_id, "mention_type": "user",
+                "mention_data": {"user_huid": str(huid), "name": "Иван"},
+            }],
+        },
+    }
+
+
+async def test_group_notification_falls_back_to_a_generic_name_for_unknown_users():
+    chat_id, huid = uuid4(), uuid4()
+    requests: list[httpx.Request] = []
+
+    def cts(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/api/v3/botx/users/by_huid":
+            return httpx.Response(404, json={"error": "user not found"})
+        return httpx.Response(200, json={"result": {"notification_group_id": str(uuid4())}})
+
+    async with make_client(cts) as client:
+        await client.send_notification(chat_id, "Готово", mention_huid=huid)
+    assert len(requests) == 2
+    mention = json.loads(requests[1].content)["notification"]["mentions"][0]
+    assert mention["mention_data"] == {"user_huid": str(huid), "name": "Пользователь"}
 
 
 @pytest.mark.parametrize("status_code", [401, 404, 500])

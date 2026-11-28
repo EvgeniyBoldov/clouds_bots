@@ -1,8 +1,8 @@
 import asyncio
+from uuid import UUID
+
 import pytest
 from fastapi import HTTPException
-
-from uuid import UUID
 
 from gateway.integrations import HandlerRequest, HandlerResult
 from gateway.kopatych import KopatychBot
@@ -96,7 +96,7 @@ def test_registered_template_is_explicit_and_catalog_visible():
 
 
 def test_worker_dispatch_uses_selected_template_and_explicit_summary_compatibility(monkeypatch):
-    import gateway.main as main
+    from gateway import main
 
     record = main.Bot(
         id=UUID("123e4567-e89b-12d3-a456-426655440000"),
@@ -153,7 +153,7 @@ def test_worker_dispatch_uses_selected_template_and_explicit_summary_compatibili
 
 
 def test_template_routes_validate_and_update_binding(monkeypatch):
-    import gateway.main as main
+    from gateway import main
 
     catalog = asyncio.run(main.list_bot_templates())
     assert any(item["id"] == "echo" and {"name", "description"} <= item["commands"][0].keys() for item in catalog)
@@ -219,8 +219,9 @@ def test_template_routes_validate_and_update_binding(monkeypatch):
 
 
 def test_create_bot_persists_selected_template_and_updates_runtime_provider(monkeypatch):
-    import gateway.main as main
     from pybotx import BotAccountKey
+
+    from gateway import main
 
     bot_id = UUID("123e4567-e89b-12d3-a456-426655440010")
     record = main.Bot(

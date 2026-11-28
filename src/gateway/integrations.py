@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
-import httpx
 
+import httpx
 
 ExternalAuthType = Literal["none", "bearer", "api_key", "token", "basic"]
 
@@ -13,6 +13,11 @@ class ExternalSystem:
     url: str
     auth_type: ExternalAuthType
     _token: str | None = field(repr=False)
+
+    @property
+    def token(self) -> str | None:
+        """Read-only accessor so callers do not reach into the private field."""
+        return self._token
 
     async def request(
         self,

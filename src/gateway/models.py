@@ -1,9 +1,21 @@
+import uuid
 from datetime import datetime
-from sqlalchemy import String, Boolean, DateTime, ForeignKey, ForeignKeyConstraint, Text, UniqueConstraint, Index, Integer, text
+
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.sql import func
-import uuid
 
 
 class Base(DeclarativeBase): pass

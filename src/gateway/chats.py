@@ -1,7 +1,7 @@
 """Local BotX chat addresses and their availability on CTS."""
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import or_, select, text, update
@@ -45,7 +45,7 @@ async def record_chat(
     chat.chat_type = chat_type
     chat.user_huid = user_huid
     chat.available = True
-    chat.seen_at = datetime.now(timezone.utc)
+    chat.seen_at = datetime.now(UTC)
     await session.flush()
     return chat
 
@@ -64,7 +64,7 @@ async def personal_chat_for_user(session, bot: Bot, user_huid: UUID) -> UUID:
 
 
 async def reconcile_chats(session_factory, bot: Bot) -> None:
-    checked_at = datetime.now(timezone.utc)
+    checked_at = datetime.now(UTC)
     async with BotXClient(bot_id=bot.id, cts_url=bot.cts_url, secret_key=bot.secret_key) as client:
         remote = await client.list_chats()
     try:

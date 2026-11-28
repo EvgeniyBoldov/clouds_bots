@@ -11,10 +11,17 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
-from gateway import main
-from gateway import kopatych
+from gateway import kopatych, main
 from gateway.kopatych import _poll_run
-from gateway.models import AssignmentEvent, Base, Bot, InternalBot, Job, KopatychRun, NotificationIntegration
+from gateway.models import (
+    AssignmentEvent,
+    Base,
+    Bot,
+    InternalBot,
+    Job,
+    KopatychRun,
+    NotificationIntegration,
+)
 
 
 @compiles(JSONB, "sqlite")

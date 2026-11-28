@@ -6,9 +6,10 @@ requests can select an id, but cannot import or instantiate arbitrary classes.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import re
-from typing import Callable, TypeVar
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TypeVar
 
 from .integrations import HandlerRequest, HandlerResult
 
@@ -32,7 +33,7 @@ def command(name: str, description: str = "") -> Callable:
         raise ValueError("Bot template command must be a slash name such as '/ping'")
 
     def decorate(method: Callable) -> Callable:
-        setattr(method, "__gateway_command__", CommandInfo(normalized, description.strip()))
+        method.__gateway_command__ = CommandInfo(normalized, description.strip())
         return method
 
     return decorate

@@ -11,7 +11,15 @@ from sqlalchemy.ext.compiler import compiles
 
 from gateway import integrations, main, templates
 from gateway.models import (
-    Base, Bot, Chat, InternalBot, Job, NotificationIntegration, NotificationRoute, NotificationToken, UserGrant,
+    Base,
+    Bot,
+    Chat,
+    InternalBot,
+    Job,
+    NotificationIntegration,
+    NotificationRoute,
+    NotificationToken,
+    UserGrant,
 )
 from gateway.templates import BaseBot, command, register_template
 

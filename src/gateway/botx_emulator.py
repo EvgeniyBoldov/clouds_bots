@@ -1,24 +1,24 @@
 """Local CTS emulator for exercising the gateway's BotX message flow."""
 import argparse
-from datetime import datetime, timezone
-from fcntl import LOCK_EX, flock
 import json
 import logging
 import os
-from pathlib import Path
-from secrets import token_urlsafe
 import sys
 import time
+from datetime import UTC, datetime
+from fcntl import LOCK_EX, flock
+from pathlib import Path
+from secrets import token_urlsafe
 from typing import Literal
 from uuid import UUID, uuid4
 
 import httpx
 import jwt
-from fastapi import BackgroundTasks, FastAPI, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
 from pybotx.auth import build_botx_jwt_v2
 from pybotx.constants import BOT_API_VERSION
+from pydantic import BaseModel, Field
 
 logger = logging.getLogger("uvicorn.error")
 app = FastAPI(title="BotX emulator")
@@ -58,17 +58,19 @@ def botx_token(bot_id: UUID) -> str:
 
 
 def request_bot(request: Request) -> UUID:
-    """Read the bot ID for routing emulator fixtures without verifying the JWT."""
+    """Verify the BotX JWT signature and audience, then return the issuing bot ID."""
+    token = request.headers.get("authorization", "").removeprefix("Bearer ")
     try:
-        token = request.headers.get("authorization", "").removeprefix("Bearer ")
-        claims = jwt.decode(token, options={"verify_signature": False})
+        # BotX tokens carry the CTS host as audience; checking it rejects tokens
+        # minted for another CTS even when the secret key is shared.
+        claims = jwt.decode(token, signing_key(), algorithms=["HS256"], audience=CTS_HOST)
         return UUID(str(claims["iss"]))
-    except (jwt.InvalidTokenError, KeyError, ValueError, TypeError):
-        return BOT_ID
+    except (jwt.InvalidTokenError, KeyError, ValueError, TypeError) as exc:
+        raise HTTPException(401, "Invalid or missing bot token") from exc
 
 
 def chat_record(chat_id: UUID, chat_type: str, members: list[str], name: str) -> dict:
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     return {
         "group_chat_id": str(chat_id), "chat_type": chat_type, "name": name,
         "members": members, "inserted_at": now, "updated_at": now, "shared_history": False,
