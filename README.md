@@ -9,7 +9,9 @@ cp .env.example .env
 docker compose up --build
 ```
 
-Open `/` for the admin page and sign in with `GATEWAY_ADMIN_TOKEN`. The admin page uses a 12-hour HttpOnly session cookie. Set `GATEWAY_ADMIN_COOKIE_SECURE=true` when HTTPS terminates before this service so browsers send the cookie only over HTTPS; it defaults to `false` for the included HTTP Compose setup. Existing API integrations can continue using `X-Admin-Token`. Health endpoints are `/health/` and `/health/ready`.
+Open `/` for the admin page and sign in with `GATEWAY_ADMIN_TOKEN`. The token has no default: while it is empty the admin API stays disabled, so set a long random secret before starting the service. The admin page uses a 12-hour HttpOnly session cookie. Set `GATEWAY_ADMIN_COOKIE_SECURE=true` when HTTPS terminates before this service so browsers send the cookie only over HTTPS; it defaults to `false` for the included HTTP Compose setup. Existing API integrations can continue using `X-Admin-Token`. Health endpoints are `/health/` and `/health/ready`.
+
+The Compose stack binds the admin UI to `127.0.0.1` by default (`GATEWAY_BIND_ADDRESS`, `GATEWAY_HTTP_PORT`). Put it behind a TLS reverse proxy before exposing it to a network. `GATEWAY_BOTX_VERIFY_TLS=true` enables certificate verification for CTS calls; it defaults to `false` because eXpress servers often use an internal CA that is absent from the container trust store, and the gateway logs a warning at startup while verification is off. `GET /metrics` returns the Prometheus gauge `gateway_pending_jobs` and requires the same admin credentials.
 
 `GATEWAY_BOT_ACCOUNTS_JSON` is supported only as a legacy startup import. Add new bot accounts from the admin page with the `bot_id`, `cts_url`, `secret_key`, and name issued when the bot is registered in the eXpress admin console.
 
@@ -32,9 +34,15 @@ The first command starts the emulator and registers **BotX Emulator**, an Echo b
 
 The emulator listens at `http://botx-emulator:8085` inside Compose. Its `POST /simulate/message` endpoint accepts JSON with the same fields as the Make target, using lowercase names and `text` for the message. It signs calls to the gateway with the emulator's key and logs message payloads, responses, and delivery callbacks to Docker. The named volume preserves the signing key. Added test chats are held in memory.
 
+The image runs as an unprivileged user. If the emulator volume was created by an older image that ran as root, hand it over once:
+
+```sh
+docker compose --profile botx-emulator run --rm --user root --no-deps botx-emulator chown -R 10001:10001 /var/lib/botx-emulator
+```
+
 ## Send messages and notifications
 
-In **Внешние системы**, register the sender and add a route through the BotX connection it should use. To issue an API key scoped to that route, call `POST /api/v1/admin/notification-integrations/{id}/tokens` with the admin credentials and JSON `{"bot_id":"<BotX UUID>","purpose":"notification"}`. Store the API key returned in the `token` field in the sending service. System-wide API keys work with any configured route when the sender supplies `bot_id`.
+In **Внешние системы**, register the sender and add a route through the BotX connection it should use. To issue an API key, press **Выпустить API-ключ**, choose the purpose (**Уведомления и сообщения** or **События поручений**) and optionally limit it to one BotX route; the full key is shown once. The same call over the API is `POST /api/v1/admin/notification-integrations/{id}/tokens` with the admin credentials and JSON `{"bot_id":"<BotX UUID>","purpose":"notification"}` (omit `bot_id` for a system-wide key). Store the API key returned in the `token` field in the sending service. System-wide API keys work with any configured route when the sender supplies `bot_id`.
 
 Existing callers can still use the environment-wide `GATEWAY_NOTIFICATION_TOKEN`, `X-Admin-Token` or an admin session. The environment-wide API key works across connected bots.
 
@@ -55,6 +63,12 @@ curl -X POST "$GATEWAY_URL/api/v1/notifications" \
 ```
 
 Routes with a chat allowlist apply to explicit `chat_id` sends. Personal notifications require a route without a chat allowlist. The gateway returns `202 Accepted` with a `job_id` and status `pending`. The worker sends through BotX and checks chat availability every `GATEWAY_CHAT_RECONCILE_SECONDS` seconds. If a personal chat becomes unavailable, the worker resolves the user's current chat on its next delivery attempt.
+
+`POST /api/v1/messages` and `POST /api/v1/notifications` require exactly one destination:
+
+- `chat_id` sends to an explicit chat. For a known chat, `POST /api/v1/chats/{chat_id}/messages` takes `text` in the body.
+- `run_id` selects the bot and original chat of an active assignment belonging to the integration. In a group, the message begins with a mention of the assignment's author. Add `"direct": true` to send to the author's personal chat instead.
+- `user_huid` or `email` sends to the specified user's personal chat.
 
 Use `GET /api/v1/messages/123` with the same API key to read the current `status` and number of `attempts`. `completed` means BotX confirmed the send. `failed` means all three attempts failed. The existing `/api/v1/notifications` URLs still work. Each POST creates a new job. If BotX accepts a message but its confirmation times out, a worker retry can send it again.
 
@@ -116,6 +130,8 @@ Production release and deployment instructions: [docs/deployment.md](docs/deploy
 
 Group message delivery depends on the eXpress bot card: add the bot to the chat and set the available message types (`allowed_data`) to `all`. The gateway stores received group messages when group history is enabled for the internal bot and the chat has history enabled. Templates can override `on_group_message` to inspect ordinary group messages (it returns nothing by default), `on_mention` for structured bot mentions, and `on_reply` for replies whose `reply.author_id` matches the bot ID; decorated commands take priority. `HandlerRequest.metadata` contains `is_mentioned`, `is_reply_to_bot`, and the reply's author, message ID and body. Direct messages continue to use `on_message`. The platform only delivers messages permitted by its bot settings; it does not provide earlier chat history through this handler.
 
+`GET /api/v1/chats/{chat_id}/messages?run_id=<uuid>&limit=50` returns stored messages from the assignment's source chat, including ordinary group messages from users without permission to run Kopatych. It requires an integration API key, enabled history, and a chat marked as available in the gateway. The endpoint reads from the gateway database. The stored copy does not track user edits or deletions.
+
 ## Копатыч и ML Portal
 
 Свяжите внешнюю систему Почемучки с внутренним ботом **Копатыч**
@@ -142,9 +158,11 @@ Gateway сохраняет собственный `request_id`, автора, ч
 сообщение до вызова портала. После приёма поручения дописывает внешний
 `run_id`, уникальный в пределах внешней системы.
 
-Для push выдайте Почемучке отдельный API-ключ через
-`POST /api/v1/admin/notification-integrations/{id}/tokens` с телом
-`{"purpose":"assignment_events"}`. Настройте в Почемучке адрес
+Для push выдайте Почемучке отдельный API-ключ: в диалоге **Выпустить API-ключ**
+выберите назначение **События поручений (Копатыч)** или вызовите
+`POST /api/v1/admin/notification-integrations/{id}/tokens` с телем
+`{"purpose":"assignment_events"}`. Такой ключ действует на всю внешнюю систему
+и не привязывается к маршруту BotX. Настройте в Почемучке адрес
 `POST /api/v1/integrations/assignments/events` и передачу ключа в заголовке `X-API-Key`.
 После настройки отправителя установите `GATEWAY_KOPATYCH_DELIVERY_MODE=push`.
 Gateway сохраняет событие и ставит отправку в исходный чат в очередь до

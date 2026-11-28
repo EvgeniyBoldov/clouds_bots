@@ -12,12 +12,41 @@ test_service:
   rules:
     - if: '$CI_COMMIT_BRANCH'
 
+test_app:
+  stage: test
+  tags: [production-shell]
+  script:
+    - docker run --rm -v "$CI_PROJECT_DIR":/app -w /app python:3.12-slim
+      sh -c "pip install --no-cache-dir '.[dev]' && ruff check src tests scripts && python -m pytest -q -p no:cacheprovider tests"
+    # The admin page is served from the installed package: make sure the wheel ships its assets.
+    - docker run --rm -v "$CI_PROJECT_DIR":/app -w /app python:3.12-slim
+      sh -c "pip install --no-cache-dir . && python -c \"import pathlib, gateway.main; d = pathlib.Path(gateway.main.__file__).parent; assert all((d / n).is_file() for n in ('admin.html', 'admin.js', 'admin.css')), sorted(p.name for p in d.iterdir())\""
+  rules:
+    - if: '$CI_COMMIT_BRANCH'
+
+test_migrations:
+  stage: test
+  tags: [production-shell]
+  script:
+    - docker rm -f clouds-bots-ci-postgres >/dev/null 2>&1 || true
+    - docker run -d --name clouds-bots-ci-postgres
+      -e POSTGRES_PASSWORD=ci -e POSTGRES_USER=ci -e POSTGRES_DB=ci
+      -p 55432:5432 postgres:16-alpine
+    - trap 'docker rm -f clouds-bots-ci-postgres >/dev/null 2>&1 || true' EXIT
+    - for i in $(seq 1 30); do docker exec clouds-bots-ci-postgres pg_isready -U ci -d ci >/dev/null 2>&1 && break; sleep 2; done
+    - docker run --rm --network host -v "$CI_PROJECT_DIR":/app -w /app
+      -e GATEWAY_DATABASE_URL=postgresql+asyncpg://ci:ci@127.0.0.1:55432/ci
+      python:3.12-slim
+      sh -c "pip install --no-cache-dir . && alembic upgrade head && alembic check && alembic downgrade base && alembic upgrade head && alembic check"
+  rules:
+    - if: '$CI_COMMIT_BRANCH'
+
 deploy_production:
   stage: deploy
   tags:
     - production-shell
   resource_group: clouds-bots-production
-  needs: [test_service]
+  needs: [test_service, test_app, test_migrations]
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
       changes:

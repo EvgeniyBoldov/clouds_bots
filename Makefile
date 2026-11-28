@@ -1,13 +1,14 @@
 RELEASE_ENV ?= release.env
 .PHONY: release-preview release base-hash test test-delivery botx-emulator-up botx-send
 release-preview:
-	@./scripts/release.sh preview $(RELEASE_ENV)
+	@./scripts/release.sh preview "$(RELEASE_ENV)"
 release:
-	@./scripts/release.sh publish $(RELEASE_ENV)
+	@./scripts/release.sh publish "$(RELEASE_ENV)"
 base-hash:
 	@bash -c 'source scripts/release-common.sh; base_input_sha'
 test: test-delivery
-	@python3 -m pytest -q tests
+	@python3 -m ruff check src tests scripts
+	@python3 -m pytest -q -p no:cacheprovider tests
 test-delivery:
 	@bash -n scripts/*.sh
 	@python3 -m unittest discover -s scripts/tests -q

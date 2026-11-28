@@ -34,7 +34,7 @@ command="${1:-}"; shift || true; mkdir -p "$APP_ROOT/releases"
 case "$command" in
   deploy) [[ "${1:-}" == --source && -n "${2:-}" && "${3:-}" == --release && -n "${4:-}" ]] || usage; [[ "$4" =~ ^[0-9a-f]{7,64}$ ]] || fail "Release ID must be a Git SHA"; dir="$(stage "$(safe_source "$2")" "$4")"; env CLOUDS_BOTS_APP_ROOT="$APP_ROOT" CLOUDS_BOTS_ETC_ROOT="$ETC_ROOT" bash "$dir/scripts/deploy.sh" deploy --release-dir "$dir"; set_current "$dir" ;;
 
-  rollback) test "$#" -eq 0 || usage; env CLOUDS_BOTS_APP_ROOT="$APP_ROOT" CLOUDS_BOTS_ETC_ROOT="$ETC_ROOT" bash "$HELPER" rollback; active_dir="$(sed -n 's/^ACTIVE_DIR=//p' "$ETC_ROOT/active-release.env" | tail -n 1)"; set_current "$active_dir" ;;
+  rollback) test "$#" -eq 0 || usage; env CLOUDS_BOTS_APP_ROOT="$APP_ROOT" CLOUDS_BOTS_ETC_ROOT="$ETC_ROOT" bash "$HELPER" rollback; active_dir="$(sed -n 's/^ACTIVE_DIR=//p' "$ETC_ROOT/active-release.env" | tail -n 1)"; [[ -n "$active_dir" && -d "$active_dir" ]] || fail "Rollback did not record a usable active release directory"; set_current "$active_dir" ;;
   status) test "$#" -eq 0 || usage; [[ -x "$HELPER" ]] || { echo ACTIVE_RELEASE=none; exit 0; }; exec env CLOUDS_BOTS_APP_ROOT="$APP_ROOT" CLOUDS_BOTS_ETC_ROOT="$ETC_ROOT" bash "$HELPER" status ;;
   *) usage;;
 esac

@@ -93,10 +93,11 @@ def downgrade():
             END IF;
         END $$;
     """)
-    op.drop_table("assignment_events")
-    op.drop_constraint("kopatych_runs_pkey", "kopatych_runs", type_="primary")
-    op.drop_constraint("uq_kopatych_system_run", "kopatych_runs", type_="unique")
+    op.execute("DROP TABLE IF EXISTS assignment_events")
+    op.execute("ALTER TABLE kopatych_runs DROP CONSTRAINT IF EXISTS kopatych_runs_pkey")
+    op.execute("ALTER TABLE kopatych_runs DROP CONSTRAINT IF EXISTS uq_kopatych_system_run")
     op.create_primary_key("kopatych_runs_pkey", "kopatych_runs", ["run_id"])
+    op.alter_column("kopatych_runs", "run_id", nullable=False)
     for name in ("identity_mail", "callback_sequence", "delivery_mode", "status", "request_id"):
         op.drop_column("kopatych_runs", name)
     op.drop_column("notification_tokens", "purpose")
@@ -104,6 +105,6 @@ def downgrade():
         UPDATE chats SET settings = settings || jsonb_build_object('user_huid', user_huid::text)
         WHERE chat_type = 'personal' AND user_huid IS NOT NULL
     """)
-    op.drop_index("uq_chats_active_personal", table_name="chats")
+    op.execute("DROP INDEX IF EXISTS uq_chats_active_personal")
     for name in ("seen_at", "available", "user_huid"):
         op.drop_column("chats", name)

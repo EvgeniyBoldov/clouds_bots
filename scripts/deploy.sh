@@ -24,13 +24,22 @@ require_root() { test "$EUID" -eq 0 || fail "deploy.sh must run through the root
 current_value() { local key="$1"; [[ -f "$STATE_FILE" ]] && sed -n "s/^${key}=//p" "$STATE_FILE" | tail -n 1 || true; }
 compose() {
   test -f "$RELEASE_DIR/release.env" && test -r "$RELEASE_DIR/release.env" || fail "Release manifest must be a readable file: $RELEASE_DIR/release.env"
-  GATEWAY_RUNTIME_ENV_FILE="$RUNTIME_ENV" SLOT_PORT="${SLOT_PORT:-1}" docker compose --project-name "$COMPOSE_PROJECT" --env-file "$RUNTIME_ENV" --env-file "$RELEASE_DIR/release.env" -f "$RELEASE_DIR/compose.yaml" "$@"
+  # `config` only validates the bundle and can run without a slot; every real
+  # compose command must receive an explicit port instead of the old silent 1.
+  local slot_port="${SLOT_PORT:-}"
+  if [[ -z "$slot_port" && "${1:-}" == "config" ]]; then slot_port=0; fi
+  : "${slot_port:?SLOT_PORT must be set before running docker compose}"
+  GATEWAY_RUNTIME_ENV_FILE="$RUNTIME_ENV" SLOT_PORT="$slot_port" docker compose --project-name "$COMPOSE_PROJECT" --env-file "$RUNTIME_ENV" --env-file "$RELEASE_DIR/release.env" -f "$RELEASE_DIR/compose.yaml" "$@"
 }
 validate_runtime() {
   require_command docker; require_command curl; require_command flock; require_command nginx; require_command systemctl
   test -r "$RUNTIME_ENV" || fail "Runtime environment is missing: $RUNTIME_ENV"
   docker network inspect clouds-bots-runtime >/dev/null 2>&1 || fail "Docker network is missing: clouds-bots-runtime"
   for key in GATEWAY_DATABASE_URL POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD; do grep -Eq "^${key}=.+" "$RUNTIME_ENV" || fail "$key is required in $RUNTIME_ENV"; done
+  # The admin API is disabled without a token, and the historical default is public knowledge.
+  local admin_token; admin_token="$(sed -n 's/^GATEWAY_ADMIN_TOKEN=//p' "$RUNTIME_ENV" | tail -n 1)"
+  [[ "$admin_token" =~ ^[^[:space:]#]{8,}$ && "$admin_token" != "change-me" ]] || fail "GATEWAY_ADMIN_TOKEN must be set to a real secret in $RUNTIME_ENV"
+  [[ ${#admin_token} -ge 24 ]] || release_log "WARNING: GATEWAY_ADMIN_TOKEN is shorter than 24 characters; rotate it to a long random secret"
 }
 load_bundle() {
   local dir="$1"; test -d "$dir" || fail "Release directory is missing: $dir"
@@ -124,14 +133,51 @@ deploy() {
   stop_release_service "$old_dir" "$old_project" "$old_port"
   release_log "Deployment complete: release=$RELEASE_VERSION source=$RELEASE_COMMIT slot=$candidate_slot"
 }
+active_database_revision() {
+  # Print DB_REVISION of a bundle without touching the caller's variables.
+  [[ -n "$1" && -f "$1/compose.yaml" ]] || return 0
+  ( load_bundle "$1" legacy >/dev/null; echo "${DB_REVISION:-}" )
+}
+migrate_database() {
+  # Run an Alembic command with the image that owns the revisions being changed:
+  # only the newer (active) image knows how to unapply them, and only it can
+  # re-apply them if the rollback has to be aborted.
+  local dir="$1" project="$2" port="$3"; shift 3
+  [[ -n "$dir" ]] || return 0
+  [[ -n "$project" && -f "$dir/compose.yaml" ]] || fail "Active release bundle is incomplete: $dir"
+  (
+    load_bundle "$dir" legacy
+    COMPOSE_PROJECT="$project"; SLOT_PORT="$port"
+    compose run --rm --no-deps gateway alembic "$@"
+  )
+}
 rollback() {
-  local target_dir target_project target_slot target_port old_project old_dir old_port
+  local target_dir target_project target_slot target_port old_project old_dir old_port target_revision active_revision database_downgraded=false
   target_dir="$(current_value STANDBY_DIR)"; test -n "$target_dir" || fail "No standby release is available for rollback."
-  load_bundle "$target_dir" legacy; target_project="$(current_value STANDBY_PROJECT)"; target_slot="$(current_value ACTIVE_SLOT)"; [[ "$target_slot" == blue ]] && target_slot=green || target_slot=blue; target_port="$([[ "$target_slot" == blue ]] && echo "$BLUE_PORT" || echo "$GREEN_PORT")"
-  COMPOSE_PROJECT="$target_project"; SLOT_PORT="$target_port"; compose up -d --force-recreate --remove-orphans --no-deps gateway
-  if ! wait_ready "$target_port"; then compose logs --tail=100 gateway >&2 || true; compose stop gateway || true; fail "Standby release failed healthcheck; active release was not changed"; fi
+  load_bundle "$target_dir" legacy; target_revision="$DB_REVISION"; target_project="$(current_value STANDBY_PROJECT)"; target_slot="$(current_value ACTIVE_SLOT)"; [[ "$target_slot" == blue ]] && target_slot=green || target_slot=blue; target_port="$([[ "$target_slot" == blue ]] && echo "$BLUE_PORT" || echo "$GREEN_PORT")"
   old_project="$(current_value ACTIVE_PROJECT)"; old_dir="$(current_value ACTIVE_DIR)"; old_port="$(current_value ACTIVE_PORT)"
-  if ! switch_upstream "$target_port"; then compose stop gateway || true; fail "Rollback upstream switch failed; active release was not changed"; fi
+  [[ -n "$target_revision" ]] || fail "Standby release $target_dir has no DB_REVISION; downgrade the database to that release manually before rolling back"
+  active_revision="$(active_database_revision "$old_dir")"
+  # Restore the database before the older image starts. If the downgrade is
+  # impossible the active release keeps running untouched.
+  if ! migrate_database "$old_dir" "$old_project" "$old_port" downgrade "$target_revision"; then
+    fail "Database could not be downgraded to $target_revision; active release was not changed"
+  fi
+  database_downgraded=true
+  # Once the schema is downgraded, the still-running active release must not be
+  # left on it: any aborted rollback re-applies the active revision first.
+  abort_rollback() {
+    local reason="$1"
+    compose stop gateway || true
+    if [[ "$database_downgraded" == true && -n "$active_revision" ]]; then
+      migrate_database "$old_dir" "$old_project" "$old_port" upgrade "$active_revision" \
+        || release_log "ERROR: Database is at $target_revision while release $active_revision is active; re-run the upgrade manually"
+    fi
+    fail "$reason"
+  }
+  COMPOSE_PROJECT="$target_project"; SLOT_PORT="$target_port"; compose up -d --force-recreate --remove-orphans --no-deps gateway
+  if ! wait_ready "$target_port"; then compose logs --tail=100 gateway >&2 || true; abort_rollback "Standby release failed healthcheck; active release was not changed"; fi
+  if ! switch_upstream "$target_port"; then abort_rollback "Rollback upstream switch failed; active release was not changed"; fi
   write_state "$target_slot" "$target_port" "$target_project" "$target_dir" "$old_project" "$old_dir"
   stop_release_service "$old_dir" "$old_project" "$old_port"
   release_log "Rollback complete"

@@ -19,7 +19,9 @@ _FOREIGN_KEYS = (
 
 def _replace_foreign_key(table, column, target, ondelete):
     name = f"{table}_{column}_fkey"
-    op.drop_constraint(name, table, type_="foreignkey")
+    # A fresh metadata install and an upgraded install can name or omit the
+    # constraint differently, so never fail on a missing previous version.
+    op.execute(f'ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {name}')
     op.create_foreign_key(name, table, target, [column], ["id"], ondelete=ondelete)
 
 
@@ -46,9 +48,23 @@ def upgrade():
 
 
 def downgrade():
-    op.drop_constraint("notification_tokens_route_fkey", "notification_tokens", type_="foreignkey")
-    op.create_foreign_key(
-        "notification_tokens_bot_id_fkey", "notification_tokens", "bots", ["bot_id"], ["id"],
+    op.execute(
+        "ALTER TABLE notification_tokens DROP CONSTRAINT IF EXISTS notification_tokens_route_fkey"
     )
+    # Restore the pre-0010 single-column FK only on lineages that actually had
+    # it; fresh metadata installs never created that constraint.
+    op.execute("""
+        DO $$ BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'notification_tokens'::regclass
+                  AND conname = 'notification_tokens_bot_id_fkey'
+            ) THEN
+                ALTER TABLE notification_tokens
+                    ADD CONSTRAINT notification_tokens_bot_id_fkey
+                    FOREIGN KEY (bot_id) REFERENCES bots(id);
+            END IF;
+        END $$;
+    """)
     for table, column, target, _ in reversed(_FOREIGN_KEYS):
         _replace_foreign_key(table, column, target, None)
