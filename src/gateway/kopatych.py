@@ -204,6 +204,10 @@ def _answer(text: str, response_type: str | None) -> str | bool | None:
     "kopatych", name="Копатыч", description="Передаёт поручения в ML Portal и возвращает уточнения и результат.",
 )
 class KopatychBot(BaseBot):
+    requires_grant_in_groups = True
+    needs_sender_identity = True
+    legacy_summary = False
+
     @command("/help", "Показать, как поручить задачу и ответить на уточнение")
     async def help(self, request: HandlerRequest) -> str:
         return ("В личном чате пришлите поручение, в группе упомяните Копатыча. "

@@ -1,0 +1,1521 @@
+"""Agent runtime tests (CLOUDS_TZ.md): durable queue, per-dialog ordering, the three wake
+reasons, A2A result handling, delivery across a restart, bounded LLM retries and the admin API."""
+
+import asyncio
+import json
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from uuid import uuid4
+
+import httpx
+import pytest
+from sqlalchemy import event, select, update
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.compiler import compiles
+
+from gateway import agents, botx_client, main
+from gateway.integrations import HandlerRequest
+from gateway.llm_client import LLMErrorCode, LLMProviderError
+from gateway.models import (
+    Agent,
+    AgentAction,
+    AgentConversation,
+    AgentEvent,
+    AgentLLM,
+    AgentMessage,
+    AgentPass,
+    AgentPromptRevision,
+    AgentResult,
+    AgentTask,
+    Base,
+    Bot,
+    InternalBot,
+    NotificationIntegration,
+)
+
+
+@compiles(JSONB, "sqlite")
+def sqlite_jsonb(_type, _compiler, **_kw):
+    return "JSON"
+
+
+def aware(value: datetime | None) -> datetime | None:
+    return None if value is None else value.replace(tzinfo=UTC)
+
+
+def in_an_hour() -> str:
+    return (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+
+
+def llm_outage() -> LLMProviderError:
+    return LLMProviderError(LLMErrorCode.UPSTREAM, "LLM provider is unavailable", True)
+
+
+class ScriptedLLM:
+    """Stands in for the model: returns queued decisions (or raises them) and records requests."""
+
+    model = "test-model"
+
+    def __init__(self, *decisions):
+        self.queue = list(decisions)
+        self.calls: list[list[dict[str, str]]] = []
+
+    async def structured(self, messages, schema):
+        self.calls.append(messages)
+        item = self.queue.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def envelope(self, index: int) -> dict:
+        return json.loads(self.calls[index][-1]["content"])
+
+    def transcript(self, index: int) -> list[tuple[str, str]]:
+        return [(message["role"], message["content"]) for message in self.calls[index][1:-1]]
+
+    def system_prompt(self, index: int) -> str:
+        return self.calls[index][0]["content"]
+
+
+class FakeBotX:
+    def __init__(self):
+        self.sent = []
+
+    async def send_message(self, *, bot_id, chat_id, body):
+        message_id = uuid4()
+        self.sent.append(SimpleNamespace(
+            method="send", bot_id=bot_id, chat_id=chat_id, sync_id=None, body=body, message_id=message_id,
+        ))
+        return message_id
+
+    async def reply_message(self, *, bot_id, sync_id, body, metadata):
+        message_id = uuid4()
+        self.sent.append(SimpleNamespace(
+            method="reply", bot_id=bot_id, chat_id=None, sync_id=sync_id, body=body, message_id=message_id,
+        ))
+        return message_id
+
+
+class FakeCTS:
+    """``BotXClient`` replacement for the initiator-mail lookup."""
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.lookups: list[tuple[str, str]] = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return None
+
+    async def find_user_by_ad(self, login, domain):
+        self.lookups.append((login, domain))
+
+
+class FakePortal:
+    """Pochemuchka's ``POST /api/v1/a2a/tasks`` with the CONTRACT.md validation and idempotency."""
+
+    def __init__(self):
+        self.requests: list[dict] = []
+        self.accepted: dict[str, str] = {}
+        self.linked: set[str] = set()
+        self.scripted: list[httpx.Response] = []
+        self.routes = {"/api/v1/a2a/tasks": "portal-token"}
+        self.received_paths: list[str] = []
+        self.polls: list[str] = []
+        self.poll_responses: list[httpx.Response] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        path, _, task_id = request.url.path.rpartition("/") if request.method == "GET" else (request.url.path, "", "")
+        assert path in self.routes, request.url
+        assert request.headers["Authorization"] == f"Bearer {self.routes[path]}"
+        assert request.headers["X-Assignment-Connector"] == "clouds:express"
+        if request.method == "GET":
+            self.polls.append(task_id)
+            if self.poll_responses:
+                return self.poll_responses.pop(0)
+            task = self.accepted.get(task_id)
+            if task is None:
+                return httpx.Response(404)
+            return httpx.Response(200, json={
+                "task_id": task_id, "conversation_id": json.loads(task)["conversation_id"], "status": "queued",
+            })
+        body = json.loads(request.content)
+        self.requests.append(body)
+        self.received_paths.append(request.url.path)
+        if self.scripted:
+            return self.scripted.pop(0)
+        refusal = self._refusal(body)
+        if refusal:
+            return httpx.Response(refusal[0], json={"detail": {"code": refusal[1], "message": refusal[2]}})
+        return httpx.Response(202, json={"task_id": body["task_id"]})
+
+    def _refusal(self, body: dict) -> tuple[int, str, str] | None:
+        if set(body) - {"task_id", "conversation_id", "source", "user", "data"}:
+            return 422, "validation_error", "extra fields are forbidden"
+        for key in ("task_id", "conversation_id"):
+            value = body.get(key)
+            if not isinstance(value, str) or not 1 <= len(value) <= 255 or " " in value:
+                return 422, "validation_error", f"bad {key}"
+        if body["source"].get("type") != "clouds" or not body["user"].get("clouds"):
+            return 403, "initiator_required", "user.clouds is required"
+        text = body["data"].get("text")
+        if not isinstance(text, str) or not text.strip() or len(text) > 20000:
+            return 422, "validation_error", "data.text must be 1..20000 non-blank symbols"
+        canonical = json.dumps(body, sort_keys=True, ensure_ascii=False)
+        previous = self.accepted.get(body["task_id"])
+        if previous is not None and previous != canonical:
+            return 409, "task_conflict", "task_id already used with different content"
+        if body["user"]["clouds"] not in self.linked and not body["user"].get("mail"):
+            return 403, "identity_not_linked", "initiator mail required"
+        self.accepted[body["task_id"]] = canonical
+        return None
+
+
+class FakeLLMEndpoint:
+    """OpenAI-compatible ``POST /chat/completions`` answering with scripted content."""
+
+    def __init__(self):
+        self.requests: list[dict] = []
+        self.scripted: list[httpx.Response] = []
+        self.content = json.dumps({"message": "ответ модели", "next_wake_at": None, "task": None})
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/chat/completions"), request.url
+        self.requests.append({
+            "url": str(request.url), "headers": dict(request.headers), "body": json.loads(request.content),
+        })
+        if self.scripted:
+            return self.scripted.pop(0)
+        return httpx.Response(200, json={
+            "model": "served-model", "usage": {"total_tokens": 7},
+            "choices": [{"message": {"role": "assistant", "content": self.content}, "finish_reason": "stop"}],
+        })
+
+
+@pytest.fixture
+async def world(monkeypatch, tmp_path):
+    db_path = tmp_path / "agents.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def sqlite_pragmas(dbapi_connection, _record):
+        # Concurrent registration waits for the writer instead of failing, and ON DELETE
+        # CASCADE rules behave as they do on PostgreSQL.
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=5000")
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(main, "Session", sessions)
+    monkeypatch.setattr(main.settings, "kopatych_connector_id", "express")
+    monkeypatch.setattr(main.settings, "admin_token", "admin-secret")
+    monkeypatch.setattr(main.settings, "worker_poll_seconds", 0.01)
+    monkeypatch.setattr(main.settings, "agent_llm_max_attempts", 3)
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda delay: real_sleep(min(delay, 0)))
+
+    portal = FakePortal()
+    llm_endpoint = FakeLLMEndpoint()
+
+    def route(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "portal.test":
+            return portal.handler(request)
+        return llm_endpoint.handler(request)
+
+    real_client = httpx.AsyncClient
+
+    def patched_client(**kwargs):
+        if kwargs.get("transport") is None:
+            kwargs["transport"] = httpx.MockTransport(route)
+        return real_client(**kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", patched_client)
+
+    bot_id, chat_a, chat_b, user_a, user_b = [uuid4() for _ in range(5)]
+    portal.linked.update({str(user_a), str(user_b)})
+    async with sessions.begin() as session:
+        system = NotificationIntegration(
+            name="Почемучка", description="",
+            outbound_url="https://portal.test/api/v1/a2a/tasks",
+            outbound_auth_type="bearer", outbound_token="portal-token",
+        )
+        session.add_all([system, Bot(id=bot_id, name="Агент", cts_url="https://cts.test", secret_key="cts-secret")])
+        await session.flush()
+        internal = InternalBot(
+            name="Агент", template_id="agent", botx_id=bot_id, external_system_id=system.id,
+        )
+        session.add(internal)
+        await session.flush()
+        agent = Agent(
+            name="Помощник", internal_bot_id=internal.id, external_system_id=system.id,
+            prompt="Ты — помощник команды.", prompt_revision=1, updated_by="admin",
+        )
+        session.add(agent)
+        await session.flush()
+        session.add(AgentPromptRevision(agent_id=agent.id, revision=1, prompt=agent.prompt, author="admin"))
+    yield SimpleNamespace(
+        engine=engine, sessions=sessions, db_path=db_path, bot_id=bot_id, chat_a=chat_a, chat_b=chat_b,
+        user_a=str(user_a), user_b=str(user_b), internal=internal, agent_id=agent.id, system_id=system.id,
+        portal=portal, llm_endpoint=llm_endpoint, botx=FakeBotX(),
+    )
+    await engine.dispose()
+
+
+def message(world, chat_id, text, *, user=None, message_id=None, reply=None, identity=None) -> bool:
+    return agents.record_message_event(
+        world.sessions, agent_id=world.agent_id, internal_bot_id=world.internal.id, bot_id=world.bot_id,
+        chat_id=chat_id, chat_type="personal", user_id=user or world.user_a, message_id=str(message_id or uuid4()),
+        text=text, reply=reply, identity=identity,
+    )
+
+
+async def process(world, llm, botx=None, *, passes=1):
+    for _ in range(passes):
+        assert await agents.process_next_event(world.sessions, llm), "no due event to process"
+    if botx is not None:
+        while await agents.deliver_next_action(world.sessions, botx):
+            pass
+
+
+async def deliver_all(world, botx):
+    while await agents.deliver_next_action(world.sessions, botx):
+        pass
+
+
+async def fire_timers(world, sessions=None):
+    async with (sessions or world.sessions).begin() as session:
+        await session.execute(update(AgentEvent).where(AgentEvent.kind == "timer").values(
+            not_before=datetime.now(UTC) - timedelta(seconds=1),
+        ))
+
+
+async def make_actions_due(world, sessions=None):
+    async with (sessions or world.sessions).begin() as session:
+        await session.execute(update(AgentAction).where(AgentAction.status == "pending").values(
+            next_attempt_at=datetime.now(UTC) - timedelta(seconds=1),
+        ))
+
+
+async def fetch(session, model, *criteria):
+    return list((await session.scalars(select(model).where(*criteria))).all())
+
+
+async def one(session, model, *criteria):
+    rows = await fetch(session, model, *criteria)
+    assert len(rows) == 1, f"expected one {model.__name__}, got {len(rows)}"
+    return rows[0]
+
+
+def admin_client():
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=main.app), base_url="http://test",
+        headers={"X-Admin-Token": "admin-secret"},
+    )
+
+
+async def issue_token(world, system_id, purpose) -> str:
+    async with admin_client() as admin:
+        response = await admin.post(
+            f"/api/v1/admin/notification-integrations/{system_id}/tokens", json={"purpose": purpose},
+        )
+        assert response.status_code == 201, response.text
+        return response.json()["token"]
+
+
+async def delegate(world, text="задача", **kwargs) -> tuple[ScriptedLLM, AgentTask]:
+    """One message whose decision delegates ``text``; returns the LLM script and the stored task."""
+    llm = ScriptedLLM({"message": "Спрошу.", "task": {"text": text}}, {"message": "Понял."})
+    await message(world, world.chat_a, "сделай", **kwargs)
+    await process(world, llm)
+    async with world.sessions() as session:
+        task = await one(session, AgentTask)
+    return llm, task
+
+
+# --------------------------------------------------------------------------------------
+# Acceptance (CLOUDS_BFT.md): two dialogs of one bot, all three wake reasons, delegation
+# --------------------------------------------------------------------------------------
+
+
+async def test_agent_answers_two_dialogs_delegates_and_wakes_on_all_three_reasons(world):
+    wake_at = in_an_hour()
+    llm = ScriptedLLM(
+        {"message": "Сейчас спрошу Почемучку.", "task": {"text": "Сколько VPN-подключений было вчера?"}},
+        {"message": "Привет! Чем помочь?"},
+        {"message": "Вчера было 12 подключений.", "next_wake_at": wake_at},
+        {"message": "Нужно ли что-то ещё по VPN?"},
+    )
+    first_message, second_message = uuid4(), uuid4()
+    # Ingress: the registered template records the event and answers nothing immediately.
+    assert await main.dispatch_queued_message(world.internal, world.bot_id, world.chat_a, {
+        "text": "Сколько VPN-подключений было вчера?", "message_id": str(first_message),
+        "sender_id": world.user_a, "sender_ad_login": "alice", "sender_ad_domain": "corp",
+    }) == ""
+    assert await message(world, world.chat_b, "Привет", user=world.user_b, message_id=second_message)
+    assert world.botx.sent == [] and world.portal.requests == []
+
+    await process(world, llm, world.botx, passes=2)
+
+    # Wake 1 — a new user message, seen with the pinned prompt and no open tasks.
+    assert llm.system_prompt(0).startswith("Ты — помощник команды.\n\n")
+    assert llm.envelope(0)["wake"] == {
+        "kind": "message", "text": "Сколько VPN-подключений было вчера?", "sender_huid": world.user_a,
+        "chat_type": "personal", "message_id": str(first_message),
+    }
+    assert llm.envelope(0)["tasks"] == [] and "now" in llm.envelope(0)
+    # The second dialog is independent and gets its own wake.
+    assert llm.envelope(1)["wake"]["text"] == "Привет"
+    assert llm.envelope(1)["wake"]["sender_huid"] == world.user_b
+
+    # Replies go to the dialog that woke the agent, in thread under its last message.
+    assert [(sent.sync_id, sent.body) for sent in world.botx.sent] == [
+        (first_message, "Сейчас спрошу Почемучку."), (second_message, "Привет! Чем помочь?"),
+    ]
+    assert all(sent.bot_id == world.bot_id and sent.method == "reply" for sent in world.botx.sent)
+
+    # Delegation follows CONTRACT.md: one task, submitted once, on behalf of the initiator.
+    assert len(world.portal.requests) == 1
+    payload = world.portal.requests[0]
+    conv_a = f"{world.bot_id}:{world.chat_a}"
+    assert payload["task_id"].startswith("task-") and " " not in payload["task_id"]
+    assert payload["conversation_id"] == conv_a
+    assert payload["source"] == {"type": "clouds", "id": "express"}
+    assert "reply_to" not in payload
+    assert payload["user"] == {"clouds": world.user_a}
+    assert payload["data"] == {"text": "Сколько VPN-подключений было вчера?", "timezone": "Europe/Moscow"}
+
+    async with world.sessions() as session:
+        task = await one(session, AgentTask)
+        assert task.status == "submitted" and task.initiator_huid == world.user_a
+        assert task.conversation_id == conv_a and task.external_system_id == world.system_id
+        assert task.initiator_identity == {"ad_login": "alice", "ad_domain": "corp"}
+        passes = await fetch(session, AgentPass)
+        assert [p.status for p in passes] == ["decision_saved", "decision_saved"]
+        assert all(p.prompt_revision == 1 and p.model == "test-model" and p.attempts == 1 for p in passes)
+        assert passes[0].decision == {
+            "message": "Сейчас спрошу Почемучку.", "next_wake_at": None,
+            "task": {"text": "Сколько VPN-подключений было вчера?"},
+        }
+        actions = await fetch(session, AgentAction, AgentAction.pass_id == passes[0].id)
+        assert [(a.kind, a.status) for a in actions] == [
+            ("send_message", "completed"), ("submit_task", "completed"), ("poll_task", "pending"),
+        ]
+        assert actions[0].dedup_key == f"send:{passes[0].id}" and actions[1].dedup_key == f"task:{task.task_id}"
+        assert actions[0].delivered_message_id == world.botx.sent[0].message_id
+        outgoing = await one(session, AgentMessage, AgentMessage.direction == "outgoing",
+                             AgentMessage.pass_id == passes[0].id)
+        assert outgoing.message_id == world.botx.sent[0].message_id and outgoing.event_id is None
+        conversation_a = await session.get(AgentConversation, conv_a)
+        conversation_b = await session.get(AgentConversation, f"{world.bot_id}:{world.chat_b}")
+        assert conversation_a.next_wake_at is None and conversation_a.schedule_version == 1
+        assert conversation_b.initiator_huid == world.user_b and conversation_b.reply_to_message_id is not None
+    assert not await agents.process_next_event(world.sessions, llm)
+
+    # Wake 2 — the A2A result of the delegated task.
+    token = await issue_token(world, world.system_id, "a2a_results")
+    async with admin_client() as admin:
+        response = await admin.post("/api/v1/a2a/results", json={
+            "event_id": "evt-1", "task_id": task.task_id, "conversation_id": conv_a,
+            "status": "succeeded", "result": {"text": "Вчера было 12 VPN-подключений."},
+        }, headers={"Authorization": f"Bearer {token}", "X-Assignment-Connector": "clouds:express"})
+        assert response.status_code == 204 and response.headers["Cache-Control"] == "no-store"
+    await process(world, llm, world.botx)
+    assert llm.envelope(2)["wake"] == {
+        "kind": "result", "task_id": task.task_id, "status": "succeeded",
+        "result": {"text": "Вчера было 12 VPN-подключений."},
+    }
+    assert llm.envelope(2)["tasks"][0]["status"] == "succeeded"
+    assert llm.transcript(2) == [
+        ("user", "Сколько VPN-подключений было вчера?"), ("assistant", "Сейчас спрошу Почемучку."),
+    ]
+    assert (world.botx.sent[-1].sync_id, world.botx.sent[-1].body) == (
+        first_message, "Вчера было 12 подключений.",
+    )
+    async with world.sessions() as session:
+        conversation_a = await session.get(AgentConversation, conv_a)
+        assert aware(conversation_a.next_wake_at) == datetime.fromisoformat(wake_at)
+        assert conversation_a.schedule_version == 2 and conversation_a.initiator_huid == world.user_a
+        stored = await session.get(AgentTask, task.id)
+        assert stored.result == {"result": {"text": "Вчера было 12 VPN-подключений."}}
+        assert stored.finished_at is not None
+        timer = await one(session, AgentEvent, AgentEvent.kind == "timer")
+        assert timer.status == "pending" and timer.payload == {
+            "schedule_version": 2, "wake_at": datetime.fromisoformat(wake_at).isoformat(),
+        }
+        assert timer.source_key == f"timer:{conv_a}:2"
+    assert not await agents.process_next_event(world.sessions, llm)  # not due yet
+
+    # Wake 3 — the timer planned by the previous decision.
+    await fire_timers(world)
+    await process(world, llm, world.botx)
+    assert llm.envelope(3)["wake"]["kind"] == "timer"
+    assert llm.envelope(3)["wake"]["initiator_huid"] == world.user_a
+    assert llm.envelope(3)["tasks"][0]["status"] == "succeeded"
+    assert llm.transcript(3)[-2:] == [
+        ("assistant", "Сейчас спрошу Почемучку."), ("assistant", "Вчера было 12 подключений."),
+    ]
+    assert (world.botx.sent[-1].sync_id, world.botx.sent[-1].body) == (
+        first_message, "Нужно ли что-то ещё по VPN?",
+    )
+    async with world.sessions() as session:
+        conversation_a = await session.get(AgentConversation, conv_a)
+        assert conversation_a.next_wake_at is None and conversation_a.schedule_version == 3
+        events = await fetch(session, AgentEvent)
+        assert [e.kind for e in events] == ["message", "message", "result", "timer"]
+        assert all(e.status == "done" and e.processed_at is not None for e in events)
+    # Dialog B received exactly its own reply and nothing else.
+    assert [sent.sync_id for sent in world.botx.sent].count(second_message) == 1
+    assert len(world.botx.sent) == 4
+    assert len(world.portal.requests) == 1
+
+
+# --------------------------------------------------------------------------------------
+# Durability guarantees from CLOUDS_TZ.md
+# --------------------------------------------------------------------------------------
+
+
+async def test_concurrent_messages_are_registered_once_and_processed_in_dialog_order(world):
+    first, second = uuid4(), uuid4()
+    registered = await asyncio.gather(
+        message(world, world.chat_a, "первое", message_id=first),
+        message(world, world.chat_a, "второе", message_id=second),
+        message(world, world.chat_a, "первое", message_id=first),  # the same message delivered twice
+    )
+    assert sorted(registered) == [False, True, True]
+    async with world.sessions() as session:
+        events = await fetch(session, AgentEvent)
+        assert [e.payload["text"] for e in events] == ["первое", "второе"]
+        assert [m.body for m in await fetch(session, AgentMessage)] == ["первое", "второе"]
+        assert events[0].source_key == f"message:{world.bot_id}:{first}"
+        events[0].status, events[0].locked_at, events[0].lock_token = "processing", datetime.now(UTC), uuid4()
+        await session.commit()
+
+    llm = ScriptedLLM({"message": "ответ на другое"}, {"message": "ответ на первое"}, {"message": "ответ на второе"})
+    # A later event of the same dialog waits for the earlier one to finish.
+    assert not await agents.process_next_event(world.sessions, llm)
+    assert llm.calls == []
+    # Other dialogs are not blocked by it.
+    assert await message(world, world.chat_b, "из другого чата", user=world.user_b)
+    assert await agents.process_next_event(world.sessions, llm)
+    assert llm.envelope(0)["wake"]["text"] == "из другого чата"
+
+    async with world.sessions.begin() as session:
+        await session.execute(update(AgentEvent).where(AgentEvent.status == "processing").values(
+            status="pending", lock_token=None, locked_at=None))
+    assert await agents.process_next_event(world.sessions, llm)
+    assert await agents.process_next_event(world.sessions, llm)
+    assert not await agents.process_next_event(world.sessions, llm)
+    # Registration order is preserved and the second pass sees the first exchange in the history.
+    assert [llm.envelope(i)["wake"]["text"] for i in (1, 2)] == ["первое", "второе"]
+    assert llm.transcript(2) == [("user", "первое"), ("assistant", "ответ на первое")]
+    async with world.sessions() as session:
+        passes = await fetch(session, AgentPass)
+        assert [p.event_id for p in passes] == [3, 1, 2]
+
+
+async def test_stale_timer_is_skipped_when_the_schedule_changes(world):
+    wake_at = in_an_hour()
+    llm = ScriptedLLM({"next_wake_at": wake_at}, {"next_wake_at": None})
+    assert await message(world, world.chat_a, "напомни через час")
+    await process(world, llm, world.botx)
+    async with world.sessions() as session:
+        timer = await one(session, AgentEvent, AgentEvent.kind == "timer")
+        conversation = await session.get(AgentConversation, timer.conversation_id)
+        assert timer.payload["schedule_version"] == 1 == conversation.schedule_version
+        assert aware(conversation.next_wake_at) == datetime.fromisoformat(wake_at)
+        assert conversation.initiator_huid == world.user_a
+
+    # A new message before the timer replaces the schedule: the old timer is now stale.
+    assert await message(world, world.chat_a, "отмени напоминание")
+    await process(world, llm, world.botx)
+    await fire_timers(world)
+    assert await agents.process_next_event(world.sessions, llm)
+    assert len(llm.calls) == 2, "a stale timer must not reach the model"
+    async with world.sessions() as session:
+        timer = await session.get(AgentEvent, timer.id)
+        conversation = await session.get(AgentConversation, timer.conversation_id)
+        assert timer.status == "skipped" and timer.processed_at is not None
+        assert conversation.next_wake_at is None and conversation.schedule_version == 2
+        assert len(await fetch(session, AgentPass)) == 2  # no pass for the skipped timer
+
+
+async def test_a2a_result_callback_is_idempotent_and_rejects_conflicts(world):
+    llm = ScriptedLLM({"message": "Спрошу.", "task": {"text": "задача"}}, {"message": "Готово."})
+    await message(world, world.chat_a, "сделай")
+    await process(world, llm, world.botx)
+    async with world.sessions() as session:
+        task = await one(session, AgentTask)
+    token = await issue_token(world, world.system_id, "a2a_results")
+    notification_token = await issue_token(world, world.system_id, "notification")
+    async with world.sessions.begin() as session:
+        other = NotificationIntegration(name="Другая система", description="")
+        session.add(other)
+        await session.flush()
+        other_system_id = other.id
+    foreign_token = await issue_token(world, other_system_id, "a2a_results")
+
+    result = {
+        "event_id": "evt-1", "task_id": task.task_id, "conversation_id": task.conversation_id,
+        "status": "succeeded", "result": {"text": "Готово."},
+    }
+    async with admin_client() as admin:
+        async def callback(body, token=token, connector="clouds:express", use_bearer=True):
+            headers = {} if connector is None else {"X-Assignment-Connector": connector}
+            headers["Authorization" if use_bearer else "X-API-Key"] = f"Bearer {token}" if use_bearer else token
+            return await admin.post("/api/v1/a2a/results", json=body, headers=headers)
+
+        # Auth: an a2a_results token of the task's external system; the connector header must match.
+        assert (await admin.post("/api/v1/a2a/results", json=result)).status_code == 401
+        assert (await callback(result, token=notification_token)).status_code == 401
+        assert (await callback(result, token=foreign_token)).status_code == 404
+        assert (await callback(result, connector="clouds:other")).status_code == 401
+        # Structure: unknown fields, a success without text and a failure without error are refused.
+        assert (await callback(result | {"extra": 1})).status_code == 422
+        assert (await callback(result | {"result": {"text": "  "}})).status_code == 422
+        assert (await callback({k: v for k, v in result.items() if k != "result"})).status_code == 422
+        assert (await callback(result | {"status": "failed"})).status_code == 422
+        # Unknown task and a conversation that does not match the task.
+        assert (await callback(result | {"task_id": "task-unknown"})).status_code == 404
+        mismatch = await callback(result | {"conversation_id": "someone:else"})
+        assert mismatch.status_code == 409 and mismatch.json()["detail"]["code"] == "conversation_mismatch"
+        # First delivery, then exact repeats (either header scheme, without the connector header).
+        assert (await callback(result)).status_code == 204
+        assert (await callback(result, use_bearer=False)).status_code == 204
+        assert (await callback(result, connector=None)).status_code == 204
+        # Conflicting outcomes for the same task are refused: one terminal outcome per task.
+        conflict = await callback(result | {"result": {"text": "другой текст"}})
+        assert conflict.status_code == 409 and conflict.json()["detail"]["code"] == "event_conflict"
+        closed = await callback(result | {"event_id": "evt-2"})
+        assert closed.status_code == 409 and closed.json()["detail"]["code"] == "task_closed"
+        journal_url = f"/api/v1/admin/agents/{world.agent_id}/journal"
+        journal = (await admin.get(journal_url)).raise_for_status().json()
+        pending_event = journal["entries"][0]["event"]
+        assert (pending_event["kind"], pending_event["status"], pending_event["result_status"]) == (
+            "result", "pending", "succeeded",
+        )
+    async with world.sessions() as session:
+        stored_result = await one(session, AgentResult)
+        assert stored_result.event_id == "evt-1" and stored_result.integration_id == world.system_id
+        assert stored_result.raw == result | {"error": None}  # the exact body, as received
+        assert stored_result.payload == {"result": {"text": "Готово."}}
+        result_events = await fetch(session, AgentEvent, AgentEvent.kind == "result")
+        assert len(result_events) == 1 and result_events[0].status == "pending"
+        assert result_events[0].source_key == f"result:{task.task_id}:evt-1"
+        stored = await session.get(AgentTask, task.id)
+        assert stored.status == "succeeded" and stored.finished_at is not None
+    await process(world, llm, world.botx)
+    assert len(llm.calls) == 2 and world.botx.sent[-1].body == "Готово."
+    async with admin_client() as admin:
+        journal = (await admin.get(journal_url)).raise_for_status().json()
+        processed_event = journal["entries"][0]["event"]
+        assert (processed_event["status"], processed_event["result_status"]) == ("done", "succeeded")
+
+
+async def test_a2a_poll_retries_then_wakes_agent_once(world):
+    incoming = uuid4()
+    llm = ScriptedLLM({"task": {"text": "посчитай"}}, {"message": "Получили 42."})
+    await message(world, world.chat_a, "посчитай", message_id=incoming)
+    await process(world, llm, world.botx)
+    async with world.sessions() as session:
+        task = await one(session, AgentTask)
+        assert task.status == "submitted"
+
+    outcome = {
+        "task_id": task.task_id, "conversation_id": task.conversation_id,
+        "event_id": "result-1", "status": "succeeded", "result": {"text": "42"},
+    }
+    world.portal.poll_responses = [
+        httpx.Response(503),
+        httpx.Response(200, json={"task_id": task.task_id, "conversation_id": task.conversation_id,
+                                 "status": "waiting_timer"}),
+        httpx.Response(200, json=outcome),
+    ]
+    for pending_attempt in (1, 0):
+        await make_actions_due(world)
+        assert await agents.deliver_next_action(world.sessions, world.botx)
+        assert not await agents.deliver_next_action(world.sessions, world.botx)
+        async with world.sessions() as session:
+            poll = await one(session, AgentAction, AgentAction.kind == "poll_task")
+            assert (poll.status, poll.attempts) == ("pending", pending_attempt)
+            assert not await fetch(session, AgentEvent, AgentEvent.kind == "result")
+
+    await make_actions_due(world)
+    await deliver_all(world, world.botx)
+    await process(world, llm, world.botx)
+    await make_actions_due(world)
+    assert not await agents.deliver_next_action(world.sessions, world.botx)
+    assert world.portal.polls == [task.task_id] * 3 and len(world.portal.requests) == 1
+    assert [reply.body for reply in world.botx.sent] == ["Получили 42."]
+    assert world.botx.sent[0].sync_id == incoming
+    async with world.sessions() as session:
+        assert (await one(session, AgentResult)).event_id == "result-1"
+        assert (await one(session, AgentTask)).status == "succeeded"
+
+
+async def test_a2a_poll_can_be_retried_without_resubmitting(world):
+    llm, task = await delegate(world)
+    await deliver_all(world, world.botx)
+    world.portal.poll_responses = [httpx.Response(200, json={
+        "task_id": "another-task", "conversation_id": task.conversation_id, "status": "running",
+    })]
+    await make_actions_due(world)
+    await deliver_all(world, world.botx)
+    async with world.sessions.begin() as session:
+        poll = await one(session, AgentAction, AgentAction.kind == "poll_task")
+        assert poll.last_error.startswith("a2a_poll_mismatch:")
+        stored = await session.get(AgentTask, task.id)
+        assert stored.status == "poll_failed"
+        await agents.retry_action(session, poll.id)
+        assert stored.status == "submitted"
+    await deliver_all(world, world.botx)
+    assert world.portal.polls == [task.task_id] * 2
+    assert len(world.portal.requests) == 1
+    assert len(llm.calls) == 1
+
+
+async def test_restart_between_decision_and_send_delivers_each_action_once(world):
+    wake_at = in_an_hour()
+    incoming = uuid4()
+    llm = ScriptedLLM({"message": "Принял.", "task": {"text": "задача"}, "next_wake_at": wake_at})
+    await message(world, world.chat_a, "сделай и напомни", message_id=incoming)
+    assert await agents.process_next_event(world.sessions, llm)
+    # The worker dies here: the decision is committed, nothing has been sent yet.
+    assert world.botx.sent == [] and world.portal.requests == []
+
+    await world.engine.dispose()
+    restarted_engine = create_async_engine(f"sqlite+aiosqlite:///{world.db_path}")
+    restarted = async_sessionmaker(restarted_engine, expire_on_commit=False)
+    try:
+        await agents.release_stale_locks(restarted)
+        # Scheduled wakes and tasks survive the restart.
+        async with restarted() as session:
+            actions = await fetch(session, AgentAction)
+            assert sorted(a.kind for a in actions) == ["send_message", "submit_task"]
+            assert all(a.status == "pending" for a in actions)
+            assert len(await fetch(session, AgentEvent, AgentEvent.kind == "timer")) == 1
+            assert (await one(session, AgentTask)).status == "pending"
+        assert await agents.deliver_next_action(restarted, world.botx)
+        assert await agents.deliver_next_action(restarted, world.botx)
+        assert not await agents.deliver_next_action(restarted, world.botx)
+        assert [(s.sync_id, s.body) for s in world.botx.sent] == [(incoming, "Принял.")]
+        assert len(world.portal.requests) == 1
+        task_id = world.portal.requests[0]["task_id"]
+        async with restarted() as session:
+            assert sorted(a.status for a in await fetch(session, AgentAction)) == ["completed", "completed", "pending"]
+
+        # Crash after the portal accepted the task but before the local commit: the stale
+        # lock is released and the same task_id is submitted again without duplicating work.
+        stale = datetime.now(UTC) - timedelta(hours=1)
+        async with restarted.begin() as session:
+            await session.execute(update(AgentAction).where(AgentAction.kind != "poll_task").values(
+                status="processing", locked_at=stale, lock_token=uuid4(),
+            ))
+        await agents.release_stale_locks(restarted)
+        async with restarted() as session:
+            by_kind = {a.kind: a for a in await fetch(session, AgentAction)}
+            # BotX cannot deduplicate a send of unknown outcome: it is parked, not repeated.
+            assert by_kind["send_message"].status == "uncertain"
+            assert by_kind["send_message"].last_error == "worker_lost"
+            assert by_kind["submit_task"].status == "pending"
+        assert await agents.deliver_next_action(restarted, world.botx)
+        assert [r["task_id"] for r in world.portal.requests] == [task_id, task_id]
+        assert not await agents.deliver_next_action(restarted, world.botx)
+        assert len(world.botx.sent) == 1
+        async with restarted.begin() as session:
+            action = await one(session, AgentAction, AgentAction.kind == "send_message")
+            assert (await agents.retry_action(session, action.id)).status == "pending"
+        assert await agents.deliver_next_action(restarted, world.botx)
+        assert len(world.botx.sent) == 2  # the operator reconciled the uncertain send first
+
+        # A pass interrupted between the lock and the decision is re-run from the queue.
+        await fire_timers(world, restarted)
+        async with restarted.begin() as session:
+            await session.execute(update(AgentEvent).where(AgentEvent.kind == "timer").values(
+                status="processing", locked_at=stale, lock_token=uuid4(),
+            ))
+        await agents.release_stale_locks(restarted)
+        llm.queue.append({"message": "Напоминаю."})
+        assert await agents.process_next_event(restarted, llm)
+        assert await agents.deliver_next_action(restarted, world.botx)
+        assert world.botx.sent[-1].body == "Напоминаю."
+    finally:
+        await restarted_engine.dispose()
+
+
+# --------------------------------------------------------------------------------------
+# LLM failures: bounded retry, nothing acted upon until the decision is valid
+# --------------------------------------------------------------------------------------
+
+
+async def test_llm_errors_retry_within_bounds_and_fail_before_any_action(world):
+    llm = ScriptedLLM(llm_outage(), llm_outage(), {"message": "с третьей попытки"})
+    assert await message(world, world.chat_a, "вопрос")
+    assert await agents.process_next_event(world.sessions, llm)
+    async with world.sessions() as session:
+        passed = await one(session, AgentPass)
+        assert passed.status == "decision_saved" and passed.attempts == 3 and passed.error is None
+    await deliver_all(world, world.botx)
+    assert [s.body for s in world.botx.sent] == ["с третьей попытки"]
+
+    # Retryable failures give up after the configured limit and are recorded.
+    failing = ScriptedLLM(*[llm_outage() for _ in range(3)])
+    assert await message(world, world.chat_a, "ещё вопрос")
+    assert await agents.process_next_event(world.sessions, failing)
+    assert len(failing.calls) == 3 == main.settings.agent_llm_max_attempts
+    # Non-retryable failures stop at the first attempt.
+    auth = ScriptedLLM(LLMProviderError(LLMErrorCode.AUTHENTICATION, "LLM authentication failed", False))
+    assert await message(world, world.chat_a, "третий вопрос")
+    assert await agents.process_next_event(world.sessions, auth)
+    assert len(auth.calls) == 1
+    async with world.sessions() as session:
+        passes = await fetch(session, AgentPass)
+        assert [(p.status, p.attempts) for p in passes] == [("decision_saved", 3), ("error", 3), ("error", 1)]
+        assert "[llm_upstream]" in passes[1].error and "[llm_authentication]" in passes[2].error
+        events = await fetch(session, AgentEvent)
+        assert [e.status for e in events] == ["done", "failed", "failed"]
+        assert "llm_upstream" in events[1].error and events[1].processed_at is not None
+        assert len(await fetch(session, AgentAction)) == 1
+    assert not await agents.deliver_next_action(world.sessions, world.botx)
+
+
+@pytest.mark.parametrize(
+    "decision",
+    [
+        {"message": "   "},
+        {"next_wake_at": "2000-01-01T00:00:00Z"},
+        {"message": "ок", "task": {"text": " "}},
+        {"message": "ок", "task": {"text": "x" * 20001}},
+        {"message": "x" * 4001},
+    ],
+)
+async def test_invalid_decisions_never_reach_the_dialog(world, decision):
+    llm = ScriptedLLM(*[decision for _ in range(3)])
+    assert await message(world, world.chat_a, "вопрос")
+    assert await agents.process_next_event(world.sessions, llm)
+    assert len(llm.calls) == 3
+    async with world.sessions() as session:
+        passed = await one(session, AgentPass)
+        event = await one(session, AgentEvent)
+        assert passed.status == "error" and "ValidationError" in passed.error
+        assert event.status == "failed" and passed.decision is None
+        assert not await fetch(session, AgentAction)
+        assert not await fetch(session, AgentTask)
+        conversation = await one(session, AgentConversation)
+        assert conversation.next_wake_at is None and conversation.schedule_version == 0
+    assert world.botx.sent == [] and world.portal.requests == []
+
+
+async def test_pass_pins_the_prompt_revision_it_started_with(world):
+    llm = ScriptedLLM({"message": "старый промпт"}, {"message": "новый промпт"})
+    assert await message(world, world.chat_a, "один")
+    await process(world, llm, world.botx)
+    async with admin_client() as admin:
+        response = await admin.put(f"/api/v1/admin/agents/{world.agent_id}", json={
+            "name": "Помощник", "internal_bot_id": str(world.internal.id),
+            "prompt": "Ты — строгий ассистент.", "expected_revision": 1, "author": "Иванов",
+        })
+        assert response.status_code == 200 and response.json()["prompt_revision"] == 2
+    assert await message(world, world.chat_a, "два")
+    await process(world, llm, world.botx)
+    assert llm.system_prompt(0).startswith("Ты — помощник команды.")
+    assert llm.system_prompt(1).startswith("Ты — строгий ассистент.")
+    async with world.sessions() as session:
+        assert [p.prompt_revision for p in await fetch(session, AgentPass)] == [1, 2]
+        revisions = await fetch(session, AgentPromptRevision)
+        assert [(r.revision, r.author) for r in revisions] == [(1, "admin"), (2, "Иванов")]
+        assert all(r.created_at is not None for r in revisions)
+        agent = await session.get(Agent, world.agent_id)
+        assert agent.prompt == "Ты — строгий ассистент." and agent.updated_by == "Иванов"
+
+
+# --------------------------------------------------------------------------------------
+# Task submission outcomes
+# --------------------------------------------------------------------------------------
+
+
+async def test_task_submission_retries_transport_failures_with_the_same_key(world):
+    world.portal.scripted = [httpx.Response(503, text="unavailable"), httpx.Response(429)]
+    _llm, task = await delegate(world)
+    assert await agents.deliver_next_action(world.sessions, world.botx)  # the reply
+    assert await agents.deliver_next_action(world.sessions, world.botx)  # task: 503 → rescheduled
+    assert not await agents.deliver_next_action(world.sessions, world.botx)  # not due yet
+    async with world.sessions() as session:
+        action = await one(session, AgentAction, AgentAction.kind == "submit_task")
+        assert action.status == "pending" and action.attempts == 1
+        assert "HTTPStatusError" in action.last_error and action.next_attempt_at is not None
+        assert (await session.get(AgentTask, task.id)).status == "pending"
+    await make_actions_due(world)
+    assert await agents.deliver_next_action(world.sessions, world.botx)  # task: 429 → rescheduled
+    async with world.sessions() as session:
+        action = await one(session, AgentAction, AgentAction.kind == "submit_task")
+        assert action.status == "pending" and action.attempts == 2
+    await make_actions_due(world)
+    assert await agents.deliver_next_action(world.sessions, world.botx)  # task: accepted
+    assert [r["task_id"] for r in world.portal.requests] == [task.task_id] * 3
+    async with world.sessions() as session:
+        action = await one(session, AgentAction, AgentAction.kind == "submit_task")
+        assert action.status == "completed" and action.attempts == 3 and action.last_error is None
+        stored = await session.get(AgentTask, task.id)
+        assert stored.status == "submitted" and stored.delivered_at is not None
+
+
+async def test_task_submission_gives_up_after_bounded_attempts_and_wakes_the_agent(world, monkeypatch):
+    monkeypatch.setattr(main.settings, "agent_task_max_attempts", 2)
+    world.portal.scripted = [httpx.Response(503, text="unavailable"), httpx.Response(503, text="unavailable")]
+    llm, task = await delegate(world)
+    await deliver_all(world, world.botx)
+    await make_actions_due(world)
+    await deliver_all(world, world.botx)
+    assert len(world.portal.requests) == 2
+    async with world.sessions() as session:
+        stored = await session.get(AgentTask, task.id)
+        assert stored.status == "delivery_failed" and stored.finished_at is not None
+        assert stored.result["error"]["code"] == "delivery_failed"
+        action = await one(session, AgentAction, AgentAction.kind == "submit_task")
+        assert action.status == "failed" and action.attempts == 2
+        wake = await one(session, AgentEvent, AgentEvent.kind == "result")
+        assert wake.payload == {
+            "task_id": task.task_id, "status": "failed", "initiator_huid": world.user_a,
+            "error": {"code": "delivery_failed", "message": "Исполнитель A2A не принял поручение после нескольких попыток."},
+        }
+    # The agent learns about the failure through a result wake, like any other outcome.
+    assert await agents.process_next_event(world.sessions, llm)
+    assert llm.envelope(1)["wake"]["kind"] == "result" and llm.envelope(1)["wake"]["status"] == "failed"
+    assert llm.envelope(1)["wake"]["error"]["code"] == "delivery_failed"
+    assert llm.envelope(1)["tasks"][0]["status"] == "delivery_failed"
+    await deliver_all(world, world.botx)
+    assert world.botx.sent[-1].body == "Понял."
+
+
+@pytest.mark.parametrize(
+    ("response", "code"),
+    [
+        (httpx.Response(409, json={"detail": {"code": "task_conflict", "message": "конфликт"}}), "task_conflict"),
+        (httpx.Response(422, json={"detail": {"code": "validation_error", "message": "невалидно"}}), "validation_error"),
+        (httpx.Response(404), "rejected"),
+        (httpx.Response(503, json={"detail": {"code": "a2a_result_route_unavailable", "message": "нет маршрута"}}),
+         "a2a_result_route_unavailable"),
+    ],
+)
+async def test_task_submission_permanent_rejections_are_not_retried(world, response, code):
+    world.portal.scripted = [response]
+    _llm, task = await delegate(world)
+    await deliver_all(world, world.botx)
+    assert len(world.portal.requests) == 1
+    async with world.sessions() as session:
+        stored = await session.get(AgentTask, task.id)
+        assert stored.status == "delivery_failed"
+        assert stored.result["error"]["code"] == code
+        action = await one(session, AgentAction, AgentAction.kind == "submit_task")
+        assert action.status == "failed" and action.attempts == 1
+        assert action.last_error.startswith(f"{code}: ")
+        wake = await one(session, AgentEvent, AgentEvent.kind == "result")
+        assert wake.payload["error"]["code"] == code and wake.payload["status"] == "failed"
+
+
+async def test_task_submission_with_mismatched_ack_is_retried_not_trusted(world):
+    world.portal.scripted = [httpx.Response(202, json={"task_id": "task-other"})]
+    _llm, task = await delegate(world)
+    await deliver_all(world, world.botx)
+    async with world.sessions() as session:
+        action = await one(session, AgentAction, AgentAction.kind == "submit_task")
+        assert action.status == "pending" and "другой task_id" in action.last_error
+        assert (await session.get(AgentTask, task.id)).status == "pending"
+        assert not await fetch(session, AgentEvent, AgentEvent.kind == "result")
+
+
+async def test_task_submission_resolves_initiator_mail_when_identity_is_not_linked(world, monkeypatch):
+    world.portal.linked.clear()
+    cts = FakeCTS()
+    created = []
+
+    async def find_user_by_ad(login, domain):
+        cts.lookups.append((login, domain))
+        return {"user_huid": world.user_a, "email": "alice@corp.test"}
+
+    cts.find_user_by_ad = find_user_by_ad
+
+    def fake_client(**kwargs):
+        created.append(kwargs)
+        return cts
+
+    monkeypatch.setattr(botx_client, "BotXClient", fake_client)
+    _llm, task = await delegate(world, identity={"ad_login": "alice", "ad_domain": "corp"})
+    await deliver_all(world, world.botx)
+    # The first attempt was refused for a missing mail; the second carried the resolved mail.
+    assert [r["user"] for r in world.portal.requests] == [
+        {"clouds": world.user_a}, {"clouds": world.user_a, "mail": "alice@corp.test"},
+    ]
+    assert cts.lookups == [("alice", "corp")]
+    assert created == [{"bot_id": world.bot_id, "cts_url": "https://cts.test", "secret_key": "cts-secret", "verify": True}]
+    async with world.sessions() as session:
+        stored = await session.get(AgentTask, task.id)
+        assert stored.status == "submitted" and stored.initiator_mail == "alice@corp.test"
+        action = await one(session, AgentAction, AgentAction.kind == "submit_task")
+        assert action.status == "completed" and action.attempts == 1
+
+
+async def test_task_submission_without_resolvable_identity_fails_with_the_portal_code(world, monkeypatch):
+    world.portal.linked.clear()
+    monkeypatch.setattr(botx_client, "BotXClient", FakeCTS)
+    _llm, task = await delegate(world, identity={"ad_login": "bob", "ad_domain": "corp"})
+    await deliver_all(world, world.botx)
+    assert len(world.portal.requests) == 1
+    async with world.sessions() as session:
+        stored = await session.get(AgentTask, task.id)
+        assert stored.status == "delivery_failed"
+        assert stored.result["error"]["code"] == "identity_not_linked"
+
+
+async def test_task_without_portal_connection_fails_visibly(world):
+    async with world.sessions.begin() as session:
+        (await session.get(NotificationIntegration, world.system_id)).outbound_url = None
+    _llm, task = await delegate(world)
+    await deliver_all(world, world.botx)
+    assert world.portal.requests == []
+    async with world.sessions() as session:
+        stored = await session.get(AgentTask, task.id)
+        assert stored.status == "delivery_failed"
+        assert stored.result["error"]["code"] == "portal_not_configured"
+
+
+async def test_failed_task_submission_can_be_retried_by_the_operator(world):
+    world.portal.scripted = [httpx.Response(409, json={"detail": {"code": "task_conflict", "message": "x"}})]
+    _llm, task = await delegate(world)
+    await deliver_all(world, world.botx)
+    async with world.sessions.begin() as session:
+        action = await one(session, AgentAction, AgentAction.kind == "submit_task")
+        assert action.status == "failed"
+        await agents.retry_action(session, action.id)
+        assert action.status == "pending"
+        assert (await session.get(AgentTask, task.id)).status == "pending"
+    assert await agents.deliver_next_action(world.sessions, world.botx)
+    assert [r["task_id"] for r in world.portal.requests] == [task.task_id] * 2
+    async with world.sessions() as session:
+        stored = await session.get(AgentTask, task.id)
+        assert stored.status == "submitted" and stored.result is None
+        action = await one(session, AgentAction, AgentAction.kind == "submit_task")
+        assert action.status == "completed" and action.attempts == 2
+
+
+# --------------------------------------------------------------------------------------
+# Group dialogs and replies
+# --------------------------------------------------------------------------------------
+
+
+async def test_group_reply_answers_in_thread_and_carries_referenced_context(world):
+    question, incoming = uuid4(), uuid4()
+    llm = ScriptedLLM({"message": "Проверю.", "task": {"text": "проверь документ"}}, {"message": "Готово."})
+    assert await agents.record_message_event(
+        world.sessions, agent_id=world.agent_id, internal_bot_id=world.internal.id, bot_id=world.bot_id,
+        chat_id=world.chat_a, chat_type="group", user_id=world.user_a, message_id=str(incoming),
+        text="проверь это", reply={"body": "Содержимое документа", "message_id": str(question)},
+    )
+    assert await agents.process_next_event(world.sessions, llm)
+    assert llm.envelope(0)["wake"] == {
+        "kind": "message", "text": "проверь это", "sender_huid": world.user_a, "chat_type": "group",
+        "message_id": str(incoming), "reply_to": {"text": "Содержимое документа", "message_id": str(question)},
+    }
+    await deliver_all(world, world.botx)
+    [sent] = world.botx.sent
+    # The reply lands under the user's message; the quoted message travels as context.
+    assert sent.method == "reply" and sent.sync_id == incoming and sent.body == "Проверю."
+    assert "reply_to" not in world.portal.requests[0]
+    assert world.portal.requests[0]["data"]["referenced_context"] == {
+        "text": "Содержимое документа", "message_id": str(question),
+    }
+    async with world.sessions() as session:
+        conversation = await one(session, AgentConversation)
+        assert conversation.chat_type == "group" and conversation.reply_to_message_id == incoming
+        stored = await one(session, AgentTask)
+        assert stored.reply_to_message_id == incoming and stored.initiator_huid == world.user_a
+
+    # In groups every incoming line is prefixed with the sender so parallel speakers stay apart.
+    assert await agents.record_message_event(
+        world.sessions, agent_id=world.agent_id, internal_bot_id=world.internal.id, bot_id=world.bot_id,
+        chat_id=world.chat_a, chat_type="group", user_id=world.user_b, message_id=str(uuid4()), text="ну что?",
+    )
+    assert await agents.process_next_event(world.sessions, llm)
+    assert llm.transcript(1)[:2] == [
+        ("user", f"[{world.user_a[:8]}] проверь это"), ("assistant", "Проверю."),
+    ]
+    assert llm.envelope(1)["wake"]["sender_huid"] == world.user_b
+
+
+# --------------------------------------------------------------------------------------
+# Admin API: prompt with revision check, journal, retries, re-binding
+# --------------------------------------------------------------------------------------
+
+
+async def test_agent_routes_to_one_of_its_configured_external_agents(world):
+    systems = "/api/v1/admin/notification-integrations"
+    catalog = f"{systems}/{world.system_id}/a2a-agents"
+    agent_url = f"/api/v1/admin/agents/{world.agent_id}"
+    paths = ("/knowledge/tasks", "/analytics/tasks", "/restricted/tasks")
+    world.portal.routes.update({path: f"a2a-token-{i}" for i, path in enumerate(paths)})
+    async with admin_client() as admin:
+        targets = []
+        for i, path in enumerate(paths):
+            body = {
+                "name": f"Исполнитель {i}", "description": f"Компетенция для {path}",
+                "endpoint": "https://portal.test" + path, "token": world.portal.routes[path],
+            }
+            target = (await admin.post(catalog, json=body)).raise_for_status().json()
+            assert "token" not in target
+            targets.append(target)
+        assert (await admin.post(catalog, json=body)).status_code == 409
+        listed = (await admin.get(systems)).raise_for_status().json()
+        assert listed[0]["a2a_agents"] == targets
+        assert all(secret not in json.dumps(listed) for secret in world.portal.routes.values())
+        agent_body = {
+            "name": "Помощник", "internal_bot_id": str(world.internal.id),
+            "external_system_id": world.system_id,
+        }
+        allowed = [target["id"] for target in targets[:2]]
+        response = await admin.put(agent_url, json=agent_body | {"a2a_target_ids": [2_147_483_647]})
+        assert response.status_code == 422
+        response = await admin.put(agent_url, json=agent_body | {"a2a_target_ids": allowed})
+        assert response.raise_for_status().json()["a2a_target_ids"] == allowed
+
+        llm = ScriptedLLM(
+            {"task": {"text": "Вычисли 21 × 2", "target": targets[2]["id"]}},
+            {"task": {"text": "Вычисли 21 × 2", "target": targets[1]["id"]}},
+            {"message": "Ответ 42."},
+        )
+        assert await message(world, world.chat_a, "Посчитай через аналитику.")
+        await process(world, llm, world.botx)
+        assert len(llm.calls) == 2
+        system_prompt = llm.system_prompt(0)
+        assert all(target["description"] in system_prompt for target in targets[:2])
+        assert targets[2]["description"] not in system_prompt
+        assert "https://portal.test" not in system_prompt
+        assert all(secret not in system_prompt for secret in world.portal.routes.values())
+        assert world.portal.received_paths == [paths[1]]
+
+        async with world.sessions() as session:
+            task = await one(session, AgentTask)
+        selected = {"id": targets[1]["id"], "name": targets[1]["name"]}
+        assert task.a2a_target == selected | {"endpoint": targets[1]["endpoint"]}
+        token = await issue_token(world, world.system_id, "a2a_results")
+        result = await admin.post("/api/v1/a2a/results", headers={"Authorization": f"Bearer {token}"}, json={
+            "event_id": "external-result", "task_id": task.task_id, "conversation_id": task.conversation_id,
+            "status": "succeeded", "result": {"text": "42"},
+        })
+        assert result.status_code == 204
+        await process(world, llm, world.botx)
+        assert world.botx.sent[-1].body == "Ответ 42."
+        journal = (await admin.get(agent_url + "/journal")).raise_for_status().json()
+        assert journal["entries"][0]["task"]["a2a_target"] == selected
+
+        queued = ScriptedLLM({"task": {"text": "Проверь документ", "target": targets[0]["id"]}})
+        assert await message(world, world.chat_a, "Проверь документ.")
+        assert await agents.process_next_event(world.sessions, queued)
+        edit_url = f"{catalog}/{targets[0]['id']}"
+        changed = {
+            "name": targets[0]["name"], "description": targets[0]["description"],
+            "endpoint": "https://portal.test/new/knowledge/tasks",
+        }
+        assert (await admin.put(edit_url, json=changed)).status_code == 422
+        assert (await admin.put(edit_url, json=changed | {"token": "replacement-token"})).is_success
+        await deliver_all(world, world.botx)
+        tasks = (await admin.get(agent_url + "/tasks")).raise_for_status().json()
+        assert tasks[0]["result"]["error"]["code"] == "a2a_target_unavailable"
+        assert world.portal.received_paths == [paths[1]]
+        await process(world, ScriptedLLM({}), world.botx)
+
+        # Explicitly empty bindings disable delegation, including the old per-bot fallback.
+        assert (await admin.put(agent_url, json=agent_body | {"a2a_target_ids": []})).is_success
+        assert await message(world, world.chat_b, "Отправь ещё раз.")
+        denied = ScriptedLLM(*[{"task": {"text": "старый маршрут"}}] * 3)
+        await process(world, denied, world.botx)
+        assert world.portal.received_paths == [paths[1]]
+        journal = (await admin.get(agent_url + "/journal")).raise_for_status().json()
+        newest = journal["entries"][0]["event"]
+        assert (newest["text"], newest["status"]) == ("Отправь ещё раз.", "failed")
+
+
+async def test_admin_agent_prompt_requires_matching_revision_and_keeps_history(world):
+    async with admin_client() as admin:
+        assert (await admin.get("/api/v1/admin/agents", headers={"X-Admin-Token": "wrong"})).status_code == 401
+        created = await admin.post("/api/v1/admin/agents", json={
+            "name": "Второй агент", "internal_bot_id": str(world.internal.id), "prompt": "Нельзя дважды",
+        })
+        assert created.status_code == 409  # the bot already has an agent
+        [info] = (await admin.get("/api/v1/admin/agents")).json()
+        assert info["id"] == world.agent_id and info["prompt_revision"] == 1
+        assert info["botx_id"] == str(world.bot_id) and info["llm_configured"] is False
+        url = f"/api/v1/admin/agents/{world.agent_id}"
+        detail = (await admin.get(url)).json()
+        assert detail["prompt"] == "Ты — помощник команды." and detail["updated_by"] == "admin"
+        assert (detail["open_tasks"], detail["pending_events"], detail["conversations"]) == (0, 0, 0)
+        assert (await admin.get("/api/v1/admin/agents/999999")).status_code == 404
+
+        base = {"name": "Помощник", "internal_bot_id": str(world.internal.id), "author": "Иванов"}
+        # Prompt changes need the revision the editor loaded; blank prompts are refused.
+        assert (await admin.put(url, json=base | {"prompt": "Новый"})).status_code == 422
+        assert (await admin.put(url, json=base | {"prompt": "  ", "expected_revision": 1})).status_code == 422
+        stale = await admin.put(url, json=base | {"prompt": "Правка Петрова", "expected_revision": 5})
+        assert stale.status_code == 409
+        assert stale.json()["detail"] == {
+            "code": "revision_conflict", "message": "Промпт уже изменён. Загрузите актуальную версию.",
+            "current_revision": 1, "current_prompt": "Ты — помощник команды.",
+        }
+        # Name-only edits do not touch the prompt.
+        renamed = await admin.put(url, json=base | {"name": "Ассистент"})
+        assert renamed.status_code == 200 and renamed.json()["prompt_revision"] == 1
+        updated = await admin.put(url, json=base | {"name": "Ассистент", "prompt": "Правка Иванова", "expected_revision": 1})
+        assert updated.status_code == 200
+        assert updated.json()["prompt_revision"] == 2 and updated.json()["updated_by"] == "Иванов"
+        again = await admin.put(url, json=base | {"name": "Ассистент", "prompt": "Правка Иванова", "expected_revision": 1})
+        assert again.status_code == 409 and again.json()["detail"]["current_prompt"] == "Правка Иванова"
+        for revision, prompt in ((2, "Правка Петрова"), (3, "Правка Иванова")):
+            response = await admin.put(url, json=base | {"name": "Ассистент", "prompt": prompt, "expected_revision": revision})
+            assert response.status_code == 200 and response.json()["prompt_revision"] == revision + 1
+        assert (await admin.get(url)).json()["prompt"] == "Правка Иванова"
+        assert (await admin.delete(url)).status_code == 204
+        assert (await admin.get(url)).status_code == 404
+    async with world.sessions() as session:
+        assert not await fetch(session, AgentPromptRevision)
+        assert not await fetch(session, Agent)
+
+
+async def test_admin_journal_and_retry_endpoints(world):
+    llm = ScriptedLLM(
+        {"message": "Привет."},                          # message → reply
+        llm_outage(), llm_outage(), llm_outage(),        # message → permanent failure
+        {"message": "Ок.", "task": {"text": "задача"}},  # message → reply + task
+        {"message": "Теперь получилось."},              # retried event → reply
+    )
+    for text in ("первый", "неудачный", "третий"):
+        await message(world, world.chat_a, text)
+    while await agents.process_next_event(world.sessions, llm):
+        pass
+    await deliver_all(world, world.botx)
+    async with admin_client() as admin:
+        url = f"/api/v1/admin/agents/{world.agent_id}"
+        journal = (await admin.get(url + "/journal")).json()
+        assert journal["next_before_id"] is None
+        assert [(e["event"]["kind"], e["event"]["status"], e["event"]["chat_id"]) for e in journal["entries"]] == [
+            ("message", "done", str(world.chat_a)), ("message", "failed", str(world.chat_a)),
+            ("message", "done", str(world.chat_a)),
+        ]
+        newest = journal["entries"][0]
+        assert newest["event"]["text"] == "третий" and newest["event"]["attempts"] == 1
+        assert newest["pass"]["prompt_revision"] == 1 and newest["pass"]["model"] == "test-model"
+        assert newest["pass"]["decision"]["task"] == {"text": "задача"}
+        assert [(a["kind"], a["status"], a["text"]) for a in newest["actions"]] == [
+            ("send_message", "completed", "Ок."), ("submit_task", "completed", None), ("poll_task", "pending", None),
+        ]
+        assert newest["task"]["text"] == "задача" and newest["task"]["status"] == "submitted"
+        oldest = journal["entries"][2]
+        assert oldest["actions"][0]["delivered_message_id"] == str(world.botx.sent[0].message_id)
+        failed = journal["entries"][1]
+        assert failed["pass"]["status"] == "error" and failed["pass"]["attempts"] == 3
+        assert failed["event"]["error"].startswith("LLM provider is unavailable")
+        assert (await admin.get(url + "/journal?before_id=3")).json()["entries"][0]["event"]["text"] == "неудачный"
+        older = (await admin.get(url + "/journal?before_id=2")).json()
+        assert [e["event"]["text"] for e in older["entries"]] == ["первый"] and older["next_before_id"] is None
+        assert (await admin.get(url + "/journal?before_id=1")).json() == {"entries": [], "next_before_id": None}
+        tasks = (await admin.get(url + "/tasks")).json()
+        assert [(t["status"], t["text"], t["chat_id"], t["initiator_huid"]) for t in tasks] == [
+            ("submitted", "задача", str(world.chat_a), world.user_a),
+        ]
+        # Retries: only failed or uncertain work may be re-queued.
+        assert (await admin.post(f"{url}/events/{failed['event']['id']}/retry")).json() == {"status": "pending"}
+        assert (await admin.post(f"{url}/events/{newest['event']['id']}/retry")).status_code == 409
+        assert (await admin.post(f"{url}/events/999999/retry")).status_code == 404
+        action_id = newest["actions"][0]["id"]
+        assert (await admin.post(f"{url}/actions/{action_id}/retry")).status_code == 409
+        assert (await admin.post(f"{url}/actions/999999/retry")).status_code == 404
+        assert (await admin.get(url)).json()["pending_events"] == 1
+    assert await agents.process_next_event(world.sessions, llm)
+    await deliver_all(world, world.botx)
+    assert world.botx.sent[-1].body == "Теперь получилось."
+    async with admin_client() as admin:
+        journal = (await admin.get(f"/api/v1/admin/agents/{world.agent_id}/journal")).json()
+        assert [e["event"]["status"] for e in journal["entries"]] == ["done", "done", "done"]
+        # The retried event keeps its pass row; attempts accumulate across runs.
+        assert journal["entries"][1]["pass"]["attempts"] == 4 and journal["entries"][1]["pass"]["error"] is None
+
+
+async def test_rebinding_the_agent_to_another_bot_stales_its_timers(world):
+    llm = ScriptedLLM({"message": "Напомню.", "next_wake_at": in_an_hour()})
+    await message(world, world.chat_a, "напомни")
+    await process(world, llm, world.botx)
+    other_bot = uuid4()
+    async with world.sessions.begin() as session:
+        session.add(Bot(id=other_bot, name="Другой бот"))
+        await session.flush()
+        other = InternalBot(name="Другой бот", template_id="agent", botx_id=other_bot)
+        session.add(other)
+        await session.flush()
+        other_id = other.id
+    async with admin_client() as admin:
+        response = await admin.put(f"/api/v1/admin/agents/{world.agent_id}", json={
+            "name": "Помощник", "internal_bot_id": str(other_id),
+        })
+        assert response.status_code == 200 and response.json()["botx_id"] == str(other_bot)
+    await fire_timers(world)
+    assert await agents.process_next_event(world.sessions, llm)
+    assert len(llm.calls) == 1, "a timer of a dialog the agent no longer serves must not fire"
+    async with world.sessions() as session:
+        conversation = await one(session, AgentConversation)
+        assert conversation.next_wake_at is None and conversation.schedule_version == 2
+        assert (await one(session, AgentEvent, AgentEvent.kind == "timer")).status == "skipped"
+
+
+# --------------------------------------------------------------------------------------
+# Template behaviour at the ingress
+# --------------------------------------------------------------------------------------
+
+
+def request_for(world, text, *, chat_type="personal", internal_id=None, metadata=None) -> HandlerRequest:
+    return HandlerRequest(
+        bot_id=str(world.bot_id), chat_id=str(world.chat_a), chat_type=chat_type, user_id=world.user_a,
+        message_id=str(uuid4()), text=text, metadata=metadata or {},
+        internal_bot_id=str(internal_id or world.internal.id),
+    )
+
+
+async def test_agent_template_records_events_and_guards_unbound_bots(world):
+    template = agents.AgentBot()
+    assert "Неизвестная команда" in (await template.dispatch(request_for(world, "/нет-такой-команды"))).text
+    assert "Напишите сообщение" in (await template.dispatch(request_for(world, "/help"))).text
+    # Group messages reach the agent only when the bot is mentioned or replied to.
+    assert (await template.dispatch(request_for(world, "флуд", chat_type="group"))).text is None
+    assert (await template.dispatch(request_for(world, "@бот привет", chat_type="group"))).text is None
+    assert (await template.dispatch(request_for(
+        world, "@бот привет", chat_type="group", metadata={"is_mentioned": True},
+    ))).text is None
+    async with world.sessions() as session:
+        events = await fetch(session, AgentEvent)
+        assert [(e.kind, e.payload["text"], e.payload["chat_type"]) for e in events] == [
+            ("message", "@бот привет", "group"),
+        ]
+        assert events[0].payload["identity"] == {"ad_login": None, "ad_domain": None}
+        assert events[0].payload["referenced_context"] is None
+    # Without an agent the user gets an explanation instead of silence.
+    async with world.sessions.begin() as session:
+        unbound = InternalBot(name="Без агента", template_id="agent")
+        session.add(unbound)
+        await session.flush()
+        unbound_id = unbound.id
+    reply = await template.dispatch(request_for(world, "привет", internal_id=unbound_id))
+    assert reply.text == "К этому боту не подключён агент. Обратитесь к администратору."
+    async with world.sessions() as session:
+        assert len(await fetch(session, AgentEvent)) == 1
+
+
+# --------------------------------------------------------------------------------------
+# Model connections (AI section) and per-agent LLM clients
+# --------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("http://portal.test/api/v1/a2a/tasks", "http://portal.test/api/v1/a2a/tasks"),
+        # The Kopatych integration stores the legacy assignments URL; A2A lives beside it.
+        ("http://portal.test:8080/api/v1/integrations/assignments", "http://portal.test:8080/api/v1/a2a/tasks"),
+        ("http://portal.test/api/v1/integrations/assignments/", "http://portal.test/api/v1/a2a/tasks"),
+        ("http://portal.test/api/v1/a2a", "http://portal.test/api/v1/a2a/tasks"),
+        ("http://portal.test/api/v1", "http://portal.test/api/v1/a2a/tasks"),
+        ("http://portal.test", "http://portal.test/api/v1/a2a/tasks"),
+    ],
+)
+def test_a2a_tasks_url_resolves_the_portal_route(url, expected):
+    assert agents.a2a_tasks_url(url) == expected
+
+
+def test_a2a_tasks_url_rejects_credentials_and_parameters():
+    for bad in ("http://u:p@portal.test/api/v1/a2a/tasks", "http://portal.test/api/v1/a2a/tasks?x=1",
+                "http://portal.test/api/v1/a2a/tasks#frag"):
+        with pytest.raises(ValueError):
+            agents.a2a_tasks_url(bad)
+
+async def create_llm(world, **overrides) -> dict:
+    body = {
+        "name": "GPT", "connector": "openai_http", "base_url": "https://llm.test/v1/",
+        "model": "gpt-4o-mini", "api_key": "sk-llm-secret", **overrides,
+    }
+    async with admin_client() as admin:
+        response = await admin.post("/api/v1/admin/llms", json=body)
+        assert response.status_code == 201, response.text
+        return response.json()
+
+
+async def test_llm_connections_are_managed_and_checked_like_the_portal(world):
+    async with admin_client() as admin:
+        url = "/api/v1/admin/llms"
+        assert (await admin.get(url)).json() == []
+        assert (await admin.post(url, json={"name": "X", "base_url": "ftp://llm.test", "model": "m"})).status_code == 422
+        assert (await admin.post(url, json={"name": "X", "base_url": "https://u:p@llm.test", "model": "m"})).status_code == 422
+        assert (await admin.post(url, json={"name": "X", "base_url": "https://llm.test", "model": "  "})).status_code == 422
+        assert (await admin.post(url, json={"name": "  ", "base_url": "https://llm.test", "model": "m"})).status_code == 422
+        assert (await admin.post(url, json={"name": "X", "connector": "grpc", "base_url": "https://llm.test", "model": "m"})).status_code == 422
+        created = await admin.post(url, json={
+            "name": "GPT", "connector": "openai_http", "base_url": "https://llm.test/v1/",
+            "model": "gpt-4o-mini", "api_key": "sk-llm-secret",
+        })
+        info = created.json()
+        assert info["connector"] == "openai_http" and info["connector_name"] == "OpenAI-совместимый"
+        assert info["base_url"] == "https://llm.test/v1" and info["has_key"] is True
+        assert "sk-llm-secret" not in created.text  # the key is never echoed back
+        assert (await admin.get(url)).json()[0]["agents"] == []
+
+        # The check sends a minimal completion through the runtime adapter.
+        check = await admin.post(f"{url}/{info['id']}/check")
+        assert check.status_code == 200 and check.json()["status"] == "healthy"
+        assert check.json()["model"] == "served-model" and check.json()["latency_ms"] >= 0
+        request = world.llm_endpoint.requests[-1]
+        assert request["url"] == "https://llm.test/v1/chat/completions"
+        assert request["headers"]["authorization"] == "Bearer sk-llm-secret"
+        assert request["body"]["model"] == "gpt-4o-mini"
+        assert request["body"]["messages"] == [{"role": "user", "content": "Hi"}] and request["body"]["max_tokens"] == 8
+        # A 429 proves the route, model and credentials; an auth failure does not.
+        world.llm_endpoint.scripted = [httpx.Response(429, headers={"Retry-After": "3"}, json={"error": {"message": "slow"}})]
+        degraded = (await admin.post(f"{url}/{info['id']}/check")).json()
+        assert degraded["status"] == "degraded" and "rate limit" in degraded["warning"]
+        world.llm_endpoint.scripted = [httpx.Response(401, json={"error": {"message": "Incorrect API key provided: sk-llm-secret"}})]
+        unavailable = (await admin.post(f"{url}/{info['id']}/check")).json()
+        assert unavailable["status"] == "unavailable" and "[llm_authentication]" in unavailable["error"]
+        assert "sk-llm-secret" not in unavailable["error"]
+        assert (await admin.post(f"{url}/999999/check")).status_code == 404
+
+        # LiteLLM uses its own header instead of Authorization.
+        lite = (await admin.post(url, json={
+            "name": "Lite", "connector": "litellm_http", "base_url": "https://llm.test/litellm",
+            "model": "claude", "api_key": "lk-1",
+        })).json()
+        assert lite["connector_name"] == "LiteLLM"
+        await admin.post(f"{url}/{lite['id']}/check")
+        headers = world.llm_endpoint.requests[-1]["headers"]
+        assert headers["x-litellm-api-key"] == "lk-1" and "authorization" not in headers
+        assert world.llm_endpoint.requests[-1]["url"] == "https://llm.test/litellm/chat/completions"
+
+        # Updates: a blank key keeps the stored one, clear_api_key removes it, a new key rotates it.
+        body = {"name": "GPT", "base_url": "https://llm.test/v1", "model": "gpt-4o"}
+        assert (await admin.put(f"{url}/{info['id']}", json=body)).json()["has_key"] is True
+        assert (await admin.put(f"{url}/{info['id']}", json=body | {"clear_api_key": True})).json()["has_key"] is False
+        rotated = (await admin.put(f"{url}/{info['id']}", json=body | {"api_key": "sk-new"})).json()
+        assert rotated["has_key"] is True and rotated["model"] == "gpt-4o" and rotated["connector"] == "openai_http"
+        assert (await admin.put(f"{url}/999999", json=body)).status_code == 404
+        assert (await admin.delete(f"{url}/{lite['id']}")).status_code == 204
+        assert [item["name"] for item in (await admin.get(url)).json()] == ["GPT"]
+        assert (await admin.delete(f"{url}/{lite['id']}")).status_code == 404
+    async with world.sessions() as session:
+        assert len(await fetch(session, AgentLLM)) == 1
+
+
+async def test_agent_on_its_own_llm_connection_follows_edits_without_restart(world):
+    llm = await create_llm(world)
+    async with admin_client() as admin:
+        response = await admin.put(f"/api/v1/admin/agents/{world.agent_id}", json={
+            "name": "Помощник", "internal_bot_id": str(world.internal.id), "llm_id": llm["id"],
+        })
+        assert response.status_code == 200, response.text
+        assert response.json()["llm_name"] == "GPT" and response.json()["llm_configured"] is True
+        [info] = (await admin.get("/api/v1/admin/agents")).json()
+        assert info["llm_id"] == llm["id"] and info["llm_name"] == "GPT" and info["llm_model"] == "gpt-4o-mini"
+        unknown = await admin.put(f"/api/v1/admin/agents/{world.agent_id}", json={
+            "name": "Помощник", "internal_bot_id": str(world.internal.id), "llm_id": 999999,
+        })
+        assert unknown.status_code == 404
+
+    world.llm_endpoint.content = json.dumps({"message": "ответ от gpt-4o-mini"})
+    registry = agents.LLMRegistry(world.sessions)
+    try:
+        await message(world, world.chat_a, "вопрос")
+        assert await agents.process_next_event(world.sessions, registry)
+        request = world.llm_endpoint.requests[-1]
+        assert request["body"]["model"] == "gpt-4o-mini" and request["headers"]["authorization"] == "Bearer sk-llm-secret"
+        system, envelope = request["body"]["messages"][0], json.loads(request["body"]["messages"][-1]["content"])
+        assert system["role"] == "system" and "Ты — помощник команды." in system["content"]
+        assert envelope["wake"]["kind"] == "message"
+        # Unchanged connections reuse their client; an edited one replaces it.
+        before = await registry.client_for(llm["id"])
+        assert await registry.client_for(llm["id"]) is before
+        async with admin_client() as admin:
+            edited = await admin.put(f"/api/v1/admin/llms/{llm['id']}", json={
+                "name": "GPT", "base_url": "https://llm.test/v1", "model": "gpt-4o", "api_key": "sk-2",
+            })
+            assert edited.status_code == 200
+        replaced = await registry.client_for(llm["id"])
+        assert replaced is not before and replaced.model == "gpt-4o"
+        await deliver_all(world, world.botx)
+        assert world.botx.sent[-1].body == "ответ от gpt-4o-mini"
+        await message(world, world.chat_a, "ещё")
+        assert await agents.process_next_event(world.sessions, registry)
+        request = world.llm_endpoint.requests[-1]
+        assert request["body"]["model"] == "gpt-4o" and request["headers"]["authorization"] == "Bearer sk-2"
+        async with world.sessions() as session:
+            assert [p.model for p in await fetch(session, AgentPass)] == ["gpt-4o-mini", "gpt-4o"]
+    finally:
+        await registry.aclose()
+    # Deleting the connection detaches the agent; it then falls back to the gateway settings.
+    async with admin_client() as admin:
+        assert (await admin.delete(f"/api/v1/admin/llms/{llm['id']}")).status_code == 204
+        info = (await admin.get(f"/api/v1/admin/agents/{world.agent_id}")).json()
+        assert info["llm_id"] is None and info["llm_configured"] is False
+
+
+async def test_bot_dialog_attaches_the_agent_brain(world):
+    llm = ScriptedLLM({"message": "Напомню.", "next_wake_at": in_an_hour()})
+    await message(world, world.chat_a, "напомни")
+    await process(world, llm, world.botx)
+    async with admin_client() as admin:
+        bots_url = "/api/v1/admin/internal-bots"
+        agents_url = "/api/v1/admin/agents"
+        # An agent created in the AI section has no bot until one is chosen for it.
+        created = await admin.post(agents_url, json={"name": "Мозг", "prompt": "Думай."})
+        assert created.status_code == 201 and created.json()["internal_bot_id"] is None
+        brain_id = created.json()["id"]
+        second = (await admin.post(bots_url, json={"name": "Второй", "template_id": "agent"})).json()
+        first_body = {
+            "name": "Агент", "template_id": "agent", "botx_id": str(world.bot_id),
+            "external_system_id": world.system_id, "agent_id": world.agent_id,
+        }
+        second_body = {"name": "Второй", "template_id": "agent"}
+
+        # Attach from the bot side; both views show the same link.
+        attached = await admin.put(f"{bots_url}/{second['id']}", json=second_body | {"agent_id": brain_id})
+        assert attached.status_code == 200, attached.text
+        assert attached.json()["agent_id"] == brain_id and attached.json()["agent_name"] == "Мозг"
+        listed = {item["id"]: item for item in (await admin.get(agents_url)).json()}
+        assert listed[brain_id]["internal_bot_id"] == second["id"]
+        assert (await admin.get(bots_url)).json()[-1]["agent_name"] in {"Мозг", "Помощник"}
+
+        # One bot per agent: the brain cannot be attached to a second bot while bound.
+        busy = await admin.put(f"{bots_url}/{world.internal.id}", json=first_body | {"agent_id": brain_id})
+        assert busy.status_code == 409
+        # One agent per bot: choosing another agent swaps the brain and unbinds the previous one.
+        detached = await admin.put(f"{bots_url}/{second['id']}", json=second_body | {"agent_id": None})
+        assert detached.json()["agent_id"] is None
+        swapped = await admin.put(f"{bots_url}/{world.internal.id}", json=first_body | {"agent_id": brain_id})
+        assert swapped.status_code == 200 and swapped.json()["agent_name"] == "Мозг"
+        previous = (await admin.get(f"{agents_url}/{world.agent_id}")).json()
+        assert previous["internal_bot_id"] is None and previous["botx_id"] is None
+        # The unbound agent's timers are stale: they must not fire into the bot it left.
+        async with world.sessions() as session:
+            conversation = await one(session, AgentConversation)
+            assert conversation.next_wake_at is None and conversation.schedule_version == 2
+        # The new brain receives the bot's messages; the unbound one gets nothing.
+        assert await main.dispatch_queued_message(world.internal, world.bot_id, world.chat_b, {
+            "text": "привет", "message_id": str(uuid4()), "sender_id": world.user_b,
+        }) == ""
+        async with world.sessions() as session:
+            events = await fetch(session, AgentEvent, AgentEvent.kind == "message")
+            brain_events = [e for e in events if e.conversation_id == f"{world.bot_id}:{world.chat_b}"]
+            assert len(brain_events) == 1
+            conversation = await session.get(AgentConversation, brain_events[0].conversation_id)
+            assert conversation.agent_id == brain_id
+        # Unknown agents are refused; deleting the bot removes its brain with it.
+        assert (await admin.put(f"{bots_url}/{second['id']}", json=second_body | {"agent_id": 999999})).status_code == 404
+        assert (await admin.delete(f"{bots_url}/{world.internal.id}")).status_code == 204
+        assert (await admin.get(f"{agents_url}/{brain_id}")).status_code == 404

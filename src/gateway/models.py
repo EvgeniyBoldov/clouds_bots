@@ -11,6 +11,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -119,6 +120,19 @@ class NotificationIntegration(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class ExternalA2AAgent(Base):
+    __tablename__ = "external_a2a_agents"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    integration_id: Mapped[int] = mapped_column(
+        ForeignKey("notification_integrations.id", ondelete="CASCADE"), index=True,
+    )
+    name: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(Text)
+    endpoint: Mapped[str] = mapped_column(String(2048))
+    token: Mapped[str] = mapped_column(Text)
+    __table_args__ = (UniqueConstraint("integration_id", "endpoint", name="uq_external_a2a_agent_route"),)
+
+
 class NotificationToken(Base):
     __tablename__ = "notification_tokens"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -201,3 +215,200 @@ class AssignmentEvent(Base):
     payload: Mapped[dict] = mapped_column(JSONB)
     delivered_message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     __table_args__ = (UniqueConstraint("request_id", "sequence"),)
+
+
+class AgentLLM(Base):
+    """A model connection (portal ``model_registry`` connector): OpenAI-compatible or LiteLLM."""
+    __tablename__ = "agent_llms"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(200))
+    connector: Mapped[str] = mapped_column(String(32), default="openai_http", server_default="openai_http")
+    base_url: Mapped[str] = mapped_column(String(500))
+    model: Mapped[str] = mapped_column(String(255))
+    api_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),
+    )
+
+
+class Agent(Base):
+    """An LLM-driven agent bound to at most one internal bot; the prompt is versioned.
+
+    The agent can be created before the bot exists (``internal_bot_id`` is NULL until an
+    administrator attaches it as the bot's brain).
+    """
+    __tablename__ = "agents"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(200))
+    internal_bot_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("internal_bots.id", ondelete="CASCADE"), unique=True, nullable=True,
+    )
+    llm_id: Mapped[int | None] = mapped_column(
+        ForeignKey("agent_llms.id", ondelete="SET NULL"), nullable=True,
+    )
+    external_system_id: Mapped[int | None] = mapped_column(
+        ForeignKey("notification_integrations.id", ondelete="SET NULL"),
+    )
+    a2a_targets_configured: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    prompt: Mapped[str] = mapped_column(Text)
+    prompt_revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    updated_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),
+    )
+
+
+class AgentA2ATarget(Base):
+    __tablename__ = "agent_a2a_targets"
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agents.id", ondelete="CASCADE"), primary_key=True)
+    target_id: Mapped[int] = mapped_column(
+        ForeignKey("external_a2a_agents.id", ondelete="CASCADE"), primary_key=True, index=True,
+    )
+
+
+class AgentPromptRevision(Base):
+    """Immutable prompt text per revision so a pass can always read the version it pinned."""
+    __tablename__ = "agent_prompt_revisions"
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agents.id", ondelete="CASCADE"), primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    prompt: Mapped[str] = mapped_column(Text)
+    author: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class AgentConversation(Base):
+    """One dialog of a bot (chat) driven by an agent.
+
+    ``conversation_id`` is the external dialog identifier from the A2A contract and the
+    primary key of the other agent tables.
+    """
+    __tablename__ = "agent_conversations"
+    conversation_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agents.id", ondelete="CASCADE"), index=True)
+    internal_bot_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    bot_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("bots.id", ondelete="CASCADE"))
+    chat_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    chat_type: Mapped[str] = mapped_column(String(16))
+    next_wake_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    schedule_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    initiator_huid: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    reply_to_message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (UniqueConstraint("agent_id", "chat_id"), Index("ix_agent_conversations_wake", "next_wake_at"))
+
+
+class AgentEvent(Base):
+    """Durable wake-up queue: bot messages, timers and A2A results with a unique source key."""
+    __tablename__ = "agent_events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("agent_conversations.conversation_id", ondelete="CASCADE"))
+    source_key: Mapped[str] = mapped_column(String(320), unique=True)
+    kind: Mapped[str] = mapped_column(String(16))
+    payload: Mapped[dict] = mapped_column(JSONB)
+    status: Mapped[str] = mapped_column(String(16), default="pending", server_default="pending")
+    not_before: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lock_token: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    __table_args__ = (Index("ix_agent_events_due", "status", "not_before", "id"),)
+
+
+class AgentPass(Base):
+    """One LLM pass over one event; its state is separate from task and delivery state."""
+    __tablename__ = "agent_passes"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    event_id: Mapped[int] = mapped_column(ForeignKey("agent_events.id", ondelete="CASCADE"), unique=True)
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("agent_conversations.conversation_id", ondelete="CASCADE"))
+    prompt_revision: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(16), server_default="processing")
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    model: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    decision: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AgentMessage(Base):
+    """Dialog transcript seen by the agent: incoming user messages and outgoing agent replies."""
+    __tablename__ = "agent_messages"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("agent_conversations.conversation_id", ondelete="CASCADE"))
+    message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    sender_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    direction: Mapped[str] = mapped_column(String(16))
+    body: Mapped[str] = mapped_column(Text)
+    event_id: Mapped[int | None] = mapped_column(ForeignKey("agent_events.id", ondelete="SET NULL"), nullable=True)
+    pass_id: Mapped[int | None] = mapped_column(ForeignKey("agent_passes.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (Index("ix_agent_messages_dialog", "conversation_id", "id"),)
+
+
+class AgentTask(Base):
+    """A delegation to Pochemuchka; ``task_id`` is assigned once and used as the idempotency key."""
+    __tablename__ = "agent_tasks"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(255), unique=True)
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("agent_conversations.conversation_id", ondelete="CASCADE"))
+    internal_bot_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    bot_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    chat_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    reply_to_message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    initiator_huid: Mapped[str] = mapped_column(String(200))
+    initiator_mail: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    initiator_identity: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    pass_id: Mapped[int | None] = mapped_column(ForeignKey("agent_passes.id", ondelete="SET NULL"), nullable=True)
+    external_system_id: Mapped[int | None] = mapped_column(ForeignKey("notification_integrations.id", ondelete="SET NULL"), nullable=True)
+    a2a_target: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    text: Mapped[str] = mapped_column(Text)
+    referenced_context: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="pending", server_default="pending")
+    result: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (Index("ix_agent_tasks_dialog", "conversation_id", "status"),)
+
+
+class AgentResult(Base):
+    """The single terminal A2A outcome accepted for a task, stored with the exact body."""
+    __tablename__ = "agent_results"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    task_id: Mapped[str] = mapped_column(ForeignKey("agent_tasks.task_id", ondelete="CASCADE"), unique=True)
+    event_id: Mapped[str] = mapped_column(String(255))
+    conversation_id: Mapped[str] = mapped_column(String(255))
+    status: Mapped[str] = mapped_column(String(24))
+    payload: Mapped[dict] = mapped_column(JSONB)
+    raw: Mapped[dict] = mapped_column(JSONB)
+    integration_id: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class AgentAction(Base):
+    """Outgoing work (BotX send or task submission) delivered independently under a durable key."""
+    __tablename__ = "agent_actions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    pass_id: Mapped[int] = mapped_column(ForeignKey("agent_passes.id", ondelete="CASCADE"))
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("agent_conversations.conversation_id", ondelete="CASCADE"))
+    kind: Mapped[str] = mapped_column(String(16))
+    dedup_key: Mapped[str] = mapped_column(String(320), unique=True)
+    task_id: Mapped[str | None] = mapped_column(ForeignKey("agent_tasks.task_id", ondelete="SET NULL"), nullable=True)
+    message_ref: Mapped[int | None] = mapped_column(ForeignKey("agent_messages.id", ondelete="SET NULL"), nullable=True)
+    bot_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    chat_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    payload: Mapped[dict] = mapped_column(JSONB)
+    status: Mapped[str] = mapped_column(String(16), default="pending", server_default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lock_token: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    delivered_message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    __table_args__ = (Index("ix_agent_actions_due", "status", "next_attempt_at", "id"),)

@@ -22,6 +22,22 @@ class Settings(BaseSettings):
     kopatych_connector_id: str = "express"
     kopatych_timezone: str = "Europe/Moscow"
     kopatych_delivery_mode: Literal["push", "poll"] = "poll"
+    # Agent (LLM + A2A). The connector id is shared with the legacy assignment integration.
+    agent_llm_base_url: str = ""
+    agent_llm_api_key: SecretStr = SecretStr("")
+    agent_llm_model: str = ""
+    agent_llm_timeout: float = Field(default=60.0, gt=0)
+    agent_llm_max_attempts: int = Field(default=3, ge=1, le=10)
+    agent_llm_max_tokens: int = Field(default=2048, ge=1)
+    agent_llm_temperature: float = Field(default=0.2, ge=0)
+    agent_llm_verify_tls: bool = True
+    agent_history_max_messages: int = Field(default=100, ge=1)
+    agent_history_max_chars: int = Field(default=24000, ge=1000)
+    # Must exceed the worst case of one pass (LLM attempts × timeout + backoff).
+    agent_lock_stale_seconds: float = Field(default=300.0, gt=0)
+    agent_message_max_attempts: int = Field(default=3, ge=1)
+    agent_task_max_attempts: int = Field(default=8, ge=1)
+    agent_task_poll_seconds: float = Field(default=5.0, gt=0)
     log_level: str = "INFO"
 
 

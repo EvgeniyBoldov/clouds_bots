@@ -42,6 +42,7 @@
             <button class="side-link active" type="button" data-section="botx" aria-current="page"><span class="nav-icon" aria-hidden="true">▦</span><span>BotX</span><span id="bot-count" class="nav-count">—</span></button>
             <button class="side-link" type="button" data-section="bots"><span class="nav-icon" aria-hidden="true">◇</span><span>Внутренние боты</span></button>
             <button class="side-link" type="button" data-section="integrations"><span class="nav-icon" aria-hidden="true">⇄</span><span>Внешние системы</span></button>
+            <button class="side-link" type="button" data-section="ai"><span class="nav-icon" aria-hidden="true">✦</span><span>AI</span></button>
           </nav>
           <div class="sidebar-note"><span class="live-dot"></span>Подключено к сервису<small>Административный доступ</small></div>
         </aside>
@@ -81,10 +82,29 @@
             <section id="integrations-section" class="section-stack" hidden aria-labelledby="integrations-heading">
               <section class="panel">
                 <div class="panel-heading">
-                  <div><h2 id="integrations-heading">Внешние системы</h2><p>Настройте уведомления в BotX и запросы внутренних ботов к внешним API.</p></div>
+                  <div><h2 id="integrations-heading">Внешние системы</h2><p>Уведомления в BotX, API для ботов и внешние агенты A2A.</p></div>
                   <button type="button" class="button button-quiet help-icon" data-help-section="integrations" aria-label="Справка по внешним системам" aria-haspopup="dialog" title="Справка">?</button>
                 </div>
                 <div id="integrations-list" class="data-list"></div>
+              </section>
+            </section>
+            <section id="ai-section" class="section-stack" hidden aria-labelledby="ai-heading">
+              <section class="panel" aria-labelledby="llms-heading">
+                <div class="panel-heading">
+                  <div><h2 id="llms-heading">LLM-подключения</h2><p>Модели, к которым обращаются агенты: OpenAI-совместимые endpoint и LiteLLM.</p></div>
+                  <div class="list-actions">
+                    <span id="llms-badge" class="count-badge">0</span>
+                    <button id="create-llm-button" class="button button-quiet" type="button" aria-haspopup="dialog" aria-controls="llm-dialog">+ LLM</button>
+                  </div>
+                </div>
+                <div id="llms-list" class="data-list"></div>
+              </section>
+              <section class="panel" aria-labelledby="agents-heading">
+                <div class="panel-heading">
+                  <div><h2 id="agents-heading">Агенты</h2><p>Отвечают в диалогах и делегируют задачи доступным внешним агентам.</p></div>
+                  <button type="button" class="button button-quiet help-icon" data-help-section="ai" aria-label="Справка по AI" aria-haspopup="dialog" title="Справка">?</button>
+                </div>
+                <div id="agents-list" class="data-list"></div>
               </section>
             </section>
           </div>
@@ -149,6 +169,11 @@
             <label class="field-label" for="internal-external-system">Внешняя система для запросов бота</label>
             <select id="internal-external-system" name="external_system_id"></select>
           </div>
+          <div class="form-field form-field-wide">
+            <label class="field-label" for="internal-agent">Агент (мозг)</label>
+            <select id="internal-agent" name="agent_id"></select>
+            <p class="field-help">LLM-агент, который отвечает за бота в диалогах. Создаётся во вкладке <strong>AI</strong>; один агент — один бот.</p>
+          </div>
           <div class="check-fields form-field-wide">
             <label><input type="checkbox" name="groups_enabled" checked> Обрабатывать групповые чаты</label>
             <label><input type="checkbox" name="group_history_enabled" checked> Сохранять историю групп</label>
@@ -184,6 +209,110 @@
           <div class="form-actions modal-actions">
             <button class="button button-quiet" type="button" data-close-dialog>Отмена</button>
             <button class="button button-primary" type="submit">Добавить систему</button>
+          </div>
+        </form>
+      </dialog>
+      <dialog id="a2a-target-dialog" class="panel create-dialog" aria-labelledby="a2a-target-heading">
+        <div class="panel-heading"><div><h2 id="a2a-target-heading">Внешний агент A2A</h2><p id="a2a-target-system"></p></div></div>
+        <form class="bot-form">
+          <div class="form-field">
+            <label class="field-label" for="a2a-target-name">Название</label>
+            <input id="a2a-target-name" name="name" maxlength="200" required>
+          </div>
+          <div class="form-field form-field-wide">
+            <label class="field-label" for="a2a-target-description">Описание возможностей</label>
+            <textarea id="a2a-target-description" name="description" rows="4" maxlength="1500" required></textarea>
+            <p class="field-help">По этому описанию модель выбирает исполнителя. Укажите, какие задачи ему стоит поручать.</p>
+          </div>
+          <div class="form-field form-field-wide">
+            <label class="field-label" for="a2a-target-endpoint">Адрес приёма поручений</label>
+            <input id="a2a-target-endpoint" name="endpoint" type="url" maxlength="2048" placeholder="https://example.org/agents/knowledge/tasks" required>
+          </div>
+          <div class="form-field form-field-wide">
+            <label class="field-label" for="a2a-target-token">Bearer-токен</label>
+            <input id="a2a-target-token" name="token" type="password" maxlength="4096" autocomplete="new-password" required>
+            <p id="a2a-target-token-help" class="field-help" hidden>Оставьте пустым, чтобы сохранить токен. Для нового адреса введите токен заново.</p>
+          </div>
+          <p class="create-error" role="alert" hidden></p>
+          <div class="form-actions modal-actions"><button class="button button-quiet" type="button" data-close-dialog>Отмена</button><button class="button button-primary" type="submit">Сохранить</button></div>
+        </form>
+      </dialog>
+      <dialog id="llm-dialog" class="panel create-dialog" aria-labelledby="llm-dialog-heading">
+        <div class="panel-heading"><div><h2 id="llm-dialog-heading">Новое LLM-подключение</h2><p>OpenAI-совместимый <code>POST /chat/completions</code> или LiteLLM-прокси.</p></div></div>
+        <form id="llm-form" class="bot-form">
+          <div class="form-field">
+            <label class="field-label" for="llm-name">Название</label>
+            <input id="llm-name" name="name" maxlength="200" placeholder="GPT-4o mini" required>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="llm-connector">Тип</label>
+            <select id="llm-connector" name="connector" required>
+              <option value="openai_http">OpenAI-совместимый (Authorization: Bearer)</option>
+              <option value="litellm_http">LiteLLM (X-Litellm-Api-Key)</option>
+            </select>
+          </div>
+          <div class="form-field form-field-wide">
+            <label class="field-label" for="llm-base-url">Адрес API</label>
+            <input id="llm-base-url" name="base_url" type="url" maxlength="500" placeholder="https://api.openai.com/v1" autocomplete="url" required>
+            <p class="field-help">Базовый адрес без <code>/chat/completions</code>: шлюз добавит путь сам.</p>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="llm-model">Модель</label>
+            <input id="llm-model" name="model" maxlength="255" placeholder="gpt-4o-mini" required>
+          </div>
+          <div class="form-field form-field-wide" id="llm-key-field">
+            <label class="field-label" for="llm-api-key">Токен</label>
+            <input id="llm-api-key" name="api_key" type="password" maxlength="4096" autocomplete="new-password">
+            <p class="field-help" id="llm-key-help">Ключ провайдера. Сохраняется на сервере и не показывается обратно.</p>
+            <label class="check-label"><input type="checkbox" name="clear_api_key"> Удалить сохранённый ключ</label>
+          </div>
+          <p class="create-error" role="alert" hidden></p>
+          <div class="form-actions modal-actions">
+            <button class="button button-quiet" type="button" data-close-dialog>Отмена</button>
+            <button class="button button-primary" type="submit">Добавить LLM</button>
+          </div>
+        </form>
+      </dialog>
+      <dialog id="agent-dialog" class="panel create-dialog" aria-labelledby="agent-dialog-heading">
+        <div class="panel-heading"><div><h2 id="agent-dialog-heading">Новый агент</h2><p>Агент привязывается к внутреннему боту типа «Агент» и отвечает в его диалогах.</p></div></div>
+        <form id="agent-form" class="bot-form">
+          <div class="form-field">
+            <label class="field-label" for="agent-name">Название</label>
+            <input id="agent-name" name="name" maxlength="200" required>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="agent-internal-bot">Внутренний бот</label>
+            <select id="agent-internal-bot" name="internal_bot_id"></select>
+            <p class="field-help">Можно привязать позже из карточки бота («Агент (мозг)»).</p>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="agent-llm">LLM</label>
+            <select id="agent-llm" name="llm_id"></select>
+            <p class="field-help">Модель, через которую думает агент. «По умолчанию» — настройки шлюза <code>GATEWAY_AGENT_LLM_*</code>.</p>
+          </div>
+          <fieldset class="route-settings form-field-wide">
+            <legend>Внешние агенты A2A</legend>
+            <label id="agent-legacy-a2a" class="check-label" hidden>
+              <input type="checkbox" name="legacy_a2a"> Использовать прежнюю настройку A2A
+            </label>
+            <div id="agent-a2a-targets" class="a2a-target-options"></div>
+            <p class="field-help">Модель получает имена и описания выбранных исполнителей и может назначить одного на поручение.</p>
+          </fieldset>
+          <div class="form-field form-field-wide">
+            <p id="agent-revision-info" class="field-help"></p>
+            <label class="field-label" for="agent-prompt">Промпт агента</label>
+            <textarea id="agent-prompt" name="prompt" class="prompt-editor" rows="18" maxlength="200000" spellcheck="false" required></textarea>
+            <p class="field-help">Полный текст системного промпта. Каждое сохранение создаёт новую ревизию; начатые проходы продолжают работать на своей ревизии.</p>
+          </div>
+          <div id="agent-conflict" class="conflict-panel form-field-wide" hidden>
+            <p><strong>Промпт уже изменён.</strong> <span id="agent-conflict-info"></span> Ваш текст остался в редакторе. Сверьте его с актуальной версией и сохраните снова — она будет перезаписана вашим текстом.</p>
+            <details><summary>Показать актуальную версию</summary><pre id="agent-current-prompt"></pre></details>
+            <div class="form-actions"><button id="agent-take-current" class="button button-quiet" type="button">Взять актуальную версию вместо моего текста</button></div>
+          </div>
+          <p class="create-error" role="alert" hidden></p>
+          <div class="form-actions modal-actions">
+            <button class="button button-quiet" type="button" data-close-dialog>Отмена</button>
+            <button class="button button-primary" type="submit">Создать агента</button>
           </div>
         </form>
       </dialog>
@@ -330,6 +459,32 @@
           <p>Подставьте полученный <code>job_id</code>. Ответ содержит <code>job_id</code>, <code>status</code> и <code>attempts</code>. <code>pending</code> означает ожидание, <code>processing</code> — отправку, <code>completed</code> — подтверждение от BotX, <code>failed</code> — неудачу после трёх попыток. Те же статусы видны в журнале системы.</p>
           <p><code>401</code> — API-ключ отсутствует, неверен или отозван. <code>403</code> — отправка через этот BotX или в этот чат не разрешена. <code>404</code> — подключение или задача недоступны для этого API-ключа. <code>422</code> — неверный формат запроса.</p>
           <p>Пути <code>/api/v1/notifications</code> и <code>/api/v1/notifications/{job_id}</code> принимают тот же формат. Каждый POST создаёт отдельную задачу.</p>
+        </section>
+      </template>
+
+      <template id="help-ai">
+        <section>
+          <h3>Как работает агент</h3>
+          <p>Агент — мозг внутреннего бота. Сообщение пользователя, таймер и результат поручения попадают в очередь диалога. Агент отвечает в чат и при необходимости делегирует задачу внешнему агенту A2A. Результат снова запускает обработку диалога.</p>
+          <p>В личном чате нужен выданный доступ. В группе агент реагирует на упоминания бота и на ответы на его сообщения.</p>
+        </section>
+        <section>
+          <h3>Что нужно настроить</h3>
+          <ol>
+            <li><strong>LLM-подключение</strong>: адрес API, тип (OpenAI-совместимый или LiteLLM), токен и имя модели. Кнопка «Проверить связь» отправляет короткий запрос через тот же адаптер, которым пользуется агент; ответ 429 считается доступностью — маршрут, модель и ключ действительны.</li>
+            <li><strong>Агент</strong>: выберите LLM, вставьте промпт и сохраните. Бота можно выбрать сразу или позже.</li>
+            <li><strong>Внутренний бот</strong> типа «Агент»: в его карточке выберите агента в поле «Агент (мозг)». Один агент — один бот.</li>
+            <li>Добавьте исполнителей в карточки внешних систем и выберите доступных в карточке агента. Шлюз опрашивает адрес поручения с тем же Bearer-токеном, который использует при постановке задачи.</li>
+          </ol>
+          <p>Без LLM-подключения агент использует настройки шлюза <code>GATEWAY_AGENT_LLM_*</code>. Если не задано ни то, ни другое, проходы завершаются ошибкой и попадают в журнал.</p>
+        </section>
+        <section>
+          <h3>Промпт и ревизии</h3>
+          <p>Промпт хранится версиями. Редактор показывает ревизию, на которой основан ваш текст. Если кто-то сохранил промпт раньше, шлюз покажет актуальную версию, а ваш текст останется в редакторе: сверьте его и сохраните снова.</p>
+        </section>
+        <section>
+          <h3>Журнал и повтор</h3>
+          <p>Журнал показывает причину пробуждения, ревизию промпта, решения агента и доставку: ответ в BotX или отправку поручения. Неудачное событие можно обработать заново, неудачное действие — повторить. Неподтверждённая отправка в BotX не повторяется автоматически: сначала убедитесь, что сообщение не дошло.</p>
         </section>
       </template>
 

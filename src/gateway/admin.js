@@ -8,9 +8,15 @@
   let grants = [];
   const notice = document.getElementById('notice');
   const integrationsUrl = '/api/v1/admin/notification-integrations';
+  const agentsUrl = '/api/v1/admin/agents';
+  const llmsUrl = '/api/v1/admin/llms';
   const outboundAuthLabels = {
     none: 'Без авторизации', bearer: 'Bearer', api_key: 'API-ключ (X-API-Key)',
     token: 'Authorization: Token', basic: 'Basic (Base64)',
+  };
+  const tokenPurposeLabels = {
+    assignment_events: 'Для событий поручений (Копатыч)',
+    a2a_results: 'Для прежних обратных вызовов A2A',
   };
   const createButton = document.getElementById('create-button');
   const helpDialog = document.getElementById('help-dialog');
@@ -19,8 +25,12 @@
     botx: document.getElementById('create-botx'),
     bots: document.getElementById('create-internal-bot'),
     integrations: document.getElementById('create-integration'),
+    ai: document.getElementById('agent-dialog'),
   };
+  const llmDialog = document.getElementById('llm-dialog');
   const integrationsList = document.getElementById('integrations-list');
+  const agentsList = document.getElementById('agents-list');
+  const llmsList = document.getElementById('llms-list');
   const issuedToken = document.getElementById('issued-token');
   const sections = {
     botx: {
@@ -36,13 +46,20 @@
     integrations: {
       element: document.getElementById('integrations-section'),
       title: 'Внешние системы',
-      description: 'Уведомления в BotX и запросы ботов к внешним API.',
+      description: 'API для ботов, исполнители A2A и маршруты уведомлений.',
+    },
+    ai: {
+      element: document.getElementById('ai-section'),
+      title: 'AI',
+      description: 'LLM-подключения и агенты — мозг внутренних ботов с версионированным промптом.',
     },
   };
   let bots = [];
   let internalBots = [];
   let templates = [];
   let integrations = [];
+  let agents = [];
+  let llms = [];
   let activeSection = 'botx';
   let topologyRequest = 0;
   const openLogs = new Set();
@@ -73,15 +90,20 @@
     }
     if (!response.ok) {
       let detail = '';
+      let body = null;
       try {
-        const body = await response.json();
-        detail = Array.isArray(body.detail)
-          ? body.detail.map(item => item.msg).join(' · ')
-          : body.detail || body.message || '';
+        body = await response.json();
+        const payload = body.detail ?? body.message ?? '';
+        detail = Array.isArray(payload)
+          ? payload.map(item => item.msg).join(' · ')
+          : typeof payload === 'string' ? payload : (payload?.message || '');
       } catch (_) {
         try { detail = await response.text(); } catch (_) { /* empty response */ }
       }
-      throw new Error(detail || `Ошибка запроса (${response.status})`);
+      const error = new Error(detail || `Ошибка запроса (${response.status})`);
+      error.status = response.status;
+      error.detail = body?.detail && typeof body.detail === 'object' ? body.detail : null;
+      throw error;
     }
     if (response.status === 204) return null;
     const type = response.headers.get('content-type') || '';
@@ -93,6 +115,8 @@
     botsList.replaceChildren();
     document.getElementById('internal-bots-list').replaceChildren();
     integrationsList.replaceChildren();
+    agentsList.replaceChildren();
+    llmsList.replaceChildren();
     adminView.hidden = true;
     loginView.hidden = false;
     loginMessage.textContent = message;
@@ -226,7 +250,20 @@
       template_id: fields.get('template_id'),
       groups_enabled: fields.has('groups_enabled'),
       group_history_enabled: form.elements.group_history_enabled.checked,
+      agent_id: Number(fields.get('agent_id')) || null,
     };
+  }
+
+  function fillAgentSelect(select, currentAgentId) {
+    select.replaceChildren(new Option('Без агента', ''));
+    for (const agent of agents) {
+      const bound = internalBots.find(bot => bot.id === agent.internal_bot_id);
+      if (bound && agent.id !== currentAgentId) continue;
+      const label = agent.llm_name ? `${agent.name} · ${agent.llm_name}` : agent.name;
+      select.add(new Option(label, agent.id));
+    }
+    select.value = currentAgentId ? String(currentAgentId) : '';
+    if (!agents.length) select.replaceChildren(new Option('Сначала создайте агента во вкладке AI', ''));
   }
 
   function setGroupHistoryState(form) {
@@ -247,23 +284,27 @@
       const card = document.createElement('article');
       card.className = 'template-card record-card';
       const template = templates.find(item => item.id === handler.template_id);
+      const brain = agents.find(agent => agent.id === handler.agent_id) || null;
       const grant = integrationButton('Выдать доступ');
       grant.setAttribute('aria-haspopup', 'dialog');
       grant.disabled = !connection;
       if (!connection) grant.title = 'Свяжите внутреннего бота с BotX';
       grant.addEventListener('click', () => openGrantDialog(handler));
       const removeBot = integrationButton('Удалить', 'remove-button');
-      removeBot.addEventListener('click', () => deleteRecord(removeBot, `Удалить внутреннего бота «${handler.name}» и выданные на него права доступа?`, `/api/v1/admin/internal-bots/${handler.id}`));
+      removeBot.addEventListener('click', () => deleteRecord(removeBot, `Удалить внутреннего бота «${handler.name}» и выданные на него права доступа?${brain ? ` Его агент «${brain.name}» будет удалён вместе с ним.` : ''}`, `/api/v1/admin/internal-bots/${handler.id}`));
       card.append(
         recordHeading('bots', handler, grant, removeBot),
         recordBody([
           ['Тип бота', template?.name || handler.template_id],
+          ['Агент (мозг)', brain ? brain.name : 'Не назначен'],
+          ['LLM агента', brain ? (brain.llm_name || 'По умолчанию (настройки шлюза)') : '—'],
           ['Групповые чаты', handler.groups_enabled ? 'Включены' : 'Выключены'],
           ['История групп', handler.groups_enabled && handler.group_history_enabled ? 'Сохраняется' : 'Не сохраняется'],
           ['Внешняя система', system?.name || 'Не выбрана'],
         ], { name: handler.name, type: 'bot' },
         connection ? [{ name: connection.name, type: 'botx', edge: 'exchange' }] : [],
-        system ? [{ name: system.name, type: 'system', edge: 'request' }] : []),
+        system ? [{ name: system.name, type: 'system', edge: 'request' }] : [],
+        brain ? [{ name: brain.name, type: 'agent', edge: 'brain' }] : []),
       );
       if (template?.commands.length) {
         const commandList = document.createElement('ul');
@@ -364,7 +405,7 @@
     return details;
   }
 
-  function recordBody(attributes, center, left, right) {
+  function recordBody(attributes, center, left, right, above = []) {
     const body = integrationText('div', '', 'record-body');
     const list = integrationText('dl', '', 'record-attributes');
     for (const [label, value] of attributes) {
@@ -373,13 +414,16 @@
       description.append(value);
       list.append(term, description);
     }
-    body.append(list, relationshipGraph(center, left, right));
+    body.append(list, relationshipGraph(center, left, right, above));
     return body;
   }
 
-  const graphTypes = { botx: 'BotX', bot: 'Внутренний бот', system: 'Внешняя система' };
+  const graphTypes = {
+    botx: 'BotX', bot: 'Внутренний бот', system: 'Внешняя система', agent: 'Агент', llm: 'LLM', a2a: 'Внешний агент A2A',
+  };
   const graphRelations = {
     exchange: 'Входящие и ответы', send: 'Уведомления в BotX', request: 'Запросы бота к API',
+    delegate: 'Делегирование A2A', brain: 'Мозг бота', inference: 'Запросы к модели',
   };
 
   function svgElement(tag, attributes = {}) {
@@ -388,7 +432,7 @@
     return element;
   }
 
-  function relationshipGraph(center, left = [], right = []) {
+  function relationshipGraph(center, left = [], right = [], above = []) {
     const panel = integrationText('figure', '', 'relationship-graph');
     const nodeWidth = 126;
     const nodeHeight = 52;
@@ -397,10 +441,12 @@
     const padding = 7;
     const columns = 1 + Number(left.length > 0) + Number(right.length > 0);
     const width = columns * nodeWidth + (columns - 1) * gap + padding * 2;
-    const height = padding * 2 + nodeHeight + (Math.max(1, left.length, right.length) - 1) * spacing;
+    // Nodes above the root (the bot's brain) push the root down by one slot each.
+    const raised = above.length * spacing;
+    const height = padding * 2 + nodeHeight + (Math.max(1, left.length, right.length) - 1) * spacing + raised;
     const root = {
       ...center, x: padding + (left.length ? nodeWidth + gap : 0),
-      y: Math.min(height / 2, 110),
+      y: Math.min((height - raised) / 2, 110) + raised,
     };
     const descriptions = [];
     const relationTypes = new Set();
@@ -418,25 +464,42 @@
       title.textContent = `${node.name} · ${graphTypes[node.type]}`;
       const label = svgElement('foreignObject', { x: node.x, y, width: nodeWidth, height: nodeHeight });
       const text = integrationText('div', '', 'graph-node-label');
-      text.append(integrationText('strong', node.name), integrationText('small', graphTypes[node.type]));
+      const extras = [];
+      if (node.type === 'agent') {
+        // The brain sits above the bot it thinks for: a pill with a brain glyph and the name.
+        const brain = svgElement('text', {
+          x: node.x + nodeWidth / 2, y: y + 17, 'text-anchor': 'middle', class: 'graph-brain',
+        });
+        brain.textContent = '🧠';
+        text.classList.add('graph-node-label-brain');
+        text.append(integrationText('strong', node.name));
+        extras.push(brain);
+      } else {
+        text.append(integrationText('strong', node.name), integrationText('small', graphTypes[node.type]));
+      }
       label.append(text);
-      group.append(title, svgElement('rect', { x: node.x, y, width: nodeWidth, height: nodeHeight, rx: 8 }), label);
+      group.append(title, svgElement('rect', {
+        x: node.x, y, width: nodeWidth, height: nodeHeight, rx: node.type === 'agent' ? 22 : 8,
+      }), label, ...extras);
       nodes.append(group);
     }
 
     function addConnection(source, target, relation) {
+      const vertical = source.x === target.x;
       const x1 = source.x + nodeWidth + 2;
       const x2 = target.x - 2;
       const mid = (x1 + x2) / 2;
-      const y1 = source.y;
-      const y2 = target.y;
-      const line = svgElement('path', { d: `M ${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2} ${y2}` });
-      const arrows = svgElement('path', {
-        d: `M ${x2 - 6} ${y2 - 4} L ${x2} ${y2} L ${x2 - 6} ${y2 + 4}`
-          + (relation === 'exchange' ? ` M ${x1 + 6} ${y1 - 4} L ${x1} ${y1} L ${x1 + 6} ${y1 + 4}` : ''),
-      });
+      const y1 = vertical ? source.y + nodeHeight / 2 + 2 : source.y;
+      const y2 = vertical ? target.y - nodeHeight / 2 - 2 : target.y;
+      const path = vertical
+        ? `M ${source.x + nodeWidth / 2} ${y1} L ${source.x + nodeWidth / 2} ${y2}`
+        : `M ${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2} ${y2}`;
+      const arrows = vertical
+        ? `M ${source.x + nodeWidth / 2 - 4} ${y2 - 6} L ${source.x + nodeWidth / 2} ${y2} L ${source.x + nodeWidth / 2 + 4} ${y2 - 6}`
+        : `M ${x2 - 6} ${y2 - 4} L ${x2} ${y2} L ${x2 - 6} ${y2 + 4}`
+          + (relation === 'exchange' ? ` M ${x1 + 6} ${y1 - 4} L ${x1} ${y1} L ${x1 + 6} ${y1 + 4}` : '');
       const group = svgElement('g', { class: `graph-edge graph-edge-${relation}` });
-      group.append(line, arrows);
+      group.append(svgElement('path', { d: path }), svgElement('path', { d: arrows }));
       edges.append(group);
       relationTypes.add(relation);
       const direction = relation === 'exchange' ? '↔' : '→';
@@ -444,13 +507,18 @@
     }
 
     for (const [isLeft, side] of [[true, left], [false, right]]) {
-      const top = side.length > 1 ? (height - (side.length - 1) * spacing) / 2 : root.y;
+      const top = side.length > 1 ? (height - raised - (side.length - 1) * spacing) / 2 : root.y;
       side.forEach((item, index) => {
         const node = { ...item, x: isLeft ? padding : root.x + nodeWidth + gap, y: top + index * spacing };
         addNode(node);
         addConnection(isLeft ? node : root, isLeft ? root : node, item.edge);
       });
     }
+    above.forEach((item, index) => {
+      const node = { ...item, x: root.x, y: root.y - (above.length - index) * spacing };
+      addNode(node);
+      addConnection(node, root, item.edge);
+    });
     addNode(root, true);
 
     svg.setAttribute('aria-label', descriptions.length
@@ -557,7 +625,7 @@
         : 'Для всех маршрутов системы';
       info.append(
         integrationText('strong', `${token.prefix}…`),
-        integrationText('small', token.purpose === 'assignment_events' ? 'Для событий поручений' : scope),
+        integrationText('small', tokenPurposeLabels[token.purpose] || scope),
         integrationText('small', `Выдан ${formatDate(token.created_at)}`),
       );
       row.append(info);
@@ -600,9 +668,41 @@
       ], { name: integration.name, type: 'system' },
       clients.map(bot => ({ name: bot.name, type: 'bot', edge: 'request' })), connections),
       checkResult,
-      credentials, deliveryLog(`${integrationsUrl}/${integration.id}/logs`),
+      renderExternalA2ATargets(integration), credentials, deliveryLog(`${integrationsUrl}/${integration.id}/logs`),
     );
     return card;
+  }
+
+  function renderExternalA2ATargets(integration) {
+    const list = integrationText('div', '', 'data-list');
+    const add = integrationButton('Добавить агента A2A');
+    add.setAttribute('aria-haspopup', 'dialog');
+    add.addEventListener('click', () => openA2ATargetDialog(integration));
+    const targets = integration.a2a_agents;
+    if (!targets.length) list.append(integrationText('p', 'Внешних агентов пока нет.', 'muted'));
+    for (const target of targets) {
+      const row = integrationText('div', '', 'data-row');
+      const main = integrationText('div', '', 'data-main');
+      const users = agents.filter(agent => agent.a2a_target_ids?.includes(target.id));
+      main.append(
+        integrationText('strong', target.name),
+        integrationText('p', target.description, 'delivery-text'),
+        integrationText('small', target.endpoint),
+        integrationText('small', users.length ? `Доступен агентам: ${users.map(agent => agent.name).join(', ')}` : 'Доступ пока не выдан'),
+      );
+      const edit = integrationButton('Изменить');
+      edit.setAttribute('aria-haspopup', 'dialog');
+      edit.addEventListener('click', () => openA2ATargetDialog(integration, target));
+      const remove = integrationButton('Удалить', 'remove-button');
+      remove.addEventListener('click', () => deleteRecord(remove, `Удалить внешнего агента «${target.name}»?`,
+        `${integrationsUrl}/${integration.id}/a2a-agents/${target.id}`));
+      row.append(main, edit, remove);
+      list.append(row);
+    }
+    const details = recordDetails(`Внешние агенты A2A · ${targets.length}`, list, add);
+    details.id = `system-a2a-${integration.id}`;
+    details.open = Boolean(document.getElementById(details.id)?.open);
+    return details;
   }
 
   function renderIntegrations() {
@@ -614,11 +714,13 @@
 
   async function loadTopology() {
     const requestId = ++topologyRequest;
-    const [nextBots, nextInternalBots, nextTemplates, nextIntegrations] = await Promise.all([
+    const [nextBots, nextInternalBots, nextTemplates, nextIntegrations, nextAgents, nextLlms] = await Promise.all([
       api('/api/v1/admin/botx'),
       api('/api/v1/admin/internal-bots'),
       api('/api/v1/admin/bot-templates'),
       api(integrationsUrl),
+      api(agentsUrl),
+      api(llmsUrl),
     ]);
     // A slower earlier request must never overwrite a newer snapshot.
     if (requestId !== topologyRequest || adminView.hidden) return;
@@ -626,11 +728,15 @@
     internalBots = nextInternalBots;
     templates = nextTemplates;
     integrations = nextIntegrations;
+    agents = nextAgents;
+    llms = nextLlms;
     const templateSelect = document.getElementById('bot-template');
     fillTemplates(templateSelect, templateSelect.value || 'echo');
     renderBots();
     renderInternalBots();
     renderIntegrations();
+    renderLLMs();
+    renderAgents();
   }
 
   async function saveChanges(button, action, message) {
@@ -734,6 +840,7 @@
         system.replaceChildren(new Option('Без внешней системы', ''));
         for (const item of integrations) system.add(new Option(item.name, item.id));
         system.value = record?.external_system_id || '';
+        fillAgentSelect(form.elements.agent_id, record?.agent_id);
         form.elements.groups_enabled.checked = record?.groups_enabled ?? true;
         form.elements.group_history_enabled.checked = record?.group_history_enabled ?? true;
         setGroupHistoryState(form);
@@ -753,6 +860,16 @@
         for (const route of record?.routes || []) addRouteFields(route);
         updateAddRouteButton();
       },
+    },
+    ai: {
+      // Agents use their own editor (prompt revisions); the heading only needs the record id.
+      path: agentsUrl,
+      id: record => record.id,
+    },
+    llm: {
+      // LLM connections use their own dialog as well.
+      path: llmsUrl,
+      id: record => record.id,
     },
   };
   const recordEditors = {};
@@ -835,7 +952,7 @@
       try {
         result = await save(form);
       } catch (error) {
-        if (dialog.open) {
+        if (dialog.open && !error.handled) {
           errorNotice.textContent = error.message;
           errorNotice.hidden = false;
         }
@@ -889,7 +1006,454 @@
     };
   }
 
+  // ---------------------------------------------------------------------------------------
+  // Agents: cards with a journal, and a prompt editor that keeps the user's text on conflicts
+  // ---------------------------------------------------------------------------------------
+
+  const agentWakeKinds = { message: 'Сообщение', result: 'Результат поручения', timer: 'Таймер' };
+  const agentEventStatuses = {
+    pending: 'В очереди', processing: 'Обрабатывается', done: 'Обработано', failed: 'Ошибка', skipped: 'Пропущено',
+  };
+  const agentPassStatuses = {
+    processing: 'Идёт', decision_saved: 'Решение сохранено', error: 'Ошибка',
+  };
+  const agentActionKinds = { send_message: 'Ответ в BotX', submit_task: 'Поручение A2A', poll_task: 'Опрос результата A2A' };
+  const agentActionStatuses = {
+    pending: 'В очереди', processing: 'Отправляется', completed: 'Доставлено',
+    failed: 'Ошибка', uncertain: 'Не подтверждено',
+  };
+
+  function renderAgents() {
+    agentsList.replaceChildren();
+    if (!agents.length) {
+      agentsList.append(makeEmpty('Агентов пока нет', 'Создайте агента: выберите LLM, вставьте промпт и привяжите его к боту типа «Агент».'));
+    }
+    for (const agent of agents) {
+      const internal = internalBots.find(bot => bot.id === agent.internal_bot_id);
+      const system = integrations.find(item => item.id === (agent.external_system_id ?? internal?.external_system_id));
+      const targets = integrations.flatMap(item => item.a2a_agents.filter(target => agent.a2a_target_ids?.includes(target.id)));
+      const legacy = agent.a2a_target_ids === null && system;
+      const card = document.createElement('article');
+      card.className = 'template-card record-card';
+      const remove = integrationButton('Удалить', 'remove-button');
+      remove.addEventListener('click', () => deleteRecord(remove,
+        `Удалить агента «${agent.name}»? Промпт, диалоги, задачи и журнал агента будут удалены.`,
+        `${agentsUrl}/${agent.id}`));
+      const llm = integrationText('span', agent.llm_configured ? (agent.llm_name || 'По умолчанию') : 'Не настроена',
+        `status-tag${agent.llm_configured ? '' : ' disabled'}`);
+      if (!agent.llm_configured) llm.title = 'Добавьте LLM-подключение или задайте GATEWAY_AGENT_LLM_BASE_URL и GATEWAY_AGENT_LLM_MODEL';
+      card.append(
+        recordHeading('ai', agent, remove),
+        recordBody([
+          ['Бот', internal?.name || 'Не привязан'],
+          ['LLM', llm],
+          ['Модель', agent.llm_model || 'По умолчанию (настройки шлюза)'],
+          ['Внешние агенты A2A', legacy ? `${system.name} (прежнее подключение)`
+            : targets.map(target => target.name).join(', ') || 'Не выбраны'],
+          ['Ревизия промпта', String(agent.prompt_revision)],
+          ['Изменён', `${formatDate(agent.updated_at)} · ${agent.updated_by || '—'}`],
+        ], { name: agent.name, type: 'agent' },
+        internal ? [{ name: internal.name, type: 'bot', edge: 'brain' }] : [],
+        [
+          ...(agent.llm_id ? [{ name: agent.llm_name, type: 'llm', edge: 'inference' }] : []),
+          ...(legacy ? [{ name: system.name, type: 'system', edge: 'delegate' }] : []),
+          ...targets.map(target => ({ name: target.name, type: 'a2a', edge: 'delegate' })),
+        ]),
+        agentJournal(agent),
+      );
+      agentsList.append(card);
+    }
+  }
+
+  function renderLLMs() {
+    llmsList.replaceChildren();
+    document.getElementById('llms-badge').textContent = String(llms.length);
+    if (!llms.length) {
+      llmsList.append(makeEmpty('LLM-подключений пока нет', 'Добавьте модель: адрес API, тип, токен и имя модели.'));
+    }
+    for (const llm of llms) {
+      const card = document.createElement('article');
+      card.className = 'template-card record-card';
+      const { button: check, notice: checkResult } = connectionCheck(
+        llm.name, `${llmsUrl}/${llm.id}/check`, 'Отправляем тестовый запрос модели…', result => {
+          if (result.status === 'unavailable') throw new Error(result.error || 'Модель недоступна');
+          const latency = `${result.latency_ms} мс`;
+          return result.status === 'degraded'
+            ? `Маршрут, модель и ключ действительны (превышен лимит запросов): ${result.warning} · ${latency}`
+            : `Модель отвечает: ${result.model} · ${latency}`;
+        },
+      );
+      const remove = integrationButton('Удалить', 'remove-button');
+      remove.addEventListener('click', () => deleteRecord(remove,
+        `Удалить LLM-подключение «${llm.name}»?${llm.agents.length ? ` Агенты (${llm.agents.map(agent => agent.name).join(', ')}) перейдут на настройки шлюза.` : ''}`,
+        `${llmsUrl}/${llm.id}`));
+      const key = integrationText('span', llm.has_key ? 'Сохранён' : 'Не задан', `status-tag${llm.has_key ? '' : ' disabled'}`);
+      card.append(
+        recordHeading('llm', llm, check, remove),
+        recordBody([
+          ['Тип', llm.connector_name || llm.connector],
+          ['Адрес API', integrationText('span', llm.base_url, 'mono')],
+          ['Модель', llm.model],
+          ['Токен', key],
+          ['Используют агентов', String(llm.agents.length)],
+        ], { name: llm.name, type: 'llm' },
+        llm.agents.map(agent => ({ name: agent.name, type: 'agent', edge: 'inference' })), []),
+        checkResult,
+      );
+      llmsList.append(card);
+    }
+  }
+
+  function agentJournal(agent) {
+    const entries = document.createElement('div');
+    entries.className = 'data-list';
+    const summary = integrationText('p', '', 'agent-summary');
+    const refresh = integrationButton('Обновить журнал');
+    const more = integrationButton('Показать ещё');
+    more.hidden = true;
+    let cursor = null;
+    let loading = false;
+    async function load(beforeId = null) {
+      if (loading) return;
+      loading = refresh.disabled = more.disabled = true;
+      try {
+        const [detail, result] = await Promise.all([
+          beforeId ? Promise.resolve(null) : api(`${agentsUrl}/${agent.id}`),
+          api(`${agentsUrl}/${agent.id}/journal${beforeId ? `?before_id=${beforeId}` : ''}`),
+        ]);
+        if (detail) {
+          summary.textContent = `Диалогов: ${detail.conversations} · открытых задач: ${detail.open_tasks}`
+            + ` · событий в очереди: ${detail.pending_events}`;
+        }
+        if (!beforeId) entries.replaceChildren();
+        if (!result.entries.length && !beforeId) {
+          entries.append(makeEmpty('Событий пока нет', 'Здесь появятся сообщения, таймеры и результаты поручений.'));
+        }
+        for (const entry of result.entries) entries.append(renderJournalEntry(agent, entry, load));
+        cursor = result.next_before_id;
+        more.hidden = !cursor;
+      } catch (error) {
+        showNotice(error.message, true);
+      } finally {
+        loading = refresh.disabled = more.disabled = false;
+      }
+    }
+    refresh.addEventListener('click', () => load());
+    more.addEventListener('click', () => load(cursor));
+    const actions = integrationText('div', 'form-actions');
+    actions.append(refresh, more);
+    const details = recordDetails('Состояние и журнал агента', summary, actions, entries);
+    details.dataset.logKey = `agent:${agent.id}`;
+    details.open = openLogs.has(details.dataset.logKey);
+    details.addEventListener('toggle', () => {
+      if (!details.isConnected) return;
+      if (details.open) { openLogs.add(details.dataset.logKey); load(); }
+      else openLogs.delete(details.dataset.logKey);
+    });
+    if (details.open) load();
+    return details;
+  }
+
+  async function retryJournalItem(button, path, message, reload) {
+    button.disabled = true;
+    try {
+      await api(path, { method: 'POST' });
+      showNotice(message);
+      await reload();
+    } catch (error) {
+      showNotice(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function renderJournalEntry(agent, entry, reload) {
+    const row = integrationText('div', '', 'data-row');
+    const main = integrationText('div', '', 'data-main');
+    const event = entry.event;
+    const context = [agentEventStatuses[event.status] || event.status, formatDate(event.not_before || event.created_at)];
+    if (event.chat_id) context.push(`чат ${event.chat_id.slice(0, 8)}…`);
+    if (event.attempts > 1) context.push(`попыток: ${event.attempts}`);
+    main.append(integrationText('strong', `${agentWakeKinds[event.kind] || event.kind} · ${context.join(' · ')}`));
+    if (event.text) main.append(integrationText('p', event.text, 'delivery-text'));
+    if (event.kind === 'result') {
+      const outcome = event.result_status === 'failed' && event.error_detail
+        ? `ошибка: ${event.error_detail.code || ''} ${event.error_detail.message || ''}`.trim()
+        : event.result_status;
+      main.append(integrationText('small', `Поручение ${event.task_id} · ${outcome}`));
+    }
+    if (entry.task?.a2a_target) main.append(integrationText('small', `Исполнитель A2A: ${entry.task.a2a_target.name}`));
+    if (entry.pass) {
+      const pass = entry.pass;
+      main.append(integrationText('small', `Проход · ${agentPassStatuses[pass.status] || pass.status} · ревизия ${pass.prompt_revision}`
+        + ` · ${pass.model || 'модель не указана'} · попыток: ${pass.attempts}`));
+      if (pass.error) main.append(integrationText('p', pass.error, 'delivery-text journal-error'));
+    }
+    for (const action of entry.actions) {
+      const line = integrationText('div', '', 'data-row journal-action');
+      const info = integrationText('div', '', 'data-main');
+      info.append(integrationText('strong',
+        `${agentActionKinds[action.kind] || action.kind} · ${agentActionStatuses[action.status] || action.status}`));
+      if (action.text) info.append(integrationText('p', action.text, 'delivery-text'));
+      if (action.last_error) info.append(integrationText('small', action.last_error));
+      line.append(info);
+      if (['failed', 'uncertain'].includes(action.status)) {
+        const retry = integrationButton('Повторить');
+        if (action.status === 'uncertain') retry.title = 'Сначала убедитесь, что сообщение не дошло: повтор может его дублировать';
+        retry.addEventListener('click', () => retryJournalItem(retry,
+          `${agentsUrl}/${agent.id}/actions/${action.id}/retry`, 'Действие возвращено в очередь доставки.', reload));
+        line.append(retry);
+      }
+      main.append(line);
+    }
+    if (event.error && !entry.pass) main.append(integrationText('p', event.error, 'delivery-text journal-error'));
+    row.append(main);
+    if (['failed', 'skipped'].includes(event.status)) {
+      const retry = integrationButton('Обработать заново');
+      retry.addEventListener('click', () => retryJournalItem(retry,
+        `${agentsUrl}/${agent.id}/events/${event.id}/retry`, 'Событие возвращено в очередь.', reload));
+      row.append(retry);
+    }
+    return row;
+  }
+
+  const agentForm = document.getElementById('agent-form');
+  const agentPrompt = document.getElementById('agent-prompt');
+  const agentRevisionInfo = document.getElementById('agent-revision-info');
+  const agentConflict = document.getElementById('agent-conflict');
+  const agentFormError = agentForm.querySelector('.create-error');
+  let agentRecord = null;
+  let agentFocusId;
+  let agentLoadedPrompt = '';
+  let agentLoadedRevision = null;
+  let agentExpectedRevision = null;
+
+  function fillAgentSelects(record) {
+    const select = agentForm.elements.internal_bot_id;
+    const candidates = internalBots.filter(bot => (bot.template_id === 'agent' || bot.id === record?.internal_bot_id)
+      && !agents.some(agent => agent.internal_bot_id === bot.id && agent.id !== record?.id));
+    select.replaceChildren(new Option('Без бота — привязать позже', ''));
+    for (const bot of candidates) select.add(new Option(bot.name, bot.id));
+    select.value = record?.internal_bot_id || '';
+    const llm = agentForm.elements.llm_id;
+    llm.replaceChildren(new Option('По умолчанию (настройки шлюза)', ''));
+    for (const item of llms) llm.add(new Option(`${item.name} · ${item.model}`, item.id));
+    llm.value = record?.llm_id || '';
+    const targets = document.getElementById('agent-a2a-targets');
+    targets.replaceChildren();
+    const legacy = agentForm.elements.legacy_a2a;
+    const oldSystemId = record?.external_system_id ?? internalBots.find(bot => bot.id === record?.internal_bot_id)?.external_system_id;
+    const showLegacy = Boolean(record && record.a2a_target_ids === null && oldSystemId);
+    document.getElementById('agent-legacy-a2a').hidden = !showLegacy;
+    legacy.checked = showLegacy;
+    for (const system of integrations) {
+      if (!system.a2a_agents.length) continue;
+      const group = document.createElement('fieldset');
+      group.className = 'a2a-target-group';
+      group.append(integrationText('legend', system.name));
+      for (const target of system.a2a_agents) {
+        const label = integrationText('label', '', 'check-label a2a-target-choice');
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.name = 'a2a_target_ids';
+        checkbox.value = target.id;
+        checkbox.checked = record?.a2a_target_ids?.includes(target.id) || false;
+        const description = document.createElement('span');
+        description.append(integrationText('strong', target.name), integrationText('small', target.description));
+        label.append(checkbox, description);
+        group.append(label);
+      }
+      targets.append(group);
+    }
+    if (!targets.childElementCount) {
+      targets.append(integrationText('p', 'Добавьте исполнителей в разделе «Внешние системы».', 'field-help'));
+    }
+    setAgentTargetState();
+  }
+
+  function setAgentTargetState() {
+    const legacy = agentForm.elements.legacy_a2a.checked;
+    agentForm.querySelectorAll('.a2a-target-group').forEach(group => { group.disabled = legacy; });
+  }
+  agentForm.elements.legacy_a2a.addEventListener('change', setAgentTargetState);
+
+  function showAgentFormError(message) {
+    agentFormError.textContent = message;
+    agentFormError.hidden = false;
+  }
+
+  function showPromptConflict(detail) {
+    document.getElementById('agent-conflict-info').textContent = `Актуальная ревизия: ${detail.current_revision}.`;
+    document.getElementById('agent-current-prompt').textContent = detail.current_prompt || '';
+    agentConflict.hidden = false;
+    // The editor has now seen the current version; a repeated save overwrites it.
+    agentExpectedRevision = detail.current_revision;
+    agentRevisionInfo.textContent = `Ревизия промпта: ${detail.current_revision} · ваш текст основан на ревизии ${agentLoadedRevision}`;
+    agentConflict.scrollIntoView({ block: 'nearest' });
+  }
+
+  async function openAgentDialog(record = null, editId) {
+    agentRecord = record;
+    agentFocusId = editId;
+    agentLoadedPrompt = '';
+    agentLoadedRevision = record?.prompt_revision ?? null;
+    agentExpectedRevision = agentLoadedRevision;
+    agentConflict.hidden = true;
+    agentForm.reset();
+    agentFormError.hidden = true;
+    agentForm.elements.name.value = record?.name || '';
+    agentPrompt.value = '';
+    agentRevisionInfo.textContent = record
+      ? 'Загружаем промпт…'
+      : 'Промпт обязателен. Первая ревизия будет создана при сохранении.';
+    fillAgentSelects(record);
+    document.getElementById('agent-dialog-heading').textContent = record ? 'Редактирование · ' + record.name : 'Новый агент';
+    const description = dialogs.ai.querySelector('.panel-heading p');
+    if (description) description.hidden = Boolean(record);
+    agentForm.querySelector('button[type="submit"]').textContent = record ? 'Сохранить' : 'Создать агента';
+    dialogs.ai.showModal();
+    agentForm.elements.name.focus();
+    if (!record) return;
+    agentPrompt.disabled = true;
+    try {
+      const detail = await api(`${agentsUrl}/${record.id}`);
+      if (agentRecord !== record || !dialogs.ai.open) return;
+      agentLoadedPrompt = detail.prompt;
+      agentLoadedRevision = agentExpectedRevision = detail.prompt_revision;
+      agentPrompt.value = detail.prompt;
+      agentRevisionInfo.textContent = `Ревизия промпта: ${detail.prompt_revision} · изменён ${formatDate(detail.updated_at)}`
+        + ` · ${detail.updated_by || '—'}`;
+    } catch (error) {
+      if (dialogs.ai.open) showAgentFormError(error.message);
+    } finally {
+      agentPrompt.disabled = false;
+    }
+  }
+
+  document.getElementById('agent-take-current').addEventListener('click', () => {
+    if (!window.confirm('Заменить текст в редакторе актуальной версией промпта?')) return;
+    agentPrompt.value = document.getElementById('agent-current-prompt').textContent;
+    agentConflict.hidden = true;
+    agentPrompt.focus();
+  });
+
+  bindFormDialog(dialogs.ai, async form => {
+    const prompt = form.elements.prompt.value;
+    if (!prompt.trim()) throw new Error('Промпт агента не может быть пустым.');
+    const record = agentRecord;
+    const data = {
+      name: form.elements.name.value.trim(),
+      internal_bot_id: form.elements.internal_bot_id.value || null,
+      llm_id: form.elements.llm_id.value || null,
+      external_system_id: record?.external_system_id ?? null,
+    };
+    if (!form.elements.legacy_a2a.checked) {
+      data.a2a_target_ids = new FormData(form).getAll('a2a_target_ids').map(Number);
+    }
+    // The prompt is sent with the revision it was loaded from, or omitted when untouched.
+    if (!record || prompt !== agentLoadedPrompt) {
+      data.prompt = prompt;
+      if (record) data.expected_revision = agentExpectedRevision;
+    }
+    try {
+      await api(record ? `${agentsUrl}/${record.id}` : agentsUrl, {
+        method: record ? 'PUT' : 'POST', body: JSON.stringify(data),
+      });
+    } catch (error) {
+      if (record && error.status === 409 && error.detail?.code === 'revision_conflict') {
+        showPromptConflict(error.detail);
+        throw Object.assign(new Error('revision conflict shown in the editor'), { handled: true });
+      }
+      throw error;
+    }
+    return { message: record ? 'Изменения сохранены.' : 'Агент создан.', focusId: agentFocusId };
+  }, loadTopology);
+
+  // ---------------------------------------------------------------------------------------
+  // LLM connections (the portal's model connectors): address, type, token and model
+  // ---------------------------------------------------------------------------------------
+
+  const llmForm = document.getElementById('llm-form');
+  const llmFormError = llmForm.querySelector('.create-error');
+  let llmRecord = null;
+  let llmFocusId;
+
+  function openLLMDialog(record = null, editId) {
+    llmRecord = record;
+    llmFocusId = editId;
+    llmForm.reset();
+    llmFormError.hidden = true;
+    llmForm.elements.name.value = record?.name || '';
+    llmForm.elements.connector.value = record?.connector || 'openai_http';
+    llmForm.elements.base_url.value = record?.base_url || '';
+    llmForm.elements.model.value = record?.model || '';
+    llmForm.elements.api_key.value = '';
+    llmForm.elements.api_key.required = false;
+    llmForm.elements.api_key.disabled = false;
+    llmForm.elements.api_key.placeholder = record?.has_key ? 'Сохранён — оставьте пустым, чтобы не менять' : 'sk-… (для локальных моделей можно оставить пустым)';
+    llmForm.elements.clear_api_key.checked = false;
+    llmForm.elements.clear_api_key.disabled = !record?.has_key;
+    document.getElementById('llm-key-help').textContent = record?.has_key
+      ? 'Ключ сохранён на сервере и не показывается. Введите новое значение, чтобы заменить, или отметьте удаление.'
+      : 'Ключ провайдера. Сохраняется на сервере и не показывается обратно.';
+    document.getElementById('llm-dialog-heading').textContent = record ? 'Редактирование · ' + record.name : 'Новое LLM-подключение';
+    const description = llmDialog.querySelector('.panel-heading p');
+    if (description) description.hidden = Boolean(record);
+    llmForm.querySelector('button[type="submit"]').textContent = record ? 'Сохранить' : 'Добавить LLM';
+    llmDialog.showModal();
+    llmForm.elements.name.focus();
+  }
+
+  llmForm.elements.clear_api_key.addEventListener('change', () => {
+    const clear = llmForm.elements.clear_api_key.checked;
+    llmForm.elements.api_key.disabled = clear;
+    llmForm.elements.api_key.required = false;
+  });
+
+  bindFormDialog(llmDialog, async form => {
+    const record = llmRecord;
+    const data = {
+      name: form.elements.name.value.trim(),
+      connector: form.elements.connector.value,
+      base_url: form.elements.base_url.value.trim(),
+      model: form.elements.model.value.trim(),
+      clear_api_key: form.elements.clear_api_key.checked,
+    };
+    const key = form.elements.api_key.value.trim();
+    if (key && !data.clear_api_key) data.api_key = key;
+    if (!data.name) throw new Error('Укажите название LLM-подключения.');
+    if (!data.model) throw new Error('Укажите имя модели.');
+    await api(record ? `${llmsUrl}/${record.id}` : llmsUrl, {
+      method: record ? 'PUT' : 'POST', body: JSON.stringify(data),
+    });
+    return { message: record ? 'Изменения сохранены.' : 'LLM-подключение добавлено.', focusId: llmFocusId };
+  }, loadTopology);
+
   const integrationAccessDialog = document.getElementById('integration-access-dialog');
+  const a2aTargetDialog = document.getElementById('a2a-target-dialog');
+  let a2aTargetContext;
+  function openA2ATargetDialog(integration, target = null) {
+    a2aTargetContext = { integration, target };
+    const form = a2aTargetDialog.querySelector('form');
+    form.reset();
+    form.querySelector('.create-error').hidden = true;
+    for (const field of ['name', 'description', 'endpoint']) form.elements[field].value = target?.[field] || '';
+    form.elements.token.required = !target;
+    document.getElementById('a2a-target-token-help').hidden = !target;
+    document.getElementById('a2a-target-heading').textContent = target ? 'Редактирование агента A2A' : 'Новый внешний агент A2A';
+    document.getElementById('a2a-target-system').textContent = integration.name;
+    a2aTargetDialog.showModal();
+  }
+  bindFormDialog(a2aTargetDialog, async form => {
+    const { integration, target } = a2aTargetContext;
+    const data = Object.fromEntries(new FormData(form));
+    if (!data.token) delete data.token;
+    const path = `${integrationsUrl}/${integration.id}/a2a-agents`;
+    await api(target ? `${path}/${target.id}` : path, {
+      method: target ? 'PUT' : 'POST', body: JSON.stringify(data),
+    });
+    return { message: target ? 'Изменения сохранены.' : 'Внешний агент A2A добавлен.' };
+  }, loadTopology);
   let accessIntegration;
   function openIntegrationAccess(integration) {
     accessIntegration = integration;
@@ -916,8 +1480,11 @@
   const internalForm = document.getElementById('internal-bot-form');
   internalForm.elements.groups_enabled.addEventListener('change', () => setGroupHistoryState(internalForm));
   const integrationForm = document.getElementById('integration-form');
-  for (const section of Object.keys(dialogs)) recordEditors[section] = bindRecordDialog(section);
+  for (const section of ['botx', 'bots', 'integrations']) recordEditors[section] = bindRecordDialog(section);
+  recordEditors.ai = openAgentDialog;
+  recordEditors.llm = openLLMDialog;
   createButton.addEventListener('click', () => recordEditors[activeSection]());
+  document.getElementById('create-llm-button').addEventListener('click', () => openLLMDialog());
   document.querySelectorAll('[data-help-section]').forEach(button => {
     button.addEventListener('click', () => showSectionHelp(button.dataset.helpSection));
   });
@@ -999,9 +1566,10 @@
   }
 
   function updateTokenScope() {
-    const assignment = tokenPurpose.value === 'assignment_events';
-    tokenBotField.hidden = assignment;
-    tokenBot.disabled = assignment;
+    // Keys for portal callbacks are scoped to the external system, not to a BotX route.
+    const external = tokenPurpose.value !== 'notification';
+    tokenBotField.hidden = external;
+    tokenBot.disabled = external;
   }
 
   function openTokenDialog(system) {
@@ -1039,9 +1607,10 @@
     confirmTokenButton.disabled = closeTokenButton.disabled = true;
     showTokenMessage('');
     try {
-      const scope = tokenPurpose.value === 'assignment_events'
-        ? { purpose: 'assignment_events' }
-        : { purpose: 'notification', bot_id: tokenBot.value || null };
+      const purpose = tokenPurpose.value;
+      const scope = purpose === 'notification'
+        ? { purpose, bot_id: tokenBot.value || null }
+        : { purpose };
       const result = await api(`${integrationsUrl}/${system.id}/tokens`, {
         method: 'POST',
         body: JSON.stringify(scope),

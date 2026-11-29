@@ -1,0 +1,208 @@
+import json
+
+import httpx
+import pytest
+
+from gateway.llm_client import (
+    LLMErrorCode,
+    LLMNotConfiguredError,
+    LLMOutputError,
+    LLMProviderError,
+    OpenAICompatibleLLM,
+    parse_json_object,
+    project_provider_schema,
+)
+
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "message": {"type": ["string", "null"], "maxLength": 4000},
+        "task": {"type": ["object", "null"], "properties": {"text": {"type": "string", "maxLength": 100}}},
+    },
+}
+
+
+def completion(content: str, *, status: int = 200, headers: dict | None = None) -> httpx.Response:
+    return httpx.Response(status, headers=headers, json={
+        "model": "served-model", "choices": [{"message": {"role": "assistant", "content": content}}],
+        "usage": {"total_tokens": 12},
+    })
+
+
+def make_llm(handler, **kwargs) -> OpenAICompatibleLLM:
+    return OpenAICompatibleLLM(
+        base_url="https://llm.test/v1", api_key="sk-test-secret", model="test-model",
+        transport=httpx.MockTransport(handler), **kwargs,
+    )
+
+
+async def test_structured_call_sends_json_schema_and_parses_fenced_json():
+    requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return completion('```json\n{"message": "Привет", "task": null}\n```')
+
+    llm = make_llm(handler)
+    try:
+        result = await llm.structured(
+            [{"role": "system", "content": "sys"}, {"role": "user", "content": "{}"}], SCHEMA,
+        )
+    finally:
+        await llm.aclose()
+    assert result == {"message": "Привет", "task": None}
+    assert len(requests) == 1
+    body = requests[0]
+    assert body["model"] == "test-model" and body["temperature"] == 0.2 and body["max_tokens"] == 2048
+    assert [m["role"] for m in body["messages"]] == ["system", "user"]
+    assert body["response_format"]["type"] == "json_schema"
+    assert body["response_format"]["json_schema"]["name"] == "response"
+    # Grammar bounds that llama.cpp rejects are omitted; small bounds stay.
+    projected = body["response_format"]["json_schema"]["schema"]
+    assert "maxLength" not in projected["properties"]["message"]
+    assert projected["properties"]["task"]["properties"]["text"]["maxLength"] == 100
+
+
+async def test_structured_call_falls_back_to_json_object_when_schema_mode_is_rejected():
+    requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        requests.append(body)
+        if body["response_format"]["type"] == "json_schema":
+            return httpx.Response(400, json={"error": {
+                "message": "response_format of type json_schema is not supported by this model",
+                "type": "invalid_request_error", "code": "invalid_request",
+            }})
+        return completion('Вот ответ: {"message": "ок"}')
+
+    llm = make_llm(handler)
+    try:
+        result = await llm.structured([{"role": "user", "content": "x"}], SCHEMA)
+    finally:
+        await llm.aclose()
+    assert result == {"message": "ок"}
+    assert [body["response_format"] for body in requests] == [
+        {"type": "json_schema", "json_schema": requests[0]["response_format"]["json_schema"]},
+        {"type": "json_object"},
+    ]
+
+
+async def test_structured_call_reports_non_json_content():
+    llm = make_llm(lambda request: completion("Извините, я не могу помочь."))
+    try:
+        with pytest.raises(LLMOutputError) as info:
+            await llm.structured([{"role": "user", "content": "x"}], SCHEMA)
+    finally:
+        await llm.aclose()
+    assert info.value.content == "Извините, я не могу помочь."
+
+
+@pytest.mark.parametrize(
+    ("response", "code", "retryable", "retry_after_ms"),
+    [
+        (httpx.Response(429, headers={"Retry-After": "2"}, json={"error": {"message": "slow down"}}),
+         LLMErrorCode.RATE_LIMITED, True, 2000),
+        (httpx.Response(429, json={"error": {"message": "Rate limit reached. Try again in 0.5s"}}),
+         LLMErrorCode.RATE_LIMITED, True, 500),
+        (httpx.Response(401, json={"error": {"message": "Incorrect API key provided: sk-test-secret"}}),
+         LLMErrorCode.AUTHENTICATION, False, None),
+        (httpx.Response(403, json={"error": {"message": "forbidden"}}), LLMErrorCode.AUTHORIZATION, False, None),
+        (httpx.Response(404, json={"error": {"message": "model not found"}}), LLMErrorCode.MODEL_NOT_FOUND, False, None),
+        (httpx.Response(503, text="upstream unavailable"), LLMErrorCode.UPSTREAM, True, None),
+        (httpx.Response(413, json={"error": {"message": "too big"}}), LLMErrorCode.REQUEST_TOO_LARGE, False, None),
+    ],
+)
+async def test_error_classification(response, code, retryable, retry_after_ms):
+    llm = make_llm(lambda request: response)
+    try:
+        with pytest.raises(LLMProviderError) as info:
+            await llm.chat([{"role": "user", "content": "PROMPT-MARKER-7f3a"}])
+    finally:
+        await llm.aclose()
+    error = info.value
+    assert error.code is code and error.retryable is retryable and error.retry_after_ms == retry_after_ms
+    assert error.status_code == response.status_code
+    assert "sk-test-secret" not in json.dumps(error.diagnostics(), ensure_ascii=False)
+    if response.status_code == 401:
+        assert error.provider_message == "Incorrect API key provided: ***"
+    # Neither the prompt nor the key leaks into the safe message.
+    assert "PROMPT-MARKER" not in error.safe_message and "sk-test-secret" not in error.safe_message
+
+
+async def test_transport_failures_are_retryable():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    llm = make_llm(handler)
+    try:
+        with pytest.raises(LLMProviderError) as info:
+            await llm.chat([{"role": "user", "content": "secret prompt"}])
+    finally:
+        await llm.aclose()
+    assert info.value.code is LLMErrorCode.TIMEOUT and info.value.retryable
+
+    def disconnect(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    llm = make_llm(disconnect)
+    try:
+        with pytest.raises(LLMProviderError) as info:
+            await llm.chat([{"role": "user", "content": "x"}])
+    finally:
+        await llm.aclose()
+    assert info.value.code is LLMErrorCode.CONNECTION and info.value.retryable
+
+
+async def test_chat_returns_portal_response_shape_and_redacts_key():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/chat/completions"
+        assert request.headers["Authorization"] == "Bearer sk-test-secret"
+        return httpx.Response(200, json={
+            "model": "served", "choices": [{"message": {"role": "assistant", "content": "hi"},
+                                            "finish_reason": "stop"}],
+            "usage": {"total_tokens": 3},
+        })
+
+    llm = make_llm(handler)
+    try:
+        response = await llm.chat([{"role": "user", "content": "x"}], params={"max_tokens": 10})
+    finally:
+        await llm.aclose()
+    assert response["content"] == "hi" and response["model"] == "served"
+    assert response["finish_reason"] == "stop" and response["usage"] == {"total_tokens": 3}
+    assert response["choices"][0]["message"]["content"] == "hi"
+
+
+async def test_unconfigured_llm_fails_fast():
+    llm = OpenAICompatibleLLM(base_url="", model="")
+    try:
+        assert not llm.configured
+        with pytest.raises(LLMNotConfiguredError):
+            await llm.chat([{"role": "user", "content": "x"}])
+    finally:
+        await llm.aclose()
+
+
+def test_parse_json_object_tolerates_prose_and_rejects_non_objects():
+    assert parse_json_object('{"a": 1}') == {"a": 1}
+    assert parse_json_object('```json\n{"a": 1}\n```') == {"a": 1}
+    assert parse_json_object('Ответ: {"a": 1} — готово.') == {"a": 1}
+    with pytest.raises(ValueError):
+        parse_json_object("no json here")
+    with pytest.raises(TypeError):
+        parse_json_object("[1, 2]")
+
+
+def test_project_provider_schema_keeps_schemas_used_from_preserved_branches():
+    schema = {
+        "type": "object",
+        "properties": {"a": {"type": "string", "maxLength": 5000}},
+        "oneOf": [{"$ref": "#/properties/a"}],
+    }
+    assert project_provider_schema(schema) is schema
+    plain = {"type": "object", "properties": {"a": {"type": "string", "maxLength": 5000, "minLength": 1}}}
+    assert project_provider_schema(plain) == {
+        "type": "object", "properties": {"a": {"type": "string", "minLength": 1}},
+    }
+    assert project_provider_schema(True) is True

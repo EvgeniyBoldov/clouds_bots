@@ -31,18 +31,27 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from sqlalchemy import func, or_, select, text, update
+from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from . import kopatych  # Register the built-in template.
+from . import agents, kopatych  # Register the built-in templates.
 from .bot import account_provider, bot
 from .botx_client import BotXClient, BotXClientError, BotXConnectionError, BotXHTTPError
 from .chats import personal_chat_for_user, reconcile_bot_chats_periodically
 from .config import settings
 from .integrations import EchoHandler, ExternalAuthType, ExternalSystem, HandlerRequest, HttpHandler
 from .models import (
+    Agent,
+    AgentA2ATarget,
+    AgentAction,
+    AgentConversation,
+    AgentEvent,
+    AgentLLM,
+    AgentPromptRevision,
+    AgentTask,
     Bot,
     Chat,
+    ExternalA2AAgent,
     InternalBot,
     Job,
     KopatychRun,
@@ -207,7 +216,8 @@ async def dispatch_template_message(bot_record: InternalBot | Bot, request: Hand
 
     template_class = registration.bot_class
     command_name = request.command.lower() if request.command else None
-    if registration.id != "kopatych" and command_name == "/summary" and not template_class.has_command("/summary"):
+    if (template_class.legacy_summary and command_name == "/summary"
+            and not template_class.has_command("/summary")):
         if isinstance(bot_record, InternalBot) and not bot_record.group_history_enabled:
             return "Хранение истории групп для этого бота выключено."
         payload = {
@@ -301,6 +311,7 @@ async def recover_jobs_and_work(bot_client):
         workers.create_task(process_jobs(bot_client))
         workers.create_task(kopatych.poll_portal_runs(Session, bot_client))
         workers.create_task(reconcile_bot_chats_periodically(Session))
+        workers.create_task(agents.run_agent_worker(Session, bot_client))
 
 
 async def deliver_notification(
@@ -724,14 +735,17 @@ class InternalBotRequest(BaseModel):
     group_history_enabled: bool = True
     botx_id: uuid.UUID | None = None
     external_system_id: int | None = Field(default=None, ge=1, le=2_147_483_647)
+    # The agent that thinks for this bot ("brain"); one agent per bot and one bot per agent.
+    agent_id: int | None = Field(default=None, ge=1, le=2_147_483_647)
 
 
-def internal_bot_info(record: InternalBot) -> dict:
+def internal_bot_info(record: InternalBot, agent: Agent | None = None) -> dict:
     return {
         "id": record.id, "name": record.name, "template_id": record.template_id,
         "botx_id": record.botx_id, "groups_enabled": record.groups_enabled,
         "group_history_enabled": record.group_history_enabled,
         "external_system_id": record.external_system_id,
+        "agent_id": agent.id if agent else None, "agent_name": agent.name if agent else None,
     }
 
 
@@ -765,11 +779,36 @@ async def update_internal_bot_system(session, record: InternalBot, req: Internal
     record.external_system_id = req.external_system_id
 
 
+async def update_internal_bot_agent(session, record: InternalBot, req: InternalBotRequest):
+    """Attach, swap or detach the bot's agent; a swapped-out agent becomes unbound."""
+    if "agent_id" not in req.model_fields_set:
+        return
+    current = await session.scalar(select(Agent).where(Agent.internal_bot_id == record.id))
+    if req.agent_id is not None and current is not None and current.id == req.agent_id:
+        return
+    agent = None
+    if req.agent_id is not None:
+        agent = await session.get(Agent, req.agent_id, with_for_update=True)
+        if agent is None:
+            raise HTTPException(404, "Агент не найден.")
+        if agent.internal_bot_id is not None:
+            raise HTTPException(409, f"Агент «{agent.name}» уже привязан к другому боту.")
+    if current is not None:
+        current.internal_bot_id = None
+        await agents.stale_conversation_timers(session, current.id, None)
+    if agent is not None:
+        agent.internal_bot_id = record.id
+
+
 @app.get(_INTERNAL_BOTS_URL, dependencies=[Depends(authorized)])
 async def list_internal_bots():
     async with Session() as session:
-        rows = await session.scalars(select(InternalBot).order_by(InternalBot.name, InternalBot.id))
-        return [internal_bot_info(row) for row in rows]
+        rows = await session.execute(
+            select(InternalBot, Agent)
+            .outerjoin(Agent, Agent.internal_bot_id == InternalBot.id)
+            .order_by(InternalBot.name, InternalBot.id)
+        )
+        return [internal_bot_info(record, agent) for record, agent in rows]
 
 
 @app.post(_INTERNAL_BOTS_URL, dependencies=[Depends(authorized)], status_code=201)
@@ -781,7 +820,9 @@ async def create_internal_bot(req: InternalBotRequest):
         await update_internal_bot_system(session, record, req)
         session.add(record)
         await session.flush()
-        return internal_bot_info(record)
+        await update_internal_bot_agent(session, record, req)
+        await session.flush()
+        return internal_bot_info(record, await session.get(Agent, req.agent_id) if req.agent_id else None)
 
 
 @app.put(_INTERNAL_BOTS_URL + "/{internal_bot_id}", dependencies=[Depends(authorized)])
@@ -797,7 +838,10 @@ async def update_internal_bot(internal_bot_id: uuid.UUID, req: InternalBotReques
         await update_internal_bot_system(session, record, req)
         if change_connection:
             record.botx_id = req.botx_id
-        return internal_bot_info(record)
+        await update_internal_bot_agent(session, record, req)
+        await session.flush()
+        agent = await session.scalar(select(Agent).where(Agent.internal_bot_id == record.id))
+        return internal_bot_info(record, agent)
 
 
 @app.delete(_INTERNAL_BOTS_URL + "/{internal_bot_id}", dependencies=[Depends(authorized)], status_code=204)
@@ -808,6 +852,404 @@ async def delete_internal_bot(internal_bot_id: uuid.UUID):
             raise HTTPException(404, "Internal bot not found")
         await session.delete(record)
     return Response(status_code=204)
+
+
+# --------------------------------------------------------------------------------------
+# Agents (CLOUDS_TZ.md): prompt management with revision checks, journal, delivery retry
+# --------------------------------------------------------------------------------------
+
+_AGENTS_URL = "/api/v1/admin/agents"
+AgentPathId = Annotated[int, PathParam(ge=1, le=2_147_483_647)]
+A2ATargetId = Annotated[int, Field(ge=1, le=2_147_483_647)]
+
+
+class AgentRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    # None until the agent is attached to a bot (from here or from the bot's dialog).
+    internal_bot_id: uuid.UUID | None = None
+    llm_id: int | None = Field(default=None, ge=1, le=2_147_483_647)
+    external_system_id: int | None = Field(default=None, ge=1, le=2_147_483_647)
+    a2a_target_ids: list[A2ATargetId] | None = Field(default=None, max_length=20)
+    prompt: str | None = Field(default=None, min_length=1, max_length=200_000)
+    expected_revision: int | None = Field(default=None, ge=1)
+    author: str | None = Field(default=None, max_length=100)
+
+
+def validate_agent_prompt(prompt: str | None) -> str:
+    if prompt is None or not prompt.strip() or "\x00" in prompt:
+        raise HTTPException(422, "Промпт агента не может быть пустым.")
+    return prompt
+
+
+def agent_author(req: AgentRequest) -> str:
+    return (req.author or "").strip()[:100] or "admin"
+
+
+def agent_info(agent: Agent, internal_bot: InternalBot | None, llm: AgentLLM | None = None, **extra) -> dict:
+    return {
+        "id": agent.id, "name": agent.name, "internal_bot_id": agent.internal_bot_id,
+        "botx_id": internal_bot.botx_id if internal_bot else None,
+        "llm_id": agent.llm_id, "llm_name": llm.name if llm else None,
+        "llm_connector": llm.connector if llm else None, "llm_model": llm.model if llm else None,
+        "external_system_id": agent.external_system_id,
+        "prompt_revision": agent.prompt_revision, "updated_by": agent.updated_by,
+        "created_at": agent.created_at, "updated_at": agent.updated_at,
+        "llm_configured": agent.llm_id is not None or agents.default_llm_configured(),
+        **extra,
+    }
+
+
+async def validate_agent_bot(session, internal_bot_id: uuid.UUID | None, agent_id: int | None = None) -> None:
+    if internal_bot_id is None:
+        return
+    if not await session.get(InternalBot, internal_bot_id):
+        raise HTTPException(404, "Внутренний бот не найден.")
+    other = await session.scalar(select(Agent.id).where(Agent.internal_bot_id == internal_bot_id))
+    if other is not None and other != agent_id:
+        raise HTTPException(409, "Этот внутренний бот уже связан с другим агентом.")
+
+
+async def validate_agent_llm(session, llm_id: int | None) -> None:
+    if llm_id is not None and not await session.get(AgentLLM, llm_id):
+        raise HTTPException(404, "LLM-подключение не найдено.")
+
+
+async def validate_agent_system(session, system_id: int | None) -> None:
+    if system_id is not None and not await session.get(NotificationIntegration, system_id):
+        raise HTTPException(404, "Внешняя система не найдена.")
+
+
+async def replace_agent_targets(session, agent: Agent, target_ids: list[int] | None):
+    if target_ids is None:
+        return
+    ids = set(target_ids)
+    if ids:
+        existing = set(await session.scalars(
+            select(ExternalA2AAgent.id).where(ExternalA2AAgent.id.in_(ids)).with_for_update(read=True),
+        ))
+        if ids != existing:
+            raise HTTPException(422, "Один из выбранных внешних агентов A2A не найден.")
+    agent.a2a_targets_configured = True
+    await session.execute(delete(AgentA2ATarget).where(AgentA2ATarget.agent_id == agent.id))
+    session.add_all(AgentA2ATarget(agent_id=agent.id, target_id=target_id) for target_id in sorted(ids))
+
+
+async def agent_target_ids(session, agent: Agent) -> list[int] | None:
+    if not agent.a2a_targets_configured:
+        return None
+    return list(await session.scalars(
+        select(AgentA2ATarget.target_id).where(AgentA2ATarget.agent_id == agent.id)
+        .order_by(AgentA2ATarget.target_id),
+    ))
+
+
+_AGENTS_QUERY = (
+    select(Agent, InternalBot, AgentLLM)
+    .outerjoin(InternalBot, InternalBot.id == Agent.internal_bot_id)
+    .outerjoin(AgentLLM, AgentLLM.id == Agent.llm_id)
+)
+
+
+@app.get(_AGENTS_URL, dependencies=[Depends(authorized)])
+async def list_agents():
+    async with Session() as session:
+        rows = await session.execute(_AGENTS_QUERY.order_by(Agent.name, Agent.id))
+        targets: dict[int, list[int]] = {}
+        for agent_id, target_id in await session.execute(
+            select(AgentA2ATarget.agent_id, AgentA2ATarget.target_id).order_by(AgentA2ATarget.target_id)
+        ):
+            targets.setdefault(agent_id, []).append(target_id)
+        return [
+            agent_info(agent, internal_bot, llm,
+                       a2a_target_ids=targets.get(agent.id, []) if agent.a2a_targets_configured else None)
+            for agent, internal_bot, llm in rows
+        ]
+
+
+@app.post(_AGENTS_URL, dependencies=[Depends(authorized)], status_code=201)
+async def create_agent(req: AgentRequest):
+    name = req.name.strip()
+    if not name or "\x00" in name:
+        raise HTTPException(422, "Название агента не может быть пустым.")
+    prompt = validate_agent_prompt(req.prompt)
+    async with Session.begin() as session:
+        await validate_agent_bot(session, req.internal_bot_id)
+        await validate_agent_llm(session, req.llm_id)
+        await validate_agent_system(session, req.external_system_id)
+        agent = Agent(
+            name=name, internal_bot_id=req.internal_bot_id, llm_id=req.llm_id,
+            external_system_id=req.external_system_id,
+            prompt=prompt, prompt_revision=1, updated_by=agent_author(req),
+        )
+        session.add(agent)
+        await session.flush()
+        await replace_agent_targets(session, agent, req.a2a_target_ids)
+        session.add(AgentPromptRevision(agent_id=agent.id, revision=1, prompt=prompt, author=agent.updated_by))
+        await session.flush()
+        await session.refresh(agent)
+        return agent_info(
+            agent, await session.get(InternalBot, agent.internal_bot_id) if agent.internal_bot_id else None,
+            await session.get(AgentLLM, agent.llm_id) if agent.llm_id else None,
+            a2a_target_ids=await agent_target_ids(session, agent),
+        )
+
+
+@app.get(_AGENTS_URL + "/{agent_id}", dependencies=[Depends(authorized)])
+async def get_agent(agent_id: AgentPathId):
+    async with Session() as session:
+        row = (await session.execute(_AGENTS_QUERY.where(Agent.id == agent_id))).first()
+        if row is None:
+            raise HTTPException(404, "Агент не найден.")
+        agent, internal_bot, llm = row
+        dialogs = select(AgentConversation.conversation_id).where(AgentConversation.agent_id == agent_id)
+        open_tasks = await session.scalar(select(func.count()).select_from(AgentTask).where(
+            AgentTask.conversation_id.in_(dialogs), AgentTask.status.in_(["pending", "submitted"]),
+        ))
+        pending_events = await session.scalar(select(func.count()).select_from(AgentEvent).where(
+            AgentEvent.conversation_id.in_(dialogs), AgentEvent.status.in_(["pending", "processing"]),
+        ))
+        conversations = await session.scalar(select(func.count()).select_from(AgentConversation).where(
+            AgentConversation.agent_id == agent_id,
+        ))
+        return agent_info(
+            agent, internal_bot, llm, prompt=agent.prompt,
+            a2a_target_ids=await agent_target_ids(session, agent),
+            open_tasks=open_tasks or 0, pending_events=pending_events or 0, conversations=conversations or 0,
+        )
+
+
+@app.put(_AGENTS_URL + "/{agent_id}", dependencies=[Depends(authorized)])
+async def update_agent(agent_id: AgentPathId, req: AgentRequest):
+    """Update the agent record; a prompt change requires the revision the editor loaded."""
+    name = req.name.strip()
+    if not name or "\x00" in name:
+        raise HTTPException(422, "Название агента не может быть пустым.")
+    changes_prompt = "prompt" in req.model_fields_set
+    if changes_prompt:
+        if req.expected_revision is None:
+            raise HTTPException(422, "Укажите ожидаемую ревизию промпта.")
+        validate_agent_prompt(req.prompt)
+    async with Session.begin() as session:
+        agent = await session.get(Agent, agent_id, with_for_update=True)
+        if agent is None:
+            raise HTTPException(404, "Агент не найден.")
+        await validate_agent_bot(session, req.internal_bot_id, agent_id)
+        await validate_agent_llm(session, req.llm_id)
+        await validate_agent_system(session, req.external_system_id)
+        if changes_prompt:
+            if req.expected_revision != agent.prompt_revision:
+                raise HTTPException(409, detail={
+                    "code": "revision_conflict", "message": "Промпт уже изменён. Загрузите актуальную версию.",
+                    "current_revision": agent.prompt_revision, "current_prompt": agent.prompt,
+                })
+            agent.prompt = req.prompt
+            agent.prompt_revision += 1
+            agent.updated_by = agent_author(req)
+            session.add(AgentPromptRevision(
+                agent_id=agent.id, revision=agent.prompt_revision, prompt=req.prompt, author=agent.updated_by,
+            ))
+        bot_changed = req.internal_bot_id != agent.internal_bot_id
+        agent.name, agent.internal_bot_id = name, req.internal_bot_id
+        agent.llm_id, agent.external_system_id = req.llm_id, req.external_system_id
+        await replace_agent_targets(session, agent, req.a2a_target_ids)
+        if bot_changed:
+            # Dialogs of the previous bot keep their history, but their timers must not fire
+            # into a bot the agent no longer serves.
+            await agents.stale_conversation_timers(session, agent_id, req.internal_bot_id)
+        await session.flush()
+        await session.refresh(agent)  # updated_at is server-generated and expired after the write
+        return agent_info(
+            agent, await session.get(InternalBot, agent.internal_bot_id) if agent.internal_bot_id else None,
+            await session.get(AgentLLM, agent.llm_id) if agent.llm_id else None,
+            a2a_target_ids=await agent_target_ids(session, agent),
+        )
+
+
+@app.delete(_AGENTS_URL + "/{agent_id}", dependencies=[Depends(authorized)], status_code=204)
+async def delete_agent(agent_id: AgentPathId):
+    async with Session.begin() as session:
+        agent = await session.get(Agent, agent_id, with_for_update=True)
+        if agent is None:
+            raise HTTPException(404, "Агент не найден.")
+        await session.delete(agent)
+    return Response(status_code=204)
+
+
+@app.get(_AGENTS_URL + "/{agent_id}/journal", dependencies=[Depends(authorized)])
+async def agent_journal(agent_id: AgentPathId, before_id: int | None = Query(default=None, ge=1, le=2_147_483_647)):
+    async with Session() as session:
+        if not await session.get(Agent, agent_id):
+            raise HTTPException(404, "Агент не найден.")
+        return await agents.agent_journal(session, agent_id, before_id)
+
+
+@app.get(_AGENTS_URL + "/{agent_id}/tasks", dependencies=[Depends(authorized)])
+async def agent_tasks(agent_id: AgentPathId):
+    async with Session() as session:
+        if not await session.get(Agent, agent_id):
+            raise HTTPException(404, "Агент не найден.")
+        rows = await session.execute(
+            select(AgentTask, AgentConversation.chat_id)
+            .join(AgentConversation, AgentConversation.conversation_id == AgentTask.conversation_id)
+            .where(AgentConversation.agent_id == agent_id)
+            .order_by(AgentTask.id.desc()).limit(50)
+        )
+        return [{
+            "id": task.id, "task_id": task.task_id, "status": task.status, "text": task.text,
+            "initiator_huid": task.initiator_huid, "chat_id": str(chat_id),
+            "created_at": task.created_at, "delivered_at": task.delivered_at, "finished_at": task.finished_at,
+            "result": task.result,
+            "a2a_target": agents.target_label(task.a2a_target),
+        } for task, chat_id in rows]
+
+
+@app.post(_AGENTS_URL + "/{agent_id}/actions/{action_id}/retry", dependencies=[Depends(authorized)])
+async def retry_agent_action(agent_id: AgentPathId, action_id: AgentPathId):
+    async with Session.begin() as session:
+        if not await session.get(Agent, agent_id):
+            raise HTTPException(404, "Агент не найден.")
+        action = await session.scalar(
+            select(AgentAction)
+            .join(AgentConversation, AgentConversation.conversation_id == AgentAction.conversation_id)
+            .where(AgentAction.id == action_id, AgentConversation.agent_id == agent_id)
+        )
+        if action is None:
+            raise HTTPException(404, "Действие не найдено.")
+        await agents.retry_action(session, action_id)
+    return {"status": "pending"}
+
+
+@app.post(_AGENTS_URL + "/{agent_id}/events/{event_id}/retry", dependencies=[Depends(authorized)])
+async def retry_agent_event(agent_id: AgentPathId, event_id: AgentPathId):
+    async with Session.begin() as session:
+        if not await session.get(Agent, agent_id):
+            raise HTTPException(404, "Агент не найден.")
+        event = await session.scalar(
+            select(AgentEvent)
+            .join(AgentConversation, AgentConversation.conversation_id == AgentEvent.conversation_id)
+            .where(AgentEvent.id == event_id, AgentConversation.agent_id == agent_id)
+        )
+        if event is None:
+            raise HTTPException(404, "Событие не найдено.")
+        await agents.retry_event(session, event_id)
+    return {"status": "pending"}
+
+
+# --------------------------------------------------------------------------------------
+# Model connections (LLM): the portal's chat connectors with their credentials
+# --------------------------------------------------------------------------------------
+
+_LLMS_URL = "/api/v1/admin/llms"
+
+
+class LLMRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    # Connector kinds of the portal's model registry that drive chat completions.
+    connector: Literal["openai_http", "litellm_http"] = "openai_http"
+    base_url: str = Field(min_length=1, max_length=500)
+    model: str = Field(min_length=1, max_length=255)
+    # Absent or empty on update keeps the stored key; clear_api_key removes it.
+    api_key: str | None = Field(default=None, max_length=4096)
+    clear_api_key: bool = False
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, value: str) -> str:
+        value = value.strip().rstrip("/")
+        parsed = httpx.URL(value)
+        if (parsed.scheme not in {"http", "https"} or not parsed.host
+                or parsed.query or parsed.fragment or parsed.userinfo):
+            raise ValueError("Укажите HTTP(S)-адрес LLM без параметров и учётных данных.")
+        return value
+
+    @field_validator("model")
+    @classmethod
+    def validate_model(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Укажите имя модели.")
+        return value.strip()
+
+
+def llm_info(record: AgentLLM, **extra) -> dict:
+    return {
+        "id": record.id, "name": record.name, "connector": record.connector,
+        "connector_name": agents.LLM_CONNECTORS.get(record.connector, record.connector),
+        "base_url": record.base_url, "model": record.model, "has_key": bool(record.api_key),
+        "created_at": record.created_at, "updated_at": record.updated_at, **extra,
+    }
+
+
+def validate_llm_name(req: LLMRequest) -> str:
+    name = req.name.strip()
+    if not name or "\x00" in name:
+        raise HTTPException(422, "Название LLM-подключения не может быть пустым.")
+    return name
+
+
+@app.get(_LLMS_URL, dependencies=[Depends(authorized)])
+async def list_llms():
+    async with Session() as session:
+        rows = await session.scalars(select(AgentLLM).order_by(AgentLLM.name, AgentLLM.id))
+        used_by: dict[int, list[dict]] = {}
+        for llm_id, agent_id, agent_name in await session.execute(
+            select(Agent.llm_id, Agent.id, Agent.name).where(Agent.llm_id.isnot(None))
+        ):
+            used_by.setdefault(llm_id, []).append({"id": agent_id, "name": agent_name})
+        return [llm_info(row, agents=used_by.get(row.id, [])) for row in rows]
+
+
+@app.post(_LLMS_URL, dependencies=[Depends(authorized)], status_code=201)
+async def create_llm(req: LLMRequest):
+    async with Session.begin() as session:
+        record = AgentLLM(
+            name=validate_llm_name(req), connector=req.connector, base_url=req.base_url, model=req.model,
+            api_key=(req.api_key or "").strip() or None,
+        )
+        session.add(record)
+        await session.flush()
+        await session.refresh(record)
+        return llm_info(record)
+
+
+@app.put(_LLMS_URL + "/{llm_id}", dependencies=[Depends(authorized)])
+async def update_llm(llm_id: AgentPathId, req: LLMRequest):
+    """Edit the connection; the running worker picks the change up on the next pass."""
+    async with Session.begin() as session:
+        record = await session.get(AgentLLM, llm_id, with_for_update=True)
+        if record is None:
+            raise HTTPException(404, "LLM-подключение не найдено.")
+        record.name, record.connector, record.base_url, record.model = (
+            validate_llm_name(req), req.connector, req.base_url, req.model,
+        )
+        key = (req.api_key or "").strip()
+        if req.clear_api_key:
+            record.api_key = None
+        elif key:
+            record.api_key = key
+        await session.flush()
+        await session.refresh(record)
+        return llm_info(record)
+
+
+@app.delete(_LLMS_URL + "/{llm_id}", dependencies=[Depends(authorized)], status_code=204)
+async def delete_llm(llm_id: AgentPathId):
+    async with Session.begin() as session:
+        record = await session.get(AgentLLM, llm_id, with_for_update=True)
+        if record is None:
+            raise HTTPException(404, "LLM-подключение не найдено.")
+        # Agents fall back to the gateway-wide LLM settings (llm_id → NULL).
+        await session.delete(record)
+    return Response(status_code=204)
+
+
+@app.post(_LLMS_URL + "/{llm_id}/check", dependencies=[Depends(authorized)])
+async def check_llm_connection(llm_id: AgentPathId):
+    """Send a minimal completion through the runtime adapter; a 429 counts as reachable."""
+    async with Session() as session:
+        record = await session.get(AgentLLM, llm_id)
+        if record is None:
+            raise HTTPException(404, "LLM-подключение не найдено.")
+        return await agents.check_llm(record)
 
 
 class BotXBindingRequest(BaseModel):
@@ -1056,6 +1498,91 @@ async def update_chat(req: ChatSettings):
 
 _INTEGRATIONS_URL = "/api/v1/admin/notification-integrations"
 NotificationPathId = Annotated[int, PathParam(ge=1, le=2_147_483_647)]
+_EXTERNAL_A2A_URL = _INTEGRATIONS_URL + "/{integration_id}/a2a-agents"
+
+
+class ExternalA2ARequest(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    description: str = Field(min_length=1, max_length=1500)
+    endpoint: AnyHttpUrl
+    token: SecretStr | None = None
+
+    @field_validator("name", "description")
+    @classmethod
+    def validate_text(cls, value: str) -> str:
+        if not value.strip() or "\x00" in value:
+            raise ValueError("Введите название и описание возможностей.")
+        return value.strip()
+
+    @field_validator("endpoint")
+    @classmethod
+    def validate_endpoint(cls, value: AnyHttpUrl) -> AnyHttpUrl:
+        if (value.username is not None or value.password is not None or value.query is not None
+                or value.fragment is not None or value.port == 0 or len(str(value)) > 2048):
+            raise ValueError("Укажите полный адрес приёма поручений без учётных данных и параметров.")
+        return value
+
+    @field_validator("token")
+    @classmethod
+    def validate_token(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None:
+            token = value.get_secret_value()
+            if not 1 <= len(token) <= 4096 or any(not 33 <= ord(char) <= 126 for char in token):
+                raise ValueError("Укажите Bearer-токен из 1–4096 печатных ASCII-символов без пробелов.")
+        return value
+
+
+def external_a2a_info(target: ExternalA2AAgent) -> dict:
+    return {"id": target.id, "name": target.name, "description": target.description, "endpoint": target.endpoint}
+
+
+async def save_external_a2a_agent(integration_id: int, req: ExternalA2ARequest, target_id: int | None = None):
+    endpoint = str(req.endpoint)
+    async with Session.begin() as session:
+        if await session.get(NotificationIntegration, integration_id, with_for_update=True) is None:
+            raise HTTPException(404, "Внешняя система не найдена.")
+        query = select(ExternalA2AAgent.id).where(
+            ExternalA2AAgent.integration_id == integration_id, ExternalA2AAgent.endpoint == endpoint,
+        )
+        if target_id is not None:
+            query = query.where(ExternalA2AAgent.id != target_id)
+        if await session.scalar(query) is not None:
+            raise HTTPException(409, "Этот адрес уже используется другим A2A-агентом системы.")
+        if target_id is None:
+            target = ExternalA2AAgent(integration_id=integration_id)
+            session.add(target)
+        else:
+            target = await session.get(ExternalA2AAgent, target_id, with_for_update=True)
+            if target is None or target.integration_id != integration_id:
+                raise HTTPException(404, "Внешний A2A-агент не найден.")
+        if req.token is not None:
+            target.token = req.token.get_secret_value()
+        elif target_id is None or target.endpoint != endpoint:
+            raise HTTPException(422, "Укажите Bearer-токен для этого адреса.")
+        target.name, target.description, target.endpoint = req.name, req.description, endpoint
+        await session.flush()
+        return external_a2a_info(target)
+
+
+@app.post(_EXTERNAL_A2A_URL, dependencies=[Depends(authorized)], status_code=201)
+async def create_external_a2a_agent(integration_id: NotificationPathId, req: ExternalA2ARequest):
+    return await save_external_a2a_agent(integration_id, req)
+
+
+@app.put(_EXTERNAL_A2A_URL + "/{target_id}", dependencies=[Depends(authorized)])
+async def update_external_a2a_agent(integration_id: NotificationPathId, target_id: NotificationPathId,
+                                    req: ExternalA2ARequest):
+    return await save_external_a2a_agent(integration_id, req, target_id)
+
+
+@app.delete(_EXTERNAL_A2A_URL + "/{target_id}", dependencies=[Depends(authorized)], status_code=204)
+async def delete_external_a2a_agent(integration_id: NotificationPathId, target_id: NotificationPathId):
+    async with Session.begin() as session:
+        target = await session.get(ExternalA2AAgent, target_id, with_for_update=True)
+        if target is None or target.integration_id != integration_id:
+            raise HTTPException(404, "Внешний A2A-агент не найден.")
+        await session.delete(target)
+    return Response(status_code=204)
 
 
 class NotificationRouteRequest(BaseModel):
@@ -1105,12 +1632,12 @@ class IntegrationAccessRequest(BaseModel):
 
 class IntegrationTokenRequest(BaseModel):
     bot_id: uuid.UUID | None = None
-    purpose: Literal["notification", "assignment_events"] = "notification"
+    purpose: Literal["notification", "assignment_events", "a2a_results"] = "notification"
 
     @model_validator(mode="after")
     def validate_scope(self):
-        if self.purpose == "assignment_events" and self.bot_id is not None:
-            raise ValueError("Assignment event tokens are scoped to the external system")
+        if self.purpose != "notification" and self.bot_id is not None:
+            raise ValueError(f"{self.purpose} tokens are scoped to the external system")
         return self
 
 
@@ -1141,7 +1668,7 @@ async def list_notification_integrations():
         for row, token in rows:
             integration = result.setdefault(row.id, {
                 "id": row.id, "name": row.name, "description": row.description,
-                "created_at": row.created_at, "tokens": [], "routes": [],
+                "created_at": row.created_at, "tokens": [], "routes": [], "a2a_agents": [],
                 "outbound_url": row.outbound_url, "outbound_auth_type": row.outbound_auth_type,
                 "outbound_token_set": bool(row.outbound_token),
             })
@@ -1155,6 +1682,10 @@ async def list_notification_integrations():
                 result[route.integration_id]["routes"].append({
                     "bot_id": route.bot_id, "bot_name": connection.name, "chat_ids": route.chat_ids,
                 })
+        targets = await session.scalars(select(ExternalA2AAgent).order_by(ExternalA2AAgent.name, ExternalA2AAgent.id))
+        for target in targets:
+            if target.integration_id in result:
+                result[target.integration_id]["a2a_agents"].append(external_a2a_info(target))
     return list(result.values())
 
 
@@ -1452,6 +1983,32 @@ async def assignment_event(
             raise HTTPException(401, "Invalid assignment event credentials")
         await kopatych.enqueue_assignment_event(session, token.integration_id, event)
     return {"status": "accepted"}
+
+
+@app.post("/api/v1/a2a/results", status_code=204, deprecated=True, summary="Receive a legacy A2A callback")
+async def a2a_result(
+    body: agents.A2AResult,
+    response: Response,
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    authorization: str | None = Header(default=None),
+    x_assignment_connector: str | None = Header(default=None),
+):
+    """Pochemuchka → Clouds (CONTRACT.md): 204 once stored or for an exact repeat, 404 unknown task, 409 conflict."""
+    secret = x_api_key
+    if secret is None:
+        scheme, _, bearer = (authorization or "").partition(" ")
+        secret = bearer if scheme.casefold() == "bearer" else None
+    expected_connector = f"clouds:{settings.kopatych_connector_id}"
+    if (not secret or not secret.startswith("ntf_")
+            or (x_assignment_connector is not None and x_assignment_connector != expected_connector)):
+        raise HTTPException(401, "Invalid A2A result credentials")
+    async with Session.begin() as session:
+        token = await integration_token(session, secret, "a2a_results")
+        if token is None:
+            raise HTTPException(401, "Invalid A2A result credentials")
+        await agents.accept_result(session, token.integration_id, body)
+    response.headers["Cache-Control"] = "no-store"
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
 class MessageContent(BaseModel):

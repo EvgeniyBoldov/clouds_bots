@@ -32,7 +32,7 @@ def test_echo_template_catalog_and_commands():
     entry = get_template("echo")
     assert entry is not None
     assert {item.name for item in entry.bot_class.command_catalog()} == {"/help", "/ping"}
-    assert {item["id"] for item in template_catalog()} == {"echo", "kopatych"}
+    assert {item["id"] for item in template_catalog()} == {"agent", "echo", "kopatych"}
     assert get_template("kopatych").bot_class is KopatychBot
 
     assert asyncio.run(EchoBot().dispatch(request("/ping", "/ping"))).text == "pong"

@@ -114,6 +114,7 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
     from .main import Session
     from .models import Bot as BotRecord
     from .models import InboundEvent, InternalBot, Job, Message, UserGrant
+    from .templates import get_template
     async with Session() as session:
         bot_record = await session.get(BotRecord, bot_id)
         if bot_record is None or not bot_record.enabled:
@@ -121,8 +122,11 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
         internal_bot = await session.scalar(select(InternalBot).where(InternalBot.botx_id == bot_id))
         if internal_bot is None or (is_group and not internal_bot.groups_enabled):
             return
+        registration = get_template(internal_bot.template_id)
+        template_class = registration.bot_class if registration else None
         can_dispatch = True
-        if not is_group or internal_bot.template_id == "kopatych":
+        # Personal chats always need a "use" grant; some templates also require it in groups.
+        if not is_group or (template_class is not None and template_class.requires_grant_in_groups):
             grant_id = await session.scalar(
                 select(UserGrant.id)
                 .where(
@@ -162,7 +166,7 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
                     "message_id": message_id, "sender_id": user_id, "command": command,
                     **({"sender_ad_login": getattr(message.sender, "ad_login", None),
                         "sender_ad_domain": getattr(message.sender, "ad_domain", None)}
-                       if internal_bot.template_id == "kopatych" else {}),
+                        if template_class is not None and template_class.needs_sender_identity else {}),
                     "is_group": is_group, "is_mentioned": is_mentioned,
                     "is_reply_to_bot": is_reply_to_bot,
                     "reply": ({"author_id": str(reply.author_id), "message_id": str(reply.sync_id),

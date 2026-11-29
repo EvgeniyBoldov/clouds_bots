@@ -45,9 +45,17 @@ class BaseBot:
     Subclasses may override inherited command methods or register another
     method for an inherited command name. Unmatched input goes to on_message.
     Use request.external_system to call the HTTPS endpoint linked to this bot.
+
+    Class flags let the ingress adapt without knowing template ids:
+    ``requires_grant_in_groups`` extends the personal-chat ``use`` grant to group
+    messages, ``needs_sender_identity`` asks the ingress to carry the sender's AD
+    login and domain, and ``legacy_summary`` enables the built-in ``/summary``.
     """
 
     template_id = ""
+    requires_grant_in_groups = False
+    needs_sender_identity = False
+    legacy_summary = True
 
     @classmethod
     def _commands(cls) -> dict[str, _Command]:
