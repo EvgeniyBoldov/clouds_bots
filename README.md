@@ -9,7 +9,7 @@ cp .env.example .env
 docker compose up --build
 ```
 
-Open `/` for the admin page and sign in with `GATEWAY_ADMIN_TOKEN`. The token has no default: while it is empty the admin API stays disabled, so set a long random secret before starting the service. The admin page uses a 12-hour HttpOnly session cookie. Set `GATEWAY_ADMIN_COOKIE_SECURE=true` when HTTPS terminates before this service so browsers send the cookie only over HTTPS; it defaults to `false` for the included HTTP Compose setup. Existing API integrations can continue using `X-Admin-Token`. Health endpoints are `/health/` and `/health/ready`.
+Open `/` for the admin page and sign in with `GATEWAY_ADMIN_TOKEN`. The token must contain at least five characters. If it is empty, the admin API stays disabled. The admin page uses a 12-hour HttpOnly session cookie. Set `GATEWAY_ADMIN_COOKIE_SECURE=true` when HTTPS terminates before this service so browsers send the cookie only over HTTPS; it defaults to `false` for the included HTTP Compose setup. Existing API integrations can continue using `X-Admin-Token`. Health endpoints are `/health/` and `/health/ready`.
 
 The Compose stack binds the admin UI to `127.0.0.1` by default (`GATEWAY_BIND_ADDRESS`, `GATEWAY_HTTP_PORT`). Put it behind a TLS reverse proxy before exposing it to a network. `GATEWAY_BOTX_VERIFY_TLS=true` enables certificate verification for CTS calls; it defaults to `false` because eXpress servers often use an internal CA that is absent from the container trust store, and the gateway logs a warning at startup while verification is off. `GET /metrics` returns the Prometheus gauge `gateway_pending_jobs` and requires the same admin credentials.
 

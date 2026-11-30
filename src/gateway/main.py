@@ -1272,7 +1272,7 @@ async def check_llm_connection(llm_id: AgentPathId):
         record = await session.get(AgentLLM, llm_id)
         if record is None:
             raise HTTPException(404, "LLM-подключение не найдено.")
-        return await agents.check_llm(record)
+    return await agents.check_llm(record)
 
 
 class BotXBindingRequest(BaseModel):

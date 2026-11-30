@@ -1208,15 +1208,27 @@ async def check_llm(record: AgentLLM) -> dict:
         return int((time.monotonic() - started) * 1000)
 
     try:
-        try:
-            response = await client.chat(
-                [{"role": "user", "content": "Hi"}], params={"max_tokens": 8}, timeout=10,
-            )
-        except LLMProviderError as exc:
-            if exc.code is LLMErrorCode.RATE_LIMITED:
-                return {"status": "degraded", "latency_ms": latency(), "warning": exc.safe_message}
-            return {"status": "unavailable", "latency_ms": latency(), "error": describe_error(exc)}
-        return {"status": "healthy", "latency_ms": latency(), "model": response["model"]}
+        max_retries = settings.agent_llm_check_max_retries
+        for attempt in range(max_retries + 1):
+            try:
+                async with asyncio.timeout(settings.agent_llm_timeout):
+                    response = await client.chat(
+                        [{"role": "user", "content": "Hi"}], params={"max_tokens": 8},
+                    )
+            except TimeoutError:
+                error = LLMProviderError(LLMErrorCode.TIMEOUT, "LLM provider timed out", retryable=True)
+            except LLMProviderError as exc:
+                if exc.code is LLMErrorCode.RATE_LIMITED:
+                    return {"status": "degraded", "latency_ms": latency(), "warning": exc.safe_message}
+                error = exc
+            else:
+                return {"status": "healthy", "latency_ms": latency(), "model": response["model"]}
+
+            if not error.retryable or attempt == max_retries:
+                return {"status": "unavailable", "latency_ms": latency(), "error": describe_error(error)}
+            logger.warning("LLM connection %s check attempt %d failed: %s", record.id, attempt + 1, error.code)
+            retry_after = min((error.retry_after_ms or 0) / 1000, 30)
+            await asyncio.sleep(max(retry_after, min(2 ** attempt, 10)))
     finally:
         await client.aclose()
 

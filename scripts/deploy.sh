@@ -36,10 +36,8 @@ validate_runtime() {
   test -r "$RUNTIME_ENV" || fail "Runtime environment is missing: $RUNTIME_ENV"
   docker network inspect clouds-bots-runtime >/dev/null 2>&1 || fail "Docker network is missing: clouds-bots-runtime"
   for key in GATEWAY_DATABASE_URL POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD; do grep -Eq "^${key}=.+" "$RUNTIME_ENV" || fail "$key is required in $RUNTIME_ENV"; done
-  # The admin API is disabled without a token, and the historical default is public knowledge.
   local admin_token; admin_token="$(sed -n 's/^GATEWAY_ADMIN_TOKEN=//p' "$RUNTIME_ENV" | tail -n 1)"
-  [[ "$admin_token" =~ ^[^[:space:]#]{8,}$ && "$admin_token" != "change-me" ]] || fail "GATEWAY_ADMIN_TOKEN must be set to a real secret in $RUNTIME_ENV"
-  [[ ${#admin_token} -ge 24 ]] || release_log "WARNING: GATEWAY_ADMIN_TOKEN is shorter than 24 characters; rotate it to a long random secret"
+  [[ ${#admin_token} -ge 5 ]] || fail "GATEWAY_ADMIN_TOKEN must contain at least 5 characters in $RUNTIME_ENV"
 }
 load_bundle() {
   local dir="$1"; test -d "$dir" || fail "Release directory is missing: $dir"

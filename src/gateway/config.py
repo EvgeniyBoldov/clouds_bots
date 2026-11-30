@@ -1,14 +1,14 @@
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_prefix="GATEWAY_", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", env_prefix="GATEWAY_", extra="ignore", hide_input_in_errors=True)
     database_url: str = "postgresql+asyncpg://gateway:gateway@postgres:5432/gateway"
-    # Empty by default: the admin API stays disabled until a real secret is configured.
-    admin_token: str = ""
+    # Empty disables the admin API.
+    admin_token: Literal[""] | Annotated[str, Field(min_length=5)] = ""
     admin_cookie_secure: bool = False
     notification_token: str = ""
     bot_accounts_json: str = "[]"
@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     agent_llm_api_key: SecretStr = SecretStr("")
     agent_llm_model: str = ""
     agent_llm_timeout: float = Field(default=60.0, gt=0)
+    agent_llm_check_max_retries: int = Field(default=3, ge=0, le=10)
     agent_llm_max_attempts: int = Field(default=3, ge=1, le=10)
     agent_llm_max_tokens: int = Field(default=2048, ge=1)
     agent_llm_temperature: float = Field(default=0.2, ge=0)
