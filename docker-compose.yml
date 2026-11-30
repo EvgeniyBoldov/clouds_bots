@@ -13,7 +13,9 @@ services:
       retries: 10
   app:
     image: ${COMPOSE_PROJECT_NAME:-clouds_bots}-app
-    build: .
+    build:
+      context: .
+      target: development
     command: ["/bin/sh", "-c", "alembic upgrade head && exec uvicorn gateway.main:app --host 0.0.0.0 --port 8000"]
     env_file: .env
     depends_on:
@@ -37,7 +39,7 @@ services:
     profiles: [botx-emulator]
     image: ${COMPOSE_PROJECT_NAME:-clouds_bots}-app
     pull_policy: never
-    command: ["uvicorn", "gateway.botx_emulator:app", "--host", "0.0.0.0", "--port", "8085", "--no-access-log"]
+    command: ["uvicorn", "botx_emulator:app", "--host", "0.0.0.0", "--port", "8085", "--no-access-log"]
     volumes: ["botx_emulator_data:/var/lib/botx-emulator"]
     depends_on: [app]
     healthcheck:

@@ -4,7 +4,7 @@ import httpx
 import jwt
 from pybotx.auth import build_botx_jwt_v2
 
-from gateway import botx_emulator
+from scripts import botx_emulator
 
 
 async def test_emulator_rejects_unsigned_or_foreign_bot_tokens(monkeypatch, tmp_path):

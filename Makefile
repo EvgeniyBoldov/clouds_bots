@@ -17,7 +17,7 @@ botx-emulator-up:
 	@docker compose build app
 	@docker compose up -d --no-build --wait botx-emulator nginx
 	@docker compose exec -T nginx nginx -s reload
-	@bash -o pipefail -c 'docker compose --profile botx-emulator exec -T botx-emulator python -m gateway.botx_emulator credentials | docker compose exec -T app python -m gateway.botx_emulator register'
+	@bash -o pipefail -c 'docker compose --profile botx-emulator exec -T botx-emulator python /app/botx_emulator.py credentials | docker compose exec -T app python /app/botx_emulator.py register'
 
 botx-send: export BOTX_EMULATOR_MESSAGE = $(value MESSAGE)
 botx-send: export BOTX_EMULATOR_BOT_ID = $(BOT_ID)
@@ -26,4 +26,4 @@ botx-send: export BOTX_EMULATOR_USER_HUID = $(USER_HUID)
 botx-send: export BOTX_EMULATOR_CHAT_TYPE = $(CHAT_TYPE)
 botx-send: export BOTX_EMULATOR_REPLY_TO = $(REPLY_TO)
 botx-send:
-	@docker compose --profile botx-emulator exec -T -e BOTX_EMULATOR_MESSAGE -e BOTX_EMULATOR_BOT_ID -e BOTX_EMULATOR_CHAT_ID -e BOTX_EMULATOR_USER_HUID -e BOTX_EMULATOR_CHAT_TYPE -e BOTX_EMULATOR_REPLY_TO botx-emulator python -m gateway.botx_emulator send
+	@docker compose --profile botx-emulator exec -T -e BOTX_EMULATOR_MESSAGE -e BOTX_EMULATOR_BOT_ID -e BOTX_EMULATOR_CHAT_ID -e BOTX_EMULATOR_USER_HUID -e BOTX_EMULATOR_CHAT_TYPE -e BOTX_EMULATOR_REPLY_TO botx-emulator python /app/botx_emulator.py send

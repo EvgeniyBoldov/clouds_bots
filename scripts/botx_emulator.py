@@ -209,7 +209,7 @@ async def reply(request: Request, body: dict):
 
 
 def register():
-    from .config import settings
+    from gateway.config import settings
 
     credentials = json.load(sys.stdin)
     admin = {"X-Admin-Token": settings.admin_token}
