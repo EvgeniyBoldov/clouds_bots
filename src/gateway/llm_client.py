@@ -143,11 +143,14 @@ def build_model_auth_headers(
     """Resolve the header and scheme using the ML Portal connector profile."""
     if not api_key:
         return {}
+    if (connector or "").strip().lower() == "litellm_http":
+        # The portal's LiteLLM profile sends the raw key in a dedicated header.
+        key = re.sub(r"^bearer[ \t]+", "", api_key.lstrip(), flags=re.IGNORECASE).strip()
+        return {"x-litellm-api-key": key} if key else {}
+
     config = extra_config or {}
-    header_name = str(config.get("auth_header_name") or "").strip()
+    header_name = str(config.get("auth_header_name") or "").strip() or "Authorization"
     scheme = str(config.get("auth_scheme") or "").strip().lower()
-    if not header_name:
-        header_name = "x-litellm-api-key" if (connector or "").strip().lower() == "litellm_http" else "Authorization"
     if not scheme:
         scheme = "bearer" if header_name.lower() == "authorization" else "raw"
     return {header_name: f"Bearer {api_key}" if scheme == "bearer" else api_key}
@@ -180,6 +183,21 @@ def _connection_diagnostic(exc: Exception | httpx.Response) -> tuple[str | None,
                 return code, f"Connection to the LLM endpoint failed ({code})."
         cause = cause.__cause__
     return None, None
+
+
+def _transport_error_text(exc: Exception, secrets: tuple[str, ...]) -> str | None:
+    if not isinstance(exc, httpx.TransportError) or isinstance(exc, httpx.LocalProtocolError):
+        return None
+    details = []
+    cause: BaseException | None = exc
+    for _ in range(4):
+        if cause is None:
+            break
+        message = _redact(str(cause), secrets)
+        message = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s]+@", r"\1***@", message)
+        details.append(f"{type(cause).__name__}: {message[:400]}" if message else type(cause).__name__)
+        cause = cause.__cause__
+    return " <- ".join(details)
 
 
 def parse_json_object(content: str) -> dict:
@@ -225,8 +243,10 @@ class OpenAICompatibleLLM:
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.connector = connector
-        self._secrets = (api_key,) if api_key else ()
         self._auth_headers = build_model_auth_headers(connector, api_key, extra_config=extra_config)
+        self._secrets = tuple(dict.fromkeys(
+            secret for secret in (api_key, self._auth_headers.get("x-litellm-api-key")) if secret
+        ))
         self._client = httpx.AsyncClient(
             timeout=timeout, verify=verify_tls, headers={"Accept": "application/json"}, transport=transport,
         )
@@ -305,12 +325,13 @@ class OpenAICompatibleLLM:
             logger.warning(
                 "LLM request failed endpoint=%r connector=%s model=%r stage=%s status=%s "
                 "code=%s reason=%r provider_type=%r provider_code=%r provider_param=%r "
-                "content_type=%r request_id=%r elapsed_ms=%d retryable=%s retry_after_ms=%s",
+                "content_type=%r request_id=%r elapsed_ms=%d retryable=%s retry_after_ms=%s transport_error=%r",
                 endpoint, self.connector or "openai_http", _redact(str(body["model"]), self._secrets),
                 stage, error.status_code, error.code, error.safe_message, error.provider_type,
                 error.provider_code, error.provider_param, headers.get("content-type", "").split(";")[0][:100],
                 _redact(headers.get("x-request-id") or headers.get("x-litellm-call-id") or "", self._secrets)[:200],
                 int((monotonic() - started) * 1000), error.retryable, error.retry_after_ms,
+                _transport_error_text(exc, self._secrets) if stage == "send" else None,
             )
             if error is exc:
                 raise

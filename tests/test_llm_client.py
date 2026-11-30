@@ -177,22 +177,21 @@ async def test_chat_returns_portal_response_shape_and_redacts_key():
     assert response["choices"][0]["message"]["content"] == "hi"
 
 
-@pytest.mark.parametrize(("profile", "header", "value"), [
-    ({}, "x-litellm-api-key", "sk-test-secret"),
-    ({"auth_header_name": "X-Proxy-Key"}, "x-proxy-key", "sk-test-secret"),
-    ({"auth_header_name": "authorization"}, "authorization", "Bearer sk-test-secret"),
-    ({"auth_scheme": "bearer"}, "x-litellm-api-key", "Bearer sk-test-secret"),
-    ({"auth_header_name": "Authorization", "auth_scheme": "raw"}, "authorization", "sk-test-secret"),
+@pytest.mark.parametrize(("profile", "key"), [
+    ({}, "sk-test-secret"),
+    ({"auth_header_name": "X-Proxy-Key"}, "sk-test-secret"),
+    ({"auth_scheme": "bearer"}, "sk-test-secret"),
+    ({"auth_header_name": "Authorization", "auth_scheme": "bearer"}, "Bearer sk-test-secret"),
 ])
-async def test_litellm_uses_portal_auth_profile_and_preserves_endpoint(profile, header, value):
+async def test_litellm_uses_portal_auth_profile_and_preserves_endpoint(profile, key):
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.raw_path == b"/proxy%2Fteam/v1/chat/completions"
-        assert request.headers[header] == value
-        assert ("authorization" in request.headers) == (header == "authorization")
+        assert request.headers["x-litellm-api-key"] == "sk-test-secret"
+        assert "authorization" not in request.headers and "x-proxy-key" not in request.headers
         return completion("hi")
 
     llm = OpenAICompatibleLLM(
-        base_url="https://llm.test/proxy%2Fteam/v1/chat/completions/?", api_key="sk-test-secret",
+        base_url="https://llm.test/proxy%2Fteam/v1/chat/completions/?", api_key=key,
         model="test-model", connector="litellm_http", extra_config=profile,
         transport=httpx.MockTransport(handler),
     )
@@ -244,21 +243,27 @@ async def test_request_build_error_is_diagnosed_before_transport(caplog):
     (ssl.SSLError(1, "private hostname"), "tls_handshake"),
     (ConnectionRefusedError(errno.ECONNREFUSED, "private hostname"), "ECONNREFUSED"),
 ])
-async def test_connection_failures_identify_transport_cause_without_logging_exception_text(cause, diagnostic, caplog):
+async def test_connection_failures_log_transport_text_and_cause_with_credentials_redacted(cause, diagnostic, caplog):
     def handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("private hostname", request=request) from cause
+        raise httpx.ConnectError(
+            "connect failed via http://proxy-user:proxy-password@proxy.test while using sk-test-secret",
+            request=request,
+        ) from cause
 
     llm = make_llm(handler, connector="litellm_http")
     try:
         with pytest.raises(LLMProviderError) as info:
-            await llm.chat([{"role": "user", "content": "sk-test-secret"}])
+            await llm.chat([{"role": "user", "content": "PROMPT-MARKER"}])
     finally:
         await llm.aclose()
     assert info.value.code is LLMErrorCode.CONNECTION and info.value.retryable
     assert info.value.status_code is None
     assert info.value.provider_code == diagnostic
     assert "stage=send status=None" in caplog.text and diagnostic in caplog.text
-    assert "private hostname" not in caplog.text and "sk-test-secret" not in caplog.text
+    assert "transport_error='ConnectError: connect failed via http://***@proxy.test" in caplog.text
+    assert str(cause) in caplog.text
+    for secret in ("sk-test-secret", "proxy-user", "proxy-password", "PROMPT-MARKER"):
+        assert secret not in caplog.text
 
 
 async def test_unconfigured_llm_fails_fast():

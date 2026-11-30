@@ -1443,11 +1443,13 @@ async def test_llm_connections_are_managed_and_checked_like_the_portal(world):
         assert headers["x-litellm-api-key"] == "lk-1" and "authorization" not in headers
         assert world.llm_endpoint.requests[-1]["url"] == "https://llm.test/litellm/chat/completions"
         lite_body = {"name": "Lite", "base_url": lite["base_url"], "model": "claude"}
-        updated = await admin.put(f"{url}/{lite['id']}", json=lite_body | {"auth_header_name": "Authorization"})
+        updated = await admin.put(f"{url}/{lite['id']}", json=lite_body | {
+            "auth_header_name": "Authorization", "auth_scheme": "bearer", "api_key": "Bearer lk-1",
+        })
         assert updated.json()["auth_header_name"] == "Authorization"
         assert (await admin.post(f"{url}/{lite['id']}/check")).json()["status"] == "healthy"
         headers = world.llm_endpoint.requests[-1]["headers"]
-        assert headers["authorization"] == "Bearer lk-1" and "x-litellm-api-key" not in headers
+        assert headers["x-litellm-api-key"] == "lk-1" and "authorization" not in headers
         assert (await admin.put(f"{url}/{lite['id']}", json=lite_body)).json()["auth_header_name"] == "Authorization"
 
         # Updates: a blank key keeps the stored one, clear_api_key removes it, a new key rotates it.
