@@ -174,6 +174,67 @@ async def test_chat_returns_portal_response_shape_and_redacts_key():
     assert response["choices"][0]["message"]["content"] == "hi"
 
 
+@pytest.mark.parametrize(("profile", "header", "value"), [
+    ({}, "x-litellm-api-key", "sk-test-secret"),
+    ({"auth_header_name": "X-Proxy-Key"}, "x-proxy-key", "sk-test-secret"),
+    ({"auth_header_name": "authorization"}, "authorization", "Bearer sk-test-secret"),
+    ({"auth_scheme": "bearer"}, "x-litellm-api-key", "Bearer sk-test-secret"),
+    ({"auth_header_name": "Authorization", "auth_scheme": "raw"}, "authorization", "sk-test-secret"),
+])
+async def test_litellm_uses_portal_auth_profile_and_preserves_endpoint(profile, header, value):
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.raw_path == b"/proxy%2Fteam/v1/chat/completions"
+        assert request.headers[header] == value
+        assert ("authorization" in request.headers) == (header == "authorization")
+        return completion("hi")
+
+    llm = OpenAICompatibleLLM(
+        base_url="https://llm.test/proxy%2Fteam/v1/chat/completions/?", api_key="sk-test-secret",
+        model="test-model", connector="litellm_http", extra_config=profile,
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        assert (await llm.chat([{"role": "user", "content": "Hi"}]))["content"] == "hi"
+    finally:
+        await llm.aclose()
+
+
+@pytest.mark.parametrize(("response", "stage", "code", "reason"), [
+    (httpx.Response(307, headers={"Location": "https://other.test"}), "status",
+     LLMErrorCode.INVALID_REQUEST, "redirected the request"),
+    (httpx.Response(200, html="<h1>wrong route</h1>"), "decode",
+     LLMErrorCode.UPSTREAM, "non-JSON response"),
+    (httpx.Response(200, json={"choices": [{"message": None}]}), "decode",
+     LLMErrorCode.UPSTREAM, "no valid completion choice"),
+    (httpx.Response(200, json={"error": {"code": "proxy_error", "message": "PROMPT-MARKER sk-test-secret"}}),
+     "decode", LLMErrorCode.UPSTREAM, "error in a successful HTTP response"),
+])
+async def test_llm_failure_logs_endpoint_status_and_reason(response, stage, code, reason, caplog):
+    response.headers["x-request-id"] = "provider-id-123"
+    llm = make_llm(lambda request: response, connector="litellm_http")
+    try:
+        with pytest.raises(LLMProviderError) as info:
+            await llm.chat([{"role": "user", "content": "PROMPT-MARKER"}])
+    finally:
+        await llm.aclose()
+    assert info.value.code is code and info.value.status_code == response.status_code
+    assert "https://llm.test/v1/chat/completions" in caplog.text
+    assert f"stage={stage} status={response.status_code}" in caplog.text
+    assert reason in caplog.text and "provider-id-123" in caplog.text
+    assert "sk-test-secret" not in caplog.text and "PROMPT-MARKER" not in caplog.text
+
+
+async def test_request_build_error_is_diagnosed_before_transport(caplog):
+    llm = make_llm(lambda request: pytest.fail("invalid body must not reach the transport"))
+    try:
+        with pytest.raises(LLMProviderError) as info:
+            await llm.chat([{"role": "user", "content": "Hi"}], params={"temperature": float("nan")})
+    finally:
+        await llm.aclose()
+    assert info.value.code is LLMErrorCode.INVALID_REQUEST and not info.value.retryable
+    assert "stage=build" in caplog.text and "ValueError" in caplog.text
+
+
 async def test_unconfigured_llm_fails_fast():
     llm = OpenAICompatibleLLM(base_url="", model="")
     try:

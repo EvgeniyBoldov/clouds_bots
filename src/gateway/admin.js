@@ -1608,6 +1608,8 @@
     llmForm.elements.connector.value = record?.connector || 'openai_http';
     llmForm.elements.base_url.value = record?.base_url || '';
     llmForm.elements.model.value = record?.model || '';
+    llmForm.elements.auth_header_name.value = record?.auth_header_name || '';
+    llmForm.elements.auth_scheme.value = record?.auth_scheme || '';
     llmForm.elements.api_key.value = '';
     llmForm.elements.api_key.required = false;
     llmForm.elements.api_key.disabled = false;
@@ -1638,6 +1640,8 @@
       connector: form.elements.connector.value,
       base_url: form.elements.base_url.value.trim(),
       model: form.elements.model.value.trim(),
+      auth_header_name: form.elements.auth_header_name.value.trim() || null,
+      auth_scheme: form.elements.auth_scheme.value || null,
       clear_api_key: form.elements.clear_api_key.checked,
     };
     const key = form.elements.api_key.value.trim();

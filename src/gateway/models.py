@@ -239,6 +239,8 @@ class AgentLLM(Base):
     base_url: Mapped[str] = mapped_column(String(500))
     model: Mapped[str] = mapped_column(String(255))
     api_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    auth_header_name: Mapped[str | None] = mapped_column(String(128))
+    auth_scheme: Mapped[str | None] = mapped_column(String(6))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),

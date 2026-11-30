@@ -1288,12 +1288,17 @@ class LLMRequest(BaseModel):
     # Absent or empty on update keeps the stored key; clear_api_key removes it.
     api_key: str | None = Field(default=None, max_length=4096)
     clear_api_key: bool = False
+    auth_header_name: str | None = Field(default=None, max_length=128, pattern=r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+    auth_scheme: Literal["raw", "bearer"] | None = None
 
     @field_validator("base_url")
     @classmethod
     def validate_base_url(cls, value: str) -> str:
         value = value.strip().rstrip("/")
-        parsed = httpx.URL(value)
+        try:
+            parsed = httpx.URL(value)
+        except httpx.InvalidURL:
+            raise ValueError("Укажите корректный HTTP(S)-адрес LLM.") from None
         if (parsed.scheme not in {"http", "https"} or not parsed.host
                 or parsed.query or parsed.fragment or parsed.userinfo):
             raise ValueError("Укажите HTTP(S)-адрес LLM без параметров и учётных данных.")
@@ -1312,6 +1317,7 @@ def llm_info(record: AgentLLM, **extra) -> dict:
         "id": record.id, "name": record.name, "connector": record.connector,
         "connector_name": agents.LLM_CONNECTORS.get(record.connector, record.connector),
         "base_url": record.base_url, "model": record.model, "has_key": bool(record.api_key),
+        "auth_header_name": record.auth_header_name, "auth_scheme": record.auth_scheme,
         "created_at": record.created_at, "updated_at": record.updated_at, **extra,
     }
 
@@ -1341,6 +1347,7 @@ async def create_llm(req: LLMRequest):
         record = AgentLLM(
             name=validate_llm_name(req), connector=req.connector, base_url=req.base_url, model=req.model,
             api_key=(req.api_key or "").strip() or None,
+            auth_header_name=req.auth_header_name, auth_scheme=req.auth_scheme,
         )
         session.add(record)
         await session.flush()
@@ -1358,6 +1365,10 @@ async def update_llm(llm_id: AgentPathId, req: LLMRequest):
         record.name, record.connector, record.base_url, record.model = (
             validate_llm_name(req), req.connector, req.base_url, req.model,
         )
+        if "auth_header_name" in req.model_fields_set:
+            record.auth_header_name = req.auth_header_name
+        if "auth_scheme" in req.model_fields_set:
+            record.auth_scheme = req.auth_scheme
         key = (req.api_key or "").strip()
         if req.clear_api_key:
             record.api_key = None

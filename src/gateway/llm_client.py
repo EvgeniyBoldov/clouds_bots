@@ -18,6 +18,7 @@ with a bounded number of attempts and exponential backoff owned by the caller.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -25,6 +26,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
+from time import monotonic
 from typing import Any
 
 import httpx
@@ -39,6 +41,7 @@ _SCHEMA_CHILDREN = (
     "anyOf", "allOf", "prefixItems", "unevaluatedItems", "unevaluatedProperties",
 )
 _PRESERVED_BRANCHES = ("not", "oneOf", "if", "contains")
+_CHAT_PATH = b"/chat/completions"
 
 
 class LLMErrorCode(StrEnum):
@@ -134,17 +137,17 @@ def project_provider_schema(schema: dict[str, Any] | bool) -> dict[str, Any] | b
 def build_model_auth_headers(
     connector: str | None, api_key: str | None, *, extra_config: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
-    """Ported from model_connector_profiles.py: Bearer by default, LiteLLM uses a custom header."""
+    """Resolve the header and scheme using the ML Portal connector profile."""
     if not api_key:
         return {}
     config = extra_config or {}
-    header_name = config.get("auth_header_name")
-    scheme = str(config.get("auth_scheme") or "bearer").lower()
-    if connector == "litellm_http" and not header_name:
-        return {"x-litellm-api-key": api_key}
-    if header_name:
-        return {str(header_name): api_key if scheme == "raw" else f"Bearer {api_key}"}
-    return {"Authorization": f"Bearer {api_key}"}
+    header_name = str(config.get("auth_header_name") or "").strip()
+    scheme = str(config.get("auth_scheme") or "").strip().lower()
+    if not header_name:
+        header_name = "x-litellm-api-key" if (connector or "").strip().lower() == "litellm_http" else "Authorization"
+    if not scheme:
+        scheme = "bearer" if header_name.lower() == "authorization" else "raw"
+    return {header_name: f"Bearer {api_key}" if scheme == "bearer" else api_key}
 
 
 def _redact(text: str, secrets: tuple[str, ...]) -> str:
@@ -191,20 +194,16 @@ class OpenAICompatibleLLM:
         extra_config: Mapping[str, Any] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        self.base_url = base_url.strip().rstrip("/")
         self.model = model
         self.timeout = timeout
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.connector = connector
         self._secrets = (api_key,) if api_key else ()
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            **build_model_auth_headers(connector, api_key, extra_config=extra_config),
-        }
+        self._auth_headers = build_model_auth_headers(connector, api_key, extra_config=extra_config)
         self._client = httpx.AsyncClient(
-            timeout=timeout, verify=verify_tls, headers=headers, transport=transport,
+            timeout=timeout, verify=verify_tls, headers={"Accept": "application/json"}, transport=transport,
         )
 
     @property
@@ -224,38 +223,77 @@ class OpenAICompatibleLLM:
         """Send a chat completion request and return the portal's normalized response shape."""
         if not self.configured:
             raise LLMNotConfiguredError("Set GATEWAY_AGENT_LLM_BASE_URL and GATEWAY_AGENT_LLM_MODEL")
-        request: dict[str, Any] = {
+        body: dict[str, Any] = {
             "model": self.model,
             "messages": [dict(message) for message in messages],
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
         }
-        request.update(params or {})
-        url = f"{self.base_url}/chat/completions"
-        logger.info("LLM request model=%s messages=%d timeout_s=%s", self.model, len(messages), timeout or self.timeout)
+        body.update(params or {})
+        timeout_s = timeout or self.timeout
+        response_format = body.get("response_format")
+        mode = response_format.get("type") if isinstance(response_format, Mapping) else None
+        started = monotonic()
+        endpoint = None
+        response = None
+        stage = "build"
         try:
-            response = await self._client.post(url, json=request, timeout=timeout or self.timeout)
-        except httpx.TimeoutException as exc:
-            raise self._normalize(exc) from exc
-        except httpx.RequestError as exc:
-            raise self._normalize(exc) from exc
-        if response.status_code >= 400:
-            raise self._normalize(response)
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise self._normalize(ValueError("LLM provider returned a non-JSON payload")) from exc
-        try:
-            choice = payload["choices"][0]["message"]
-            content = choice.get("content") or ""
-            tool_calls = choice.get("tool_calls") or []
-            finish_reason = payload["choices"][0].get("finish_reason")
-        except (KeyError, IndexError, TypeError) as exc:
-            raise self._normalize(ValueError("LLM provider response has no choices")) from exc
-        usage = payload.get("usage") or {}
+            url = httpx.URL(self.base_url)
+            if (url.scheme not in {"http", "https"} or not url.host
+                    or url.userinfo or url.query or url.fragment):
+                raise LLMProviderError(LLMErrorCode.INVALID_REQUEST, "Invalid LLM base URL", False)
+            url = url.copy_with(query=None, fragment=None)
+            path = url.raw_path.rstrip(b"/")
+            if not path.endswith(_CHAT_PATH):
+                path += _CHAT_PATH
+            url = url.copy_with(raw_path=path)
+            endpoint = _redact(str(url), self._secrets)
+            auth_header, auth_value = next(iter(self._auth_headers.items()), (None, ""))
+            if re.search(r"[\x00-\x1f\x7f]", auth_value):
+                raise LLMProviderError(LLMErrorCode.INVALID_REQUEST, "Invalid LLM authentication header value", False)
+            request = self._client.build_request("POST", url, headers=self._auth_headers, json=body, timeout=timeout_s)
+            logger.info(
+                "LLM request method=POST endpoint=%r connector=%s model=%r auth_header=%r "
+                "auth_scheme=%s messages=%d bytes=%d response_format=%r max_tokens=%s timeout_s=%s",
+                endpoint, self.connector or "openai_http", _redact(str(body["model"]), self._secrets),
+                auth_header, ("bearer" if auth_value.startswith("Bearer ") else "raw") if auth_header else None,
+                len(messages), len(request.content), mode, body.get("max_tokens"), timeout_s,
+            )
+            stage = "send"
+            response = await self._client.send(request)
+            stage = "status"
+            if not response.is_success:
+                raise self.normalize_error(response, secrets=self._secrets)
+            stage = "decode"
+            payload, content, tool_calls, finish_reason, usage = self._decode_response(response)
+        except asyncio.CancelledError:
+            logger.warning("LLM request cancelled endpoint=%r stage=%s elapsed_ms=%d",
+                           endpoint, stage, int((monotonic() - started) * 1000))
+            raise
+        except (LLMProviderError, httpx.RequestError, httpx.InvalidURL, TypeError, ValueError) as exc:
+            if stage == "build" and not isinstance(exc, LLMProviderError):
+                error = LLMProviderError(LLMErrorCode.INVALID_REQUEST, "Could not build LLM request", False,
+                                         provider_type=type(exc).__name__)
+            else:
+                error = self.normalize_error(exc, secrets=self._secrets)
+            headers = response.headers if response is not None else {}
+            logger.warning(
+                "LLM request failed endpoint=%r connector=%s model=%r stage=%s status=%s "
+                "code=%s reason=%r provider_type=%r provider_code=%r provider_param=%r "
+                "content_type=%r request_id=%r elapsed_ms=%d retryable=%s retry_after_ms=%s",
+                endpoint, self.connector or "openai_http", _redact(str(body["model"]), self._secrets),
+                stage, error.status_code, error.code, error.safe_message, error.provider_type,
+                error.provider_code, error.provider_param, headers.get("content-type", "").split(";")[0][:100],
+                _redact(headers.get("x-request-id") or headers.get("x-litellm-call-id") or "", self._secrets)[:200],
+                int((monotonic() - started) * 1000), error.retryable, error.retry_after_ms,
+            )
+            if error is exc:
+                raise
+            raise error from None
         logger.info(
-            "LLM response model=%s finish_reason=%s tokens=%s",
-            payload.get("model", self.model), finish_reason, usage.get("total_tokens", 0),
+            "LLM response endpoint=%r status=%d finish_reason=%r tokens=%s elapsed_ms=%d",
+            endpoint, response.status_code, finish_reason, usage.get("total_tokens", 0),
+            int((monotonic() - started) * 1000),
         )
         return {
             "content": content,
@@ -269,9 +307,26 @@ class OpenAICompatibleLLM:
             }],
         }
 
-    def _normalize(self, exc: Exception) -> LLMProviderError:
-        """Classify with the configured key redacted from any provider diagnostic."""
-        return self.normalize_error(exc, secrets=self._secrets)
+    def _decode_response(self, response: httpx.Response) -> tuple[dict, str, list, str | None, dict]:
+        try:
+            payload = response.json()
+        except ValueError:
+            raise LLMProviderError(LLMErrorCode.UPSTREAM, "LLM provider returned a non-JSON response", True,
+                                   status_code=response.status_code) from None
+        if isinstance(payload, dict) and payload.get("error"):
+            raise self.normalize_error(response, secrets=self._secrets)
+        try:
+            choice = payload["choices"][0]
+            message = choice["message"]
+            content = message.get("content") or ""
+            tool_calls = message.get("tool_calls") or []
+            usage = payload.get("usage") or {}
+            if not isinstance(content, str) or not isinstance(tool_calls, list) or not isinstance(usage, dict):
+                raise TypeError
+            return payload, content, tool_calls, choice.get("finish_reason"), usage
+        except (KeyError, IndexError, TypeError, AttributeError):
+            raise LLMProviderError(LLMErrorCode.UPSTREAM, "LLM provider returned no valid completion choice", True,
+                                   status_code=response.status_code) from None
 
     async def structured(
         self, messages: list[Mapping[str, str]], schema: Mapping[str, Any], *, name: str = "response",
@@ -295,12 +350,14 @@ class OpenAICompatibleLLM:
         try:
             return parse_json_object(response["content"])
         except (ValueError, TypeError) as exc:
+            logger.warning("LLM structured response could not be parsed model=%r finish_reason=%r error_type=%s",
+                           self.model, response["finish_reason"], type(exc).__name__)
             raise LLMOutputError(
                 "LLM returned content that is not a JSON object", content=response["content"],
             ) from exc
 
     @classmethod
-    def normalize_error(cls, exc: Exception, *, secrets: tuple[str, ...] = ()) -> LLMProviderError:
+    def normalize_error(cls, exc: Exception | httpx.Response, *, secrets: tuple[str, ...] = ()) -> LLMProviderError:
         """Classify a transport failure or HTTP error response into an ``LLMProviderError``."""
         if isinstance(exc, LLMProviderError):
             return exc
@@ -321,14 +378,14 @@ class OpenAICompatibleLLM:
                 error = payload.get("error")
                 error_body = error if isinstance(error, dict) else payload
         provider_code = str(error_body.get("code") or error_body.get("type") or "").strip() or None
-        provider_message = str(error_body.get("message") or "")
+        provider_message = str(error_body.get("message") or error_body.get("detail") or error_body.get("error") or "")
         text = f"{exc} {provider_code or ''} {provider_message} {body_text}".lower()
         retry_after_ms: int | None = None
         retry_after = headers.get("retry-after") if headers is not None else None
         if retry_after:
             try:
                 retry_after_ms = max(0, int(float(retry_after) * 1000))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 retry_after_ms = None
         if retry_after_ms is None:
             retry_match = re.search(r"try again in\s+([0-9]+(?:\.[0-9]+)?)s", text)
@@ -346,6 +403,8 @@ class OpenAICompatibleLLM:
             code, safe, retryable = LLMErrorCode.MODEL_NOT_FOUND, "LLM model was not found", False
         elif status_code == 408:
             code, safe, retryable = LLMErrorCode.TIMEOUT, "LLM provider timed out", True
+        elif status_code is not None and 300 <= status_code < 400:
+            code, safe, retryable = LLMErrorCode.INVALID_REQUEST, "LLM provider redirected the request", False
         elif status_code is not None and status_code >= 500:
             code, safe, retryable = LLMErrorCode.UPSTREAM, "LLM provider is unavailable", True
         elif status_code == 429 or any(marker in text for marker in ("rate_limit_exceeded", "rate limit reached", "tokens per minute")):
@@ -363,7 +422,11 @@ class OpenAICompatibleLLM:
             code, safe, retryable = LLMErrorCode.STRUCTURED_OUTPUT_UNSUPPORTED, "LLM structured output mode was rejected", False
         elif status_code is not None and 400 <= status_code < 500:
             code, safe, retryable = LLMErrorCode.INVALID_REQUEST, "LLM rejected the request", False
-        elif "connection" in text or "connect" in text or "reset" in text:
+        elif status_code is not None and 200 <= status_code < 300:
+            code, safe, retryable = LLMErrorCode.UPSTREAM, "LLM provider returned an error in a successful HTTP response", True
+        elif isinstance(exc, (httpx.LocalProtocolError, httpx.UnsupportedProtocol)):
+            code, safe, retryable = LLMErrorCode.INVALID_REQUEST, "Invalid LLM HTTP request", False
+        elif isinstance(exc, httpx.TransportError) or "connection" in text or "connect" in text or "reset" in text:
             code, safe, retryable = LLMErrorCode.CONNECTION, "LLM provider connection failed", True
         else:
             code, safe, retryable = LLMErrorCode.UNKNOWN, "LLM request failed", True
@@ -377,7 +440,8 @@ class OpenAICompatibleLLM:
 
         return LLMProviderError(
             code=code, safe_message=safe, retryable=retryable, status_code=status_code,
-            provider_type=type(exc).__name__, provider_code=diagnostic(provider_code, 200),
+            provider_type=diagnostic(error_body.get("type"), 200) or type(exc).__name__,
+            provider_code=diagnostic(provider_code, 200),
             retry_after_ms=retry_after_ms, provider_message=diagnostic(provider_message, 2000) or diagnostic(body_text, 500),
             provider_param=diagnostic(error_body.get("param"), 200),
         )

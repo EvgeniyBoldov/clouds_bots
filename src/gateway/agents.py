@@ -541,7 +541,8 @@ async def process_next_event(session_factory, llm) -> bool:
 
 def describe_error(exc: Exception) -> str:
     if isinstance(exc, LLMProviderError):
-        return f"{exc.safe_message} [{exc.code}] {exc.provider_message or ''}".strip()[:2000]
+        status = f" HTTP {exc.status_code}." if exc.status_code is not None else ""
+        return f"{exc.safe_message} [{exc.code}]{status} {exc.provider_message or ''}".strip()[:2000]
     if isinstance(exc, (LLMOutputError, LLMNotConfiguredError)):
         return str(exc)[:2000]
     return f"{type(exc).__name__}: {exc}"[:2000]
@@ -577,13 +578,16 @@ async def run_pass(session_factory, llm, snapshot: dict) -> tuple[AgentDecision,
             return decision, llm.model
         except LLMProviderError as exc:
             last = exc
+            logger.warning("Agent pass %s LLM attempt %d failed llm_id=%s code=%s retryable=%s",
+                           snapshot["pass_id"], attempt, snapshot["llm_id"], exc.code, exc.retryable)
             if not exc.retryable:
                 break
             delay = min((exc.retry_after_ms or 0) / 1000, 30)
-        except ValueError as exc:  # LLMOutputError and pydantic ValidationError
+        except ValueError as exc:  # Pydantic ValidationError and invalid task targets.
             last = exc
             delay = 0
-        logger.warning("Agent pass %s attempt %d failed: %s", snapshot["pass_id"], attempt, describe_error(last))
+            logger.warning("Agent pass %s LLM attempt %d returned invalid output error_type=%s",
+                           snapshot["pass_id"], attempt, type(exc).__name__)
         if attempt < settings.agent_llm_max_attempts:
             await asyncio.sleep(max(delay, min(2 ** (attempt - 1), 10)))
     raise last
@@ -1190,11 +1194,13 @@ def make_llm(record: AgentLLM | None = None) -> OpenAICompatibleLLM:
     if record is None:
         return OpenAICompatibleLLM(
             base_url=settings.agent_llm_base_url, api_key=settings.agent_llm_api_key.get_secret_value(),
-            model=settings.agent_llm_model, **common,
+            model=settings.agent_llm_model, connector=settings.agent_llm_connector, **common,
         )
     return OpenAICompatibleLLM(
         base_url=record.base_url, api_key=record.api_key or "", model=record.model,
-        connector=record.connector, **common,
+        connector=record.connector,
+        extra_config={"auth_header_name": record.auth_header_name, "auth_scheme": record.auth_scheme},
+        **common,
     )
 
 
@@ -1254,9 +1260,10 @@ class LLMRegistry:
     @staticmethod
     def _fingerprint(key: str, record: AgentLLM | None) -> str:
         if record is None:
-            return json.dumps([key, settings.agent_llm_base_url, settings.agent_llm_model,
+            return json.dumps([key, settings.agent_llm_connector, settings.agent_llm_base_url, settings.agent_llm_model,
                                settings.agent_llm_api_key.get_secret_value()])
-        return json.dumps([key, record.connector, record.base_url, record.model, record.api_key or ""])
+        return json.dumps([key, record.connector, record.base_url, record.model, record.api_key or "",
+                           record.auth_header_name, record.auth_scheme])
 
     async def client_for(self, llm_id: int | None) -> OpenAICompatibleLLM:
         record = None
