@@ -233,6 +233,7 @@ class OpenAICompatibleLLM:
         max_tokens: int = 2048,
         temperature: float = 0.2,
         verify_tls: bool = True,
+        ca_bundle: str = "",
         connector: str | None = None,
         extra_config: Mapping[str, Any] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -247,8 +248,16 @@ class OpenAICompatibleLLM:
         self._secrets = tuple(dict.fromkeys(
             secret for secret in (api_key, self._auth_headers.get("x-litellm-api-key")) if secret
         ))
+        self._client: httpx.AsyncClient | None = None
+        verify: bool | ssl.SSLContext = verify_tls
+        if ca_bundle := ca_bundle.strip():
+            try:
+                verify = ssl.create_default_context(cafile=ca_bundle)
+            except (OSError, ValueError) as exc:
+                logger.error("Could not load GATEWAY_AGENT_LLM_CA_BUNDLE: %r", str(exc))
+                return
         self._client = httpx.AsyncClient(
-            timeout=timeout, verify=verify_tls, headers={"Accept": "application/json"}, transport=transport,
+            timeout=timeout, verify=verify, headers={"Accept": "application/json"}, transport=transport,
         )
 
     @property
@@ -256,7 +265,8 @@ class OpenAICompatibleLLM:
         return bool(self.base_url and self.model)
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        if self._client is not None:
+            await self._client.aclose()
 
     async def chat(
         self,
@@ -266,6 +276,8 @@ class OpenAICompatibleLLM:
         timeout: float | None = None,
     ) -> dict:
         """Send a chat completion request and return the portal's normalized response shape."""
+        if self._client is None:
+            raise LLMNotConfiguredError("Could not load GATEWAY_AGENT_LLM_CA_BUNDLE. Check the PEM file and its permissions.")
         if not self.configured:
             raise LLMNotConfiguredError("Set GATEWAY_AGENT_LLM_BASE_URL and GATEWAY_AGENT_LLM_MODEL")
         body: dict[str, Any] = {

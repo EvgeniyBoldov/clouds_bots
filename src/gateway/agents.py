@@ -1190,6 +1190,7 @@ def make_llm(record: AgentLLM | None = None) -> OpenAICompatibleLLM:
     common = {
         "timeout": settings.agent_llm_timeout, "max_tokens": settings.agent_llm_max_tokens,
         "temperature": settings.agent_llm_temperature, "verify_tls": settings.agent_llm_verify_tls,
+        "ca_bundle": settings.agent_llm_ca_bundle,
     }
     if record is None:
         return OpenAICompatibleLLM(
@@ -1230,6 +1231,8 @@ async def check_llm(record: AgentLLM) -> dict:
                     )
             except TimeoutError:
                 error = LLMProviderError(LLMErrorCode.TIMEOUT, "LLM provider timed out", retryable=True)
+            except LLMNotConfiguredError as exc:
+                return {"status": "unavailable", "latency_ms": latency(), "error": str(exc)}
             except LLMProviderError as exc:
                 if exc.code is LLMErrorCode.RATE_LIMITED:
                     return {"status": "degraded", "latency_ms": latency(), "warning": exc.safe_message}

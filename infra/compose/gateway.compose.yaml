@@ -24,6 +24,8 @@ services:
     environment:
       RELEASE_VERSION: "${RELEASE_VERSION}"
       RELEASE_COMMIT: "${RELEASE_COMMIT}"
+    volumes:
+      - /etc/clouds-bots/llm-ca:/etc/gateway/llm-ca:ro
     networks: [runtime]
     ports:
       - "127.0.0.1:${SLOT_PORT}:8000"

@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     agent_llm_max_tokens: int = Field(default=2048, ge=1)
     agent_llm_temperature: float = Field(default=0.2, ge=0)
     agent_llm_verify_tls: bool = True
+    agent_llm_ca_bundle: str = ""
     agent_history_max_messages: int = Field(default=100, ge=1)
     agent_history_max_chars: int = Field(default=24000, ge=1000)
     # Must exceed the worst case of one pass (LLM attempts × timeout + backoff).
