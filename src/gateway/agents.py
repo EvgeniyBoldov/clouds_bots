@@ -26,6 +26,7 @@ from uuid import UUID, uuid4
 
 import httpx
 from fastapi import HTTPException
+from pybotx import CallbackNotReceivedError, InvalidBotXStatusCodeError
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -871,16 +872,9 @@ async def _deliver_message(session_factory, snapshot: dict, token: UUID, bot_cli
                 delivered = await save_reply(
                     session, snapshot["chat_id"], payload["text"], delivery_key=snapshot["dedup_key"],
                 )
-        elif (reply_to := _uuid(payload.get("reply_to_message_id"))) is not None:
-            delivered = await asyncio.wait_for(bot_client.reply_message(
-                bot_id=snapshot["bot_id"], sync_id=reply_to, body=payload["text"],
-                metadata={"agent_action": snapshot["dedup_key"]},
-            ), timeout=20)
         else:
-            delivered = await asyncio.wait_for(bot_client.send_message(
-                bot_id=snapshot["bot_id"], chat_id=snapshot["chat_id"], body=payload["text"],
-            ), timeout=20)
-    except (TimeoutError, httpx.TimeoutException):
+            delivered = await _send_botx_message(bot_client, snapshot)
+    except (TimeoutError, httpx.TimeoutException, CallbackNotReceivedError):
         # BotX cannot deduplicate a retried send, so an unconfirmed message is not retried.
         return await _finish_action(session_factory, snapshot, token, "uncertain", "timeout")
     except Exception as exc:  # noqa: BLE001 - any failure must be recorded, not crash the loop
@@ -890,6 +884,25 @@ async def _deliver_message(session_factory, snapshot: dict, token: UUID, bot_cli
             return await _reschedule_action(session_factory, snapshot, token, error, min(2 ** (snapshot["attempts"] - 1), 60))
         return await _finish_action(session_factory, snapshot, token, "failed", error)
     return await _finish_action(session_factory, snapshot, token, "completed", None, _uuid(delivered))
+
+
+async def _send_botx_message(bot_client, snapshot: dict) -> UUID | None:
+    payload = snapshot["payload"]
+    if (reply_to := _uuid(payload.get("reply_to_message_id"))) is not None:
+        try:
+            return await asyncio.wait_for(bot_client.reply_message(
+                bot_id=snapshot["bot_id"], sync_id=reply_to, body=payload["text"],
+                metadata={"agent_action": snapshot["dedup_key"]},
+            ), timeout=20)
+        except InvalidBotXStatusCodeError as exc:
+            if (exc.response.status_code != 404
+                    or not exc.response.request.url.path.endswith("/api/v4/botx/events/reply_event")):
+                raise
+            logger.info("Agent action %s: BotX reply_event returned HTTP 404; sending to chat %s",
+                        snapshot["id"], snapshot["chat_id"])
+    return await asyncio.wait_for(bot_client.send_message(
+        bot_id=snapshot["bot_id"], chat_id=snapshot["chat_id"], body=payload["text"],
+    ), timeout=20)
 
 
 async def _task_client(session_factory, task_id: str, endpoint: str | None = None) -> tuple[AgentTask, A2AClient]:

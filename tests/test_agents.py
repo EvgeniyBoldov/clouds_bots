@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from pybotx import CallbackNotReceivedError, InvalidBotXStatusCodeError
 from sqlalchemy import event, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -678,6 +679,47 @@ async def test_a2a_poll_can_be_retried_without_resubmitting(world):
     assert world.portal.polls == [task.task_id] * 2
     assert len(world.portal.requests) == 1
     assert len(llm.calls) == 1
+
+
+@pytest.mark.parametrize(("path", "status_code", "fallback", "action_status"), [
+    ("/api/v4/botx/events/reply_event", 404, True, "completed"),
+    ("/api/v4/botx/events/reply_event", 404, True, "uncertain"),
+    ("/api/v4/botx/events/reply_event", 403, False, "pending"),
+    ("/api/v2/botx/bots/token", 404, False, "pending"),
+])
+async def test_agent_falls_back_to_direct_send_for_missing_reply_endpoint(
+    world, monkeypatch, path, status_code, fallback, action_status,
+):
+    incoming_id = uuid4()
+    sent_id = uuid4()
+    calls = []
+    response = httpx.Response(
+        status_code, text="404 page not found",
+        request=httpx.Request("POST", f"https://cts.test{path}"),
+    )
+
+    async def reply_message(*, bot_id, sync_id, body, metadata):
+        calls.append(("reply", bot_id, sync_id, body))
+        raise InvalidBotXStatusCodeError(response)
+
+    async def send_message(*, bot_id, chat_id, body):
+        calls.append(("send", bot_id, chat_id, body))
+        if action_status == "uncertain":
+            raise CallbackNotReceivedError(sent_id)
+        return sent_id
+
+    monkeypatch.setattr(world.botx, "reply_message", reply_message)
+    monkeypatch.setattr(world.botx, "send_message", send_message)
+    await message(world, world.chat_a, "Привет", message_id=incoming_id)
+    await process(world, ScriptedLLM({"message": "Привет!"}), world.botx)
+    expected = [("reply", world.bot_id, incoming_id, "Привет!")]
+    if fallback:
+        expected.append(("send", world.bot_id, world.chat_a, "Привет!"))
+    assert calls == expected
+    async with world.sessions() as session:
+        action = await one(session, AgentAction)
+        assert action.status == action_status and action.attempts == 1
+        assert action.delivered_message_id == (sent_id if action_status == "completed" else None)
 
 
 async def test_restart_between_decision_and_send_delivers_each_action_once(world):
