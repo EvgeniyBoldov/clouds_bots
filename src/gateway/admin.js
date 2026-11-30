@@ -235,7 +235,7 @@
   }
 
   function fillTemplates(select, selected = 'echo') {
-    select.replaceChildren(new Option('Выберите тип бота', ''));
+    select.replaceChildren(new Option('Выберите бэкенд команд', ''));
     for (const template of templates) select.add(new Option(template.name, template.id));
     if (selected && !templates.some(template => template.id === selected) && selected !== 'echo') {
       select.add(new Option(`${selected} · недоступен`, selected));
@@ -252,7 +252,6 @@
       external_system_id: Number(fields.get('external_system_id')) || null,
       template_id: fields.get('template_id'),
       groups_enabled: fields.has('groups_enabled'),
-      group_history_enabled: form.elements.group_history_enabled.checked,
       agent_id: Number(fields.get('agent_id')) || null,
     };
   }
@@ -269,12 +268,6 @@
     if (!agents.length) select.replaceChildren(new Option('Сначала создайте агента во вкладке AI', ''));
   }
 
-  function setGroupHistoryState(form) {
-    const groups = form.elements.groups_enabled;
-    const history = form.elements.group_history_enabled;
-    history.disabled = !groups.checked;
-  }
-
   function botSystemLink(bot, system, template, agent) {
     const commands = system.slug ? template?.commands.filter(command =>
       command.external_system === system.slug && command.protocol === system.protocol
@@ -282,7 +275,7 @@
     const delegates = agent && (agent.a2a_target_ids === null
       ? system.protocol !== 'rest' && (agent.external_system_id ?? bot.external_system_id) === system.id
       : system.a2a_agents.some(target => agent.a2a_target_ids?.includes(target.id)));
-    const usesLinkedSystem = bot.template_id !== 'agent' && bot.external_system_id === system.id;
+    const usesLinkedSystem = bot.external_system_id === system.id;
     if (!commands.length && !delegates && !usesLinkedSystem) return null;
     const edge = delegates || system.protocol === 'a2a' ? 'a2a' : 'rest';
     return { edge, commands: edge === 'rest' ? commands.map(command => command.name) : [] };
@@ -309,16 +302,18 @@
       grant.disabled = !connection;
       if (!connection) grant.title = 'Свяжите внутреннего бота с BotX';
       grant.addEventListener('click', () => openGrantDialog(handler));
+      const chat = integrationButton('Открыть чат');
+      chat.setAttribute('aria-haspopup', 'dialog');
+      chat.addEventListener('click', () => openBotTestChat(handler, template));
       const removeBot = integrationButton('Удалить', 'remove-button');
       removeBot.addEventListener('click', () => deleteRecord(removeBot, `Удалить внутреннего бота «${handler.name}» и выданные на него права доступа?${brain ? ` Его агент «${brain.name}» будет удалён вместе с ним.` : ''}`, `/api/v1/admin/internal-bots/${handler.id}`));
       card.append(
-        recordHeading('bots', handler, grant, removeBot),
+        recordHeading('bots', handler, chat, grant, removeBot),
         recordBody([
-          ['Тип бота', template?.name || handler.template_id],
-          ['Агент (мозг)', brain ? brain.name : 'Не назначен'],
+          ['Бэкенд команд', template?.name || handler.template_id],
+          ['Агент для текста', brain ? brain.name : 'Только команды'],
           ['LLM агента', brain ? (brain.llm_name || 'По умолчанию (настройки шлюза)') : '—'],
           ['Групповые чаты', handler.groups_enabled ? 'Включены' : 'Выключены'],
-          ['История групп', handler.groups_enabled && handler.group_history_enabled ? 'Сохраняется' : 'Не сохраняется'],
           ['Внешние системы', systems.map(item => item.name).join(', ') || 'Не настроены'],
         ], relationshipGraph({ name: handler.name, type: 'bot' }, {
           left: connection ? [{ name: connection.name, type: 'botx', edge: 'exchange' }] : [],
@@ -351,6 +346,126 @@
     }
     renderGrants();
   }
+
+  const testDialog = document.getElementById('bot-test-chat');
+  const testForm = document.getElementById('bot-test-form');
+  const testText = testForm.elements.text;
+  const testSend = testForm.querySelector('[type="submit"]');
+  const testCommands = document.getElementById('bot-test-command');
+  const testMessages = document.getElementById('bot-test-messages');
+  const testStatus = document.getElementById('bot-test-status');
+  let activeTestChat = null;
+
+  function setTestReply(chat, message = null) {
+    chat.reply = message;
+    document.getElementById('bot-test-reply').hidden = !message;
+    document.getElementById('bot-test-reply-text').textContent = message?.text || '';
+  }
+
+  function testChatIsOpen(chat) {
+    return testDialog.open && activeTestChat === chat;
+  }
+
+  async function openBotTestChat(bot, template) {
+    const chat = { url: null, name: bot.name, timer: null, messageIds: '' };
+    activeTestChat = chat;
+    testForm.reset();
+    setTestReply(chat);
+    testMessages.replaceChildren();
+    testStatus.textContent = 'Открываем чат…';
+    testSend.disabled = true;
+    testCommands.replaceChildren(new Option('Выберите команду', ''));
+    for (const command of template?.commands || []) {
+      testCommands.add(new Option(command.description ? command.name + ' — ' + command.description : command.name, command.name));
+    }
+    testCommands.disabled = testCommands.options.length === 1;
+    document.getElementById('bot-test-chat-heading').textContent = 'Тестовый чат · ' + bot.name;
+    testDialog.showModal();
+    try {
+      const url = '/api/v1/admin/internal-bots/' + bot.id + '/test-chats';
+      const { chat_id } = await api(url, { method: 'POST' });
+      if (!testChatIsOpen(chat)) return;
+      chat.url = url + '/' + chat_id;
+      testSend.disabled = false;
+      testText.focus();
+      await pollTestChat(chat);
+    } catch (error) {
+      if (testChatIsOpen(chat)) testStatus.textContent = error.message;
+    }
+  }
+
+  async function pollTestChat(chat) {
+    try {
+      const result = await api(chat.url);
+      if (!testChatIsOpen(chat)) return;
+      const ids = result.messages.map(message => message.id).join(',');
+      if (chat.messageIds !== ids) {
+        chat.messageIds = ids;
+        const entries = result.messages.map(message => {
+          const fromUser = message.direction === 'incoming';
+          const entry = integrationText('article', '', 'test-chat-message ' + message.direction);
+          entry.append(integrationText('strong', fromUser ? 'Вы' : chat.name), integrationText('p', message.text));
+          if (!fromUser) {
+            const reply = integrationButton('Ответить');
+            reply.addEventListener('click', () => {
+              setTestReply(chat, message);
+              testText.focus();
+            });
+            entry.append(reply);
+          }
+          return entry;
+        });
+        const nearBottom = testMessages.scrollHeight - testMessages.scrollTop - testMessages.clientHeight < 40;
+        testMessages.replaceChildren(...entries);
+        if (nearBottom) testMessages.scrollTop = testMessages.scrollHeight;
+      }
+      const status = chat.sendError || (result.pending ? 'Бот обрабатывает сообщение…' : result.error || '');
+      if (testStatus.textContent !== status) testStatus.textContent = status;
+    } catch (error) {
+      if (testChatIsOpen(chat)) testStatus.textContent = error.message;
+    } finally {
+      if (testChatIsOpen(chat)) chat.timer = setTimeout(() => pollTestChat(chat), 1000);
+    }
+  }
+
+  document.getElementById('bot-test-close').addEventListener('click', () => testDialog.close());
+  testDialog.addEventListener('close', () => {
+    if (testDialog.open) return;
+    clearTimeout(activeTestChat?.timer);
+    activeTestChat = null;
+  });
+  document.getElementById('bot-test-clear-reply').addEventListener('click', () => setTestReply(activeTestChat));
+  testCommands.addEventListener('change', () => {
+    if (!testCommands.value) return;
+    testText.value = testCommands.value;
+    testCommands.value = '';
+    testText.focus();
+  });
+  testForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const chat = activeTestChat;
+    const text = testText.value;
+    if (!chat?.url || testSend.disabled || !text.trim()) return;
+    const reply = chat.reply;
+    chat.sendError = '';
+    testSend.disabled = true;
+    try {
+      await api(chat.url + '/messages', {
+        method: 'POST', body: JSON.stringify({ text, reply_to: reply?.id }),
+      });
+      if (testChatIsOpen(chat)) {
+        if (testText.value === text) testText.value = '';
+        if (chat.reply === reply) setTestReply(chat);
+      }
+    } catch (error) {
+      if (testChatIsOpen(chat)) testStatus.textContent = chat.sendError = error.message;
+    } finally {
+      if (testChatIsOpen(chat)) {
+        testSend.disabled = false;
+        testText.focus();
+      }
+    }
+  });
 
   function commandConnectionStatus(command) {
     const system = integrations.find(item => item.slug === command.external_system);
@@ -938,7 +1053,7 @@
         const connection = form.elements.botx_id;
         const available = bots.filter(bot => !bot.internal_bot_id || bot.internal_bot_id === record?.id);
         connection.replaceChildren(new Option(available.length ? 'Выберите BotX' : 'Нет свободных подключений BotX', ''));
-        if (record) connection.add(new Option('Без подключения', 'unlinked'));
+        connection.add(new Option('Без подключения', 'unlinked'));
         for (const bot of available) connection.add(new Option(bot.name, bot.bot_id));
         connection.value = record ? record.botx_id || 'unlinked' : '';
         const system = form.elements.external_system_id;
@@ -947,8 +1062,6 @@
         system.value = record?.external_system_id || '';
         fillAgentSelect(form.elements.agent_id, record?.agent_id);
         form.elements.groups_enabled.checked = record?.groups_enabled ?? true;
-        form.elements.group_history_enabled.checked = record?.group_history_enabled ?? true;
-        setGroupHistoryState(form);
       },
     },
     integrations: {
@@ -1139,7 +1252,7 @@
   function renderAgents() {
     agentsList.replaceChildren();
     if (!agents.length) {
-      agentsList.append(makeEmpty('Агентов пока нет', 'Создайте агента: выберите LLM, вставьте промпт и привяжите его к боту типа «Агент».'));
+      agentsList.append(makeEmpty('Агентов пока нет', 'Создайте агента и привяжите его к боту для обработки текста.'));
     }
     for (const agent of agents) {
       const internal = internalBots.find(bot => bot.id === agent.internal_bot_id);
@@ -1338,8 +1451,8 @@
 
   function fillAgentSelects(record) {
     const select = agentForm.elements.internal_bot_id;
-    const candidates = internalBots.filter(bot => (bot.template_id === 'agent' || bot.id === record?.internal_bot_id)
-      && !agents.some(agent => agent.internal_bot_id === bot.id && agent.id !== record?.id));
+    const candidates = internalBots.filter(bot =>
+      !agents.some(agent => agent.internal_bot_id === bot.id && agent.id !== record?.id));
     select.replaceChildren(new Option('Без бота — привязать позже', ''));
     for (const bot of candidates) select.add(new Option(bot.name, bot.id));
     select.value = record?.internal_bot_id || '';
@@ -1586,7 +1699,6 @@
   }
 
   const internalForm = document.getElementById('internal-bot-form');
-  internalForm.elements.groups_enabled.addEventListener('change', () => setGroupHistoryState(internalForm));
   internalForm.elements.template_id.addEventListener('change', event => renderTemplateSystems(event.target));
   const integrationForm = document.getElementById('integration-form');
   for (const field of ['protocol', 'outbound_auth_type']) {

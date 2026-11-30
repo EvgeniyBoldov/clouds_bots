@@ -18,6 +18,7 @@ from .connectors import RestConnector
 from .integrations import ExternalSystem, HandlerRequest
 from .models import AssignmentEvent, Bot, Job, KopatychRun, NotificationIntegration
 from .templates import BaseBot, command, register_template
+from .test_chat import save_reply
 
 logger = logging.getLogger(__name__)
 TERMINAL = frozenset({"completed", "failed", "cancelled"})
@@ -124,7 +125,7 @@ class PortalClient(RestConnector):
         if not self.legacy and (
             payload.get("run_id") != str(run.run_id)
             or payload.get("user") != {"clouds": run.sender_id}
-            or payload.get("reply_to") != _destination(run.bot_id, run.chat_id, run.source_message_id)
+            or payload.get("reply_to") != _destination(run.transport_bot_id, run.chat_id, run.source_message_id)
         ):
             raise ValueError("Portal delivery does not match the stored BotX binding")
         return PortalEvents.model_validate(payload).items
@@ -210,11 +211,10 @@ class KopatychBot(BaseBot):
     needs_sender_identity = True
     legacy_summary = False
 
-    @command("/help", "Показать, как поручить задачу и ответить на уточнение")
+    @command("/help", "Показать команды Копатыча")
     async def help(self, request: HandlerRequest) -> str:
-        return ("В личном чате пришлите поручение, в группе упомяните Копатыча. "
-                "Чтобы продолжить, ответьте на сообщение с уточнением. "
-                "Чтобы отменить, отправьте /cancel ответом на сообщение о поручении.")
+        return ("Чтобы отменить поручение, отправьте /cancel ответом на сообщение о нём. "
+                "Обычный текст обрабатывает агент, назначенный этому боту.")
 
     @command("/cancel", "Отменить поручение, на сообщение о котором вы отвечаете")
     async def cancel(self, request: HandlerRequest) -> str | None:
@@ -236,14 +236,16 @@ class KopatychBot(BaseBot):
         from .main import Session
 
         bot_id, chat_id = UUID(request.bot_id), UUID(request.chat_id)
+        account_id = None if request.metadata.get("test_chat") else bot_id
         source_id = UUID(request.message_id)
         async with Session.begin() as session:
             local = await session.scalar(select(KopatychRun).where(
-                KopatychRun.bot_id == bot_id, KopatychRun.source_message_id == source_id,
+                KopatychRun.bot_id == account_id, KopatychRun.chat_id == chat_id,
+                KopatychRun.source_message_id == source_id,
             ))
             if local is None:
                 local = KopatychRun(
-                    internal_bot_id=UUID(request.internal_bot_id), bot_id=bot_id,
+                    internal_bot_id=UUID(request.internal_bot_id), bot_id=account_id,
                     external_system_id=client.system.id, portal_url=str(client.base_url),
                     chat_id=chat_id, sender_id=request.user_id, source_message_id=source_id,
                     delivery_mode=settings.kopatych_delivery_mode,
@@ -342,7 +344,8 @@ class KopatychBot(BaseBot):
             target = (or_(KopatychRun.last_message_id == reply_id, KopatychRun.question_message_id == reply_id)
                       if cancel else KopatychRun.question_message_id == reply_id)
             run = await session.scalar(select(KopatychRun).where(
-                KopatychRun.bot_id == UUID(request.bot_id), KopatychRun.chat_id == UUID(request.chat_id),
+                KopatychRun.bot_id == (None if request.metadata.get("test_chat") else UUID(request.bot_id)),
+                KopatychRun.chat_id == UUID(request.chat_id),
                 KopatychRun.sender_id == request.user_id, KopatychRun.terminal.is_(False),
                 KopatychRun.run_id.is_not(None), target,
             ))
@@ -431,7 +434,7 @@ async def enqueue_assignment_event(session, system_id: int, event: AssignmentCal
     session.add(AssignmentEvent(
         request_id=run.request_id, event_id=event.event_id, sequence=event.sequence, payload=payload,
     ))
-    session.add(Job(bot_id=run.bot_id, chat_id=run.chat_id, payload=_assignment_job_payload(
+    session.add(Job(bot_id=run.transport_bot_id, chat_id=run.chat_id, payload=_assignment_job_payload(
         run, event.event_id, event.kind, _callback_text(event),
     )))
     run.callback_sequence = event.sequence
@@ -469,14 +472,21 @@ async def deliver_assignment_event(session_factory, bot_client, payload: dict) -
             raise ValueError("Assignment event lost its local request")
         if event.delivered_message_id:
             return event.delivered_message_id
-        bot = await session.get(Bot, run.bot_id)
-        if not bot or not bot.enabled:
-            raise ValueError("Assignment BotX is disabled or unavailable")
+        if run.bot_id is not None:
+            bot = await session.get(Bot, run.bot_id)
+            if not bot or not bot.enabled:
+                raise ValueError("Assignment BotX is disabled or unavailable")
     callback = AssignmentCallback.model_validate(event.payload)
-    return await _reply_to_assignment(bot_client, run, event_id, _callback_text(callback))
+    return await _reply_to_assignment(session_factory, bot_client, run, event_id, _callback_text(callback))
 
 
-async def _reply_to_assignment(bot_client, run: KopatychRun, event_id: UUID, body: str) -> UUID:
+async def _reply_to_assignment(session_factory, bot_client, run: KopatychRun, event_id: UUID, body: str) -> UUID:
+    if run.bot_id is None:
+        async with session_factory.begin() as session:
+            message_id = await save_reply(session, run.chat_id, body, delivery_key=f"assignment:{event_id}")
+        if message_id is None:
+            raise ValueError("Assignment test chat no longer exists")
+        return message_id
     sent = await asyncio.wait_for(bot_client.reply_message(
         bot_id=run.bot_id, sync_id=run.source_message_id, body=body,
         metadata={"portal_event_id": str(event_id)},
@@ -509,7 +519,7 @@ async def _start_poll_delivery(session_factory, run: KopatychRun, event: PortalE
         saved = await session.get(AssignmentEvent, (run.request_id, event.event_id))
         if saved is None:
             job = Job(
-                bot_id=run.bot_id, chat_id=run.chat_id,
+                bot_id=run.transport_bot_id, chat_id=run.chat_id,
                 payload=_assignment_job_payload(run, event.event_id, event.kind, body),
             )
             session.add(job)
@@ -519,14 +529,14 @@ async def _start_poll_delivery(session_factory, run: KopatychRun, event: PortalE
             ))
         else:
             job = (await session.scalars(select(Job).where(
-                Job.bot_id == run.bot_id,
+                Job.bot_id == run.transport_bot_id,
                 Job.payload["request_id"].as_string() == str(run.request_id),
                 Job.payload["event_id"].as_string() == str(event.event_id),
             ))).first()
             if job is None:
                 # A previous crash may have saved the event without its job.
                 job = Job(
-                    bot_id=run.bot_id, chat_id=run.chat_id,
+                    bot_id=run.transport_bot_id, chat_id=run.chat_id,
                     payload=_assignment_job_payload(run, event.event_id, event.kind, body),
                 )
                 session.add(job)
@@ -544,14 +554,17 @@ async def _poll_run(session_factory, bot_client, request_id: UUID) -> None:
         if run is None or run.run_id is None or run.delivery_mode != "poll":
             return
         run_id = run.run_id
-        bot = await session.get(Bot, run.bot_id)
+        if run.bot_id is not None:
+            bot = await session.get(Bot, run.bot_id)
+            if not bot or not bot.enabled:
+                return
         system = await session.get(NotificationIntegration, run.external_system_id)
-        if not (bot and bot.enabled and system and system.outbound_url):
+        if not (system and system.outbound_url):
             return
         client = _portal(ExternalSystem(
             system.id, system.name, system.outbound_url, system.outbound_auth_type, system.outbound_token,
             system.slug, system.protocol,
-        ), run.bot_id, run.sender_id, stored_url=run.portal_url)
+        ), run.transport_bot_id, run.sender_id, stored_url=run.portal_url)
         if client is None:
             return
     if run.pending_ack_id:
@@ -572,7 +585,7 @@ async def _poll_run(session_factory, bot_client, request_id: UUID) -> None:
         if content:
             job_id = await _start_poll_delivery(session_factory, run, event, content)
             try:
-                message_id = await _reply_to_assignment(bot_client, run, event.event_id, content)
+                message_id = await _reply_to_assignment(session_factory, bot_client, run, event.event_id, content)
             except Exception as exc:
                 async with session_factory.begin() as session:
                     job = await session.get(Job, job_id)

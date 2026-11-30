@@ -51,6 +51,18 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .create-dialog { width: min(560px, calc(100% - 32px)); max-height: calc(100% - 32px); margin: auto; overflow: auto; box-shadow: 0 16px 56px #272b4036; }
 .create-dialog::backdrop { background: #272b4066; }
 .create-dialog .modal-actions { justify-content: flex-end; margin-top: 4px; }
+.test-chat { width: min(660px, calc(100% - 32px)); }
+.test-chat-heading { display: flex; justify-content: space-between; gap: 12px; align-items: start; }
+.test-chat-messages { display: flex; flex-direction: column; align-items: start; gap: 10px; height: clamp(120px, 36dvh, 360px); overflow: auto; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.test-chat-message { max-width: 90%; padding: 9px 12px; border-radius: 10px; background: #f6f7fb; overflow-wrap: anywhere; }
+.test-chat-message.incoming { align-self: end; background: var(--brand-soft); }
+.test-chat-message p { margin: 4px 0 0; white-space: pre-wrap; }
+.test-chat-message button { min-height: auto; margin-top: 6px; padding: 3px 6px; }
+.test-chat-form { display: grid; gap: 6px; }
+.test-chat-form > button { justify-self: end; }
+.test-chat-reply { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.test-chat-reply span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#bot-test-status { margin: 8px 0; min-height: 1.4em; overflow-wrap: anywhere; }
 .help-dialog { width: min(680px, calc(100% - 32px)); }
 .help-content { display: grid; gap: 14px; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
 .help-content h3 { margin: 0; font-size: 14px; }

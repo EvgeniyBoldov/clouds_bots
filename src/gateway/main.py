@@ -35,7 +35,7 @@ from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from . import agents, kopatych  # Register the built-in templates.
+from . import agents, kopatych
 from .bot import account_provider, bot
 from .botx_client import BotXClient, BotXClientError, BotXConnectionError, BotXHTTPError
 from .chats import personal_chat_for_user, reconcile_bot_chats_periodically
@@ -59,6 +59,7 @@ from .models import (
     AgentPromptRevision,
     AgentTask,
     Bot,
+    BotTestChat,
     Chat,
     ExternalA2AAgent,
     InternalBot,
@@ -70,7 +71,8 @@ from .models import (
     NotificationToken,
     UserGrant,
 )
-from .templates import get_template, template_catalog
+from .templates import command_backend_id, get_template, message_command, template_catalog
+from .test_chat import save_reply
 
 _level = getattr(logging, str(settings.log_level).upper(), logging.INFO)
 if not isinstance(_level, int):
@@ -182,7 +184,7 @@ async def legacy_summary(bot_id: uuid.UUID, chat_id: uuid.UUID, payload: dict) -
         chat_record = await history_session.scalar(
             select(Chat).where(Chat.bot_id == bot_id, Chat.chat_id == chat_id)
         )
-        if not chat_record or not chat_record.history_enabled:
+        if not chat_record:
             return "Хранение истории для этого чата выключено."
         messages = (await history_session.scalars(
             select(Message).where(
@@ -228,7 +230,7 @@ async def dispatch_template_message(bot_record: InternalBot | Bot, request: Hand
     command_info = template_class.command_info(template_class.command_name(request))
     if (template_class.legacy_summary and command_name == "/summary"
             and command_info is None):
-        if isinstance(bot_record, InternalBot) and not bot_record.group_history_enabled:
+        if isinstance(bot_record, InternalBot) and not bot_record.groups_enabled:
             return "Хранение истории групп для этого бота выключено."
         payload = {
             "text": request.text,
@@ -264,6 +266,23 @@ async def dispatch_template_message(bot_record: InternalBot | Bot, request: Hand
     return result.text or ""
 
 
+async def dispatch_internal_bot_message(bot_record: InternalBot, request: HandlerRequest) -> str:
+    command_name = request.command or message_command(request.text)
+    if command_name:
+        backend = get_template(bot_record.template_id)
+        if not backend or not (
+            backend.bot_class.has_command(command_name)
+            or (command_name == "/summary" and backend.bot_class.legacy_summary)
+        ):
+            return ""
+        return await dispatch_template_message(bot_record, replace(request, command=command_name))
+    if request.chat_type == "group" and not (
+        request.metadata.get("is_mentioned") or request.metadata.get("is_reply_to_bot")
+    ):
+        return ""
+    return await agents.AgentBot().on_message(request) or ""
+
+
 def system_connection(system: NotificationIntegration | None) -> ExternalSystem | None:
     if system is None or not system.outbound_url:
         return None
@@ -292,12 +311,13 @@ async def dispatch_queued_message(
         command=command_name,
         metadata={"is_mentioned": payload.get("is_mentioned", False),
                   "is_reply_to_bot": payload.get("is_reply_to_bot", False),
+                  "test_chat": payload.get("kind") == "test_message",
                   "reply": payload.get("reply"),
                   "sender_ad_login": payload.get("sender_ad_login"),
                   "sender_ad_domain": payload.get("sender_ad_domain")},
         internal_bot_id=str(bot_record.id),
     )
-    return await dispatch_template_message(bot_record, request)
+    return await dispatch_internal_bot_message(bot_record, request)
 
 
 async def supervise_worker(bot_client):
@@ -367,8 +387,18 @@ async def process_jobs(bot_client):
             kind = payload.get("kind")
             user_huid = payload.get("user_huid") if kind == "notification" else None
             reply_to_log = None
+            test_reply = None
             try:
-                if kind == "assignment_event":
+                if kind == "test_message":
+                    async with session.begin():
+                        test_chat = await session.get(BotTestChat, chat_id)
+                        internal_bot = (
+                            await session.get(InternalBot, test_chat.internal_bot_id) if test_chat else None
+                        )
+                    if internal_bot is not None:
+                        test_reply = await dispatch_queued_message(internal_bot, bot_id, chat_id, payload)
+                    output = ""
+                elif kind == "assignment_event":
                     delivered_message_id = await kopatych.deliver_assignment_event(Session, bot_client, payload)
                     output = ""
                 elif kind in {"summary", "message"}:
@@ -385,11 +415,6 @@ async def process_jobs(bot_client):
                         output = ""
                     else:
                         output = await dispatch_queued_message(internal_bot, bot_id, chat_id, payload)
-                        if payload.get("is_group") and not (
-                            payload.get("command") or payload.get("kind") == "summary"
-                            or payload.get("is_mentioned") or payload.get("is_reply_to_bot")
-                        ):
-                            output = ""
                 else:
                     output = payload["text"]
                 if output:
@@ -434,6 +459,11 @@ async def process_jobs(bot_client):
             async with session.begin():
                 record = await session.get(Job, job_id)
                 if record:
+                    if kind == "test_message":
+                        if status == "failed":
+                            test_reply = "Не удалось обработать сообщение. Подробности в журнале шлюза."
+                        if test_reply:
+                            await save_reply(session, chat_id, test_reply, delivery_key=f"job:{job_id}")
                     if delivered_message_id is not None:
                         await kopatych.record_assignment_delivery(session, payload, delivered_message_id)
                     if kind == "message" and status == "failed":
@@ -749,12 +779,96 @@ async def update_bot_template(bot_id: uuid.UUID, req: BotTemplateUpdate):
 
 
 _INTERNAL_BOTS_URL = "/api/v1/admin/internal-bots"
+_BOT_TEST_CHATS_URL = _INTERNAL_BOTS_URL + "/{internal_bot_id}/test-chats"
+
+
+class BotTestMessageRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    reply_to: uuid.UUID | None = None
+
+
+async def require_test_chat(session, internal_bot_id: uuid.UUID, chat_id: uuid.UUID) -> BotTestChat:
+    chat = await session.get(BotTestChat, chat_id)
+    if chat is None or chat.internal_bot_id != internal_bot_id:
+        raise HTTPException(404, "Тестовый чат не найден.")
+    return chat
+
+
+@app.post(_BOT_TEST_CHATS_URL, dependencies=[Depends(authorized)], status_code=201)
+async def create_bot_test_chat(internal_bot_id: uuid.UUID):
+    async with Session.begin() as session:
+        if await session.get(InternalBot, internal_bot_id) is None:
+            raise HTTPException(404, "Внутренний бот не найден.")
+        chat = BotTestChat(internal_bot_id=internal_bot_id)
+        session.add(chat)
+        await session.flush()
+        return {"chat_id": chat.id}
+
+
+@app.get(_BOT_TEST_CHATS_URL + "/{chat_id}", dependencies=[Depends(authorized)])
+async def read_bot_test_chat(internal_bot_id: uuid.UUID, chat_id: uuid.UUID):
+    async with Session() as session:
+        await require_test_chat(session, internal_bot_id, chat_id)
+        messages = (await session.scalars(select(Message).where(
+            Message.bot_id == internal_bot_id, Message.chat_id == chat_id,
+        ).order_by(Message.id.desc()).limit(200))).all()
+        queued = await session.scalar(select(Job.id).where(
+            Job.chat_id == chat_id, Job.bot_id == internal_bot_id,
+            Job.payload["kind"].as_string() == "test_message", Job.status.in_(("pending", "processing")),
+        ).limit(1))
+        conversation_id = agents.conversation_key(internal_bot_id, chat_id)
+        event = await session.scalar(select(AgentEvent).where(
+            AgentEvent.conversation_id == conversation_id, AgentEvent.kind != "timer",
+        ).order_by(AgentEvent.id.desc()).limit(1))
+        delivery = await session.scalar(select(AgentAction.id).where(
+            AgentAction.conversation_id == conversation_id, AgentAction.kind == "send_message",
+            AgentAction.status.in_(("pending", "processing")),
+        ).limit(1))
+        return {
+            "messages": [
+                {"id": item.message_id, "direction": item.direction, "text": item.body}
+                for item in reversed(messages)
+            ],
+            "pending": bool(queued or delivery or (event and event.status in ("pending", "processing"))),
+            "error": event.error if event and event.status == "failed" else None,
+        }
+
+
+@app.post(_BOT_TEST_CHATS_URL + "/{chat_id}/messages", dependencies=[Depends(authorized)], status_code=202)
+async def send_bot_test_message(internal_bot_id: uuid.UUID, chat_id: uuid.UUID, req: BotTestMessageRequest):
+    body = req.text
+    if not body.strip() or "\x00" in body:
+        raise HTTPException(422, "Введите сообщение.")
+    async with Session.begin() as session:
+        await require_test_chat(session, internal_bot_id, chat_id)
+        reply = None
+        if req.reply_to:
+            target = await session.scalar(select(Message).where(
+                Message.bot_id == internal_bot_id, Message.chat_id == chat_id,
+                Message.message_id == str(req.reply_to), Message.direction == "outgoing",
+            ))
+            if target is None:
+                raise HTTPException(404, "Сообщение для ответа не найдено.")
+            reply = {"message_id": target.message_id, "body": target.body, "author_id": target.sender_id}
+        message_id = str(uuid.uuid4())
+        sender_id = str(chat_id)
+        session.add(Message(
+            bot_id=internal_bot_id, chat_id=chat_id, message_id=message_id,
+            sender_id=sender_id, direction="incoming", body=body,
+        ))
+        session.add(Job(bot_id=internal_bot_id, chat_id=chat_id, payload={
+            "kind": "test_message", "text": body, "sender_id": sender_id, "message_id": message_id,
+            "command": message_command(body),
+            "reply": reply, "is_reply_to_bot": reply is not None,
+        }))
+    return {"message_id": message_id}
 
 
 class InternalBotRequest(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     template_id: str = Field(min_length=1, max_length=64)
     groups_enabled: bool = True
+    # Accepted for older API clients; history follows groups_enabled.
     group_history_enabled: bool = True
     botx_id: uuid.UUID | None = None
     external_system_id: int | None = Field(default=None, ge=1, le=2_147_483_647)
@@ -764,9 +878,9 @@ class InternalBotRequest(BaseModel):
 
 def internal_bot_info(record: InternalBot, agent: Agent | None = None) -> dict:
     return {
-        "id": record.id, "name": record.name, "template_id": record.template_id,
+        "id": record.id, "name": record.name, "template_id": command_backend_id(record.template_id),
         "botx_id": record.botx_id, "groups_enabled": record.groups_enabled,
-        "group_history_enabled": record.group_history_enabled,
+        "group_history_enabled": record.groups_enabled,
         "external_system_id": record.external_system_id,
         "agent_id": agent.id if agent else None, "agent_name": agent.name if agent else None,
     }
@@ -779,9 +893,9 @@ def update_internal_settings(record: InternalBot, req: InternalBotRequest) -> No
     if get_template(req.template_id) is None and req.template_id != record.template_id:
         raise HTTPException(422, "Unknown bot template")
     record.name = name
-    record.template_id = req.template_id
+    record.template_id = command_backend_id(req.template_id)
     record.groups_enabled = req.groups_enabled
-    record.group_history_enabled = req.group_history_enabled
+    record.group_history_enabled = req.groups_enabled
 
 
 async def validate_internal_bot_connection(session, botx_id: uuid.UUID | None, internal_bot_id=None):
@@ -2286,10 +2400,8 @@ async def read_chat_messages(
             raise HTTPException(404, "Chat not available for this bot")
         internal_bot = await session.get(InternalBot, run.internal_bot_id)
         if (
-            not internal_bot or internal_bot.botx_id != bot.id or not chat.history_enabled
-            or (chat.chat_type != "personal" and (
-                not internal_bot.groups_enabled or not internal_bot.group_history_enabled
-            ))
+            not internal_bot or internal_bot.botx_id != bot.id
+            or not (chat.history_enabled if chat.chat_type == "personal" else internal_bot.groups_enabled)
         ):
             raise HTTPException(403, "Chat history is disabled")
         rows = (await session.scalars(select(Message).where(

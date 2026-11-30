@@ -49,6 +49,12 @@ class InternalBot(Base):
     group_history_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
 
 
+class BotTestChat(Base):
+    __tablename__ = "bot_test_chats"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    internal_bot_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("internal_bots.id", ondelete="CASCADE"))
+
+
 class Chat(Base):
     __tablename__ = "chats"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -181,7 +187,7 @@ class KopatychRun(Base):
     request_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     run_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     internal_bot_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("internal_bots.id", ondelete="CASCADE"))
-    bot_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("bots.id", ondelete="CASCADE"))
+    bot_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("bots.id", ondelete="CASCADE"))
     external_system_id: Mapped[int] = mapped_column(ForeignKey("notification_integrations.id", ondelete="CASCADE"))
     portal_url: Mapped[str] = mapped_column(String(2048))
     chat_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
@@ -199,6 +205,11 @@ class KopatychRun(Base):
     callback_sequence: Mapped[int] = mapped_column(Integer, server_default="0")
     identity_mail: Mapped[str | None] = mapped_column(String(320))
     poll_after: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    @property
+    def transport_bot_id(self) -> uuid.UUID:
+        return self.bot_id or self.internal_bot_id
+
     __table_args__ = (
         UniqueConstraint("bot_id", "source_message_id"),
         UniqueConstraint("external_system_id", "run_id", name="uq_kopatych_system_run"),
@@ -290,7 +301,7 @@ class AgentConversation(Base):
     conversation_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     agent_id: Mapped[int] = mapped_column(ForeignKey("agents.id", ondelete="CASCADE"), index=True)
     internal_bot_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
-    bot_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("bots.id", ondelete="CASCADE"))
+    bot_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("bots.id", ondelete="CASCADE"))
     chat_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
     chat_type: Mapped[str] = mapped_column(String(16))
     next_wake_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

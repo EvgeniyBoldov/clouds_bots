@@ -114,7 +114,7 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
     from .main import Session
     from .models import Bot as BotRecord
     from .models import InboundEvent, InternalBot, Job, Message, UserGrant
-    from .templates import get_template
+    from .templates import get_template, message_command
     async with Session() as session:
         bot_record = await session.get(BotRecord, bot_id)
         if bot_record is None or not bot_record.enabled:
@@ -124,9 +124,12 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
             return
         registration = get_template(internal_bot.template_id)
         template_class = registration.bot_class if registration else None
+        command = message_command(body)
+        addressed_text = not command and (is_mentioned or is_reply_to_bot)
         can_dispatch = True
-        # Personal chats always need a "use" grant; some templates also require it in groups.
-        if not is_group or (template_class is not None and template_class.requires_grant_in_groups):
+        # Personal chats, text addressed to the bot and some command backends need a "use" grant.
+        backend_requires_grant = bool(command and template_class and template_class.requires_grant_in_groups)
+        if not is_group or addressed_text or backend_requires_grant:
             grant_id = await session.scalar(
                 select(UserGrant.id)
                 .where(
@@ -144,7 +147,7 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
         if prior:
             return
         chat = await record_chat(session, bot_id, chat_id, chat_type, user_huid=user_huid)
-        keep_history = chat.history_enabled and (not is_group or internal_bot.group_history_enabled)
+        keep_history = is_group or chat.history_enabled
         if not keep_history and not can_dispatch:
             return
         session.add(InboundEvent(bot_id=bot_id, message_id=message_id, chat_id=chat_id,
@@ -159,14 +162,13 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
         if not can_dispatch:
             await session.commit()
             return
-        command = body.split(maxsplit=1)[0].lower() if body.startswith("/") else ""
         session.add(Job(bot_id=bot_id, chat_id=chat_id, payload={"kind": "message", "text": body,
                     "internal_bot_id": str(internal_bot.id),
                     "retain_content": keep_history,
                     "message_id": message_id, "sender_id": user_id, "command": command,
                     **({"sender_ad_login": getattr(message.sender, "ad_login", None),
                         "sender_ad_domain": getattr(message.sender, "ad_domain", None)}
-                        if template_class is not None and template_class.needs_sender_identity else {}),
+                        if not command or (template_class and template_class.needs_sender_identity) else {}),
                     "is_group": is_group, "is_mentioned": is_mentioned,
                     "is_reply_to_bot": is_reply_to_bot,
                     "reply": ({"author_id": str(reply.author_id), "message_id": str(reply.sync_id),

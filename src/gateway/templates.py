@@ -194,7 +194,17 @@ def register_template(
 
 
 def get_template(template_id: str) -> TemplateRegistration | None:
-    return TEMPLATE_REGISTRY.get(template_id)
+    return TEMPLATE_REGISTRY.get(command_backend_id(template_id))
+
+
+def command_backend_id(template_id: str) -> str:
+    # Older bots used the agent as a template. Keep their binding and give them
+    # the standard command backend until an admin selects a different one.
+    return "echo" if template_id == "agent" else template_id
+
+
+def message_command(text: str) -> str | None:
+    return text.split(maxsplit=1)[0].lower() if text.startswith("/") else None
 
 
 def template_catalog() -> list[dict]:
@@ -210,7 +220,11 @@ def template_catalog() -> list[dict]:
                     **({"external_system": item.external_system, "protocol": item.protocol} if item.external_system else {}),
                 }
                 for item in registration.bot_class.command_catalog()
-            ],
+            ] + (
+                [{"name": "/summary", "description": "Составить сводку группового чата"}]
+                if registration.bot_class.legacy_summary and not registration.bot_class.has_command("/summary")
+                else []
+            ),
         }
         for registration in sorted(TEMPLATE_REGISTRY.values(), key=lambda item: item.id)
     ]
@@ -219,7 +233,7 @@ def template_catalog() -> list[dict]:
 @register_template(
     "echo",
     name="Echo Bot",
-    description="Повторяет текст и предоставляет команды справки и проверки связи.",
+    description="Команды справки и проверки связи.",
 )
 class EchoBot(BaseBot):
     @command("/help", "Показать команды этого шаблона")

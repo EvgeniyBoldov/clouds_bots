@@ -151,20 +151,22 @@
         </form>
       </dialog>
       <dialog id="create-internal-bot" class="panel create-dialog" aria-labelledby="create-internal-bot-heading">
-        <div class="panel-heading"><div><h2 id="create-internal-bot-heading">Новый внутренний бот</h2><p>Выберите тип бота и подключение, через которое он будет получать сообщения.</p></div></div>
+        <div class="panel-heading"><div><h2 id="create-internal-bot-heading">Новый внутренний бот</h2></div></div>
         <form id="internal-bot-form" class="bot-form">
-          <div class="form-field">
+          <div class="form-field form-field-wide">
             <label class="field-label" for="internal-name">Название</label>
             <input id="internal-name" name="name" maxlength="200" required>
-          </div>
-          <div class="form-field">
-            <label class="field-label" for="bot-template">Тип бота</label>
-            <select id="bot-template" name="template_id" required></select>
-            <p id="bot-template-systems" class="field-help" hidden></p>
           </div>
           <div class="form-field form-field-wide">
             <label class="field-label" for="internal-botx">Подключение BotX</label>
             <select id="internal-botx" name="botx_id" required></select>
+            <p class="field-help">Отсюда бот получает сообщения из eXpress.</p>
+          </div>
+          <div class="form-field form-field-wide">
+            <label class="field-label" for="bot-template">Бэкенд бота</label>
+            <select id="bot-template" name="template_id" required></select>
+            <p class="field-help">Обрабатывает зарегистрированные команды со слэшем.</p>
+            <p id="bot-template-systems" class="field-help" hidden></p>
           </div>
           <div class="form-field form-field-wide">
             <label class="field-label" for="internal-external-system">Внешняя система для запросов бота</label>
@@ -172,19 +174,38 @@
             <p class="field-help">Команды со слагом используют свои подключения.</p>
           </div>
           <div class="form-field form-field-wide">
-            <label class="field-label" for="internal-agent">Агент (мозг)</label>
+            <label class="field-label" for="internal-agent">Агент для текста</label>
             <select id="internal-agent" name="agent_id"></select>
-            <p class="field-help">LLM-агент, который отвечает за бота в диалогах. Создаётся во вкладке <strong>AI</strong>; один агент — один бот.</p>
+            <p class="field-help">Отвечает на обычные сообщения. Без агента бот принимает только команды.</p>
           </div>
           <div class="check-fields form-field-wide">
             <label><input type="checkbox" name="groups_enabled" checked> Обрабатывать групповые чаты</label>
-            <label><input type="checkbox" name="group_history_enabled" checked> Сохранять историю групп</label>
+            <p class="field-help">История сохраняется, пока обработка групп включена.</p>
           </div>
           <p class="create-error" role="alert" hidden></p>
           <div class="form-actions modal-actions">
             <button class="button button-quiet" type="button" data-close-dialog>Отмена</button>
             <button class="button button-primary" type="submit">Создать бота</button>
           </div>
+        </form>
+      </dialog>
+      <dialog id="bot-test-chat" class="panel create-dialog test-chat" aria-labelledby="bot-test-chat-heading">
+        <div class="panel-heading test-chat-heading">
+          <div><h2 id="bot-test-chat-heading">Тестовый чат</h2><p>Личный диалог без подключения BotX.</p></div>
+          <button id="bot-test-close" class="button button-quiet" type="button">Закрыть</button>
+        </div>
+        <div id="bot-test-messages" class="test-chat-messages" role="log" aria-label="Сообщения"></div>
+        <p id="bot-test-status" class="field-help" role="status"></p>
+        <form id="bot-test-form" class="test-chat-form">
+          <div id="bot-test-reply" class="test-chat-reply" hidden>
+            <span id="bot-test-reply-text"></span>
+            <button id="bot-test-clear-reply" class="button button-quiet" type="button">Отменить ответ</button>
+          </div>
+          <label class="field-label" for="bot-test-command">Команда</label>
+          <select id="bot-test-command"></select>
+          <label class="field-label" for="bot-test-text">Сообщение</label>
+          <textarea id="bot-test-text" name="text" rows="2" maxlength="4000" required></textarea>
+          <button class="button button-primary" type="submit">Отправить</button>
         </form>
       </dialog>
       <dialog id="create-integration" class="panel create-dialog" aria-labelledby="create-integration-heading">
@@ -304,7 +325,7 @@
         </form>
       </dialog>
       <dialog id="agent-dialog" class="panel create-dialog" aria-labelledby="agent-dialog-heading">
-        <div class="panel-heading"><div><h2 id="agent-dialog-heading">Новый агент</h2><p>Агент привязывается к внутреннему боту типа «Агент» и отвечает в его диалогах.</p></div></div>
+        <div class="panel-heading"><div><h2 id="agent-dialog-heading">Новый агент</h2><p>Агент отвечает на обычные сообщения привязанного бота.</p></div></div>
         <form id="agent-form" class="bot-form">
           <div class="form-field">
             <label class="field-label" for="agent-name">Название</label>
@@ -486,7 +507,7 @@
           <ol>
             <li><strong>LLM-подключение</strong>: адрес API, тип (OpenAI-совместимый или LiteLLM), токен и имя модели. Кнопка «Проверить связь» отправляет короткий запрос через тот же адаптер, которым пользуется агент; ответ 429 считается доступностью — маршрут, модель и ключ действительны.</li>
             <li><strong>Агент</strong>: выберите LLM, вставьте промпт и сохраните. Бота можно выбрать сразу или позже.</li>
-            <li><strong>Внутренний бот</strong> типа «Агент»: в его карточке выберите агента в поле «Агент (мозг)». Один агент — один бот.</li>
+            <li><strong>Внутренний бот</strong>: в его карточке выберите агента в поле «Агент для текста». Один агент привязывается к одному боту.</li>
             <li>Добавьте исполнителей в карточки внешних систем и выберите доступных в карточке агента. Шлюз опрашивает адрес поручения с тем же Bearer-токеном, который использует при постановке задачи.</li>
           </ol>
           <p>Без LLM-подключения агент использует настройки шлюза <code>GATEWAY_AGENT_LLM_*</code>. Если не задано ни то, ни другое, проходы завершаются ошибкой и попадают в журнал.</p>

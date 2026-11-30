@@ -56,7 +56,8 @@ from .models import (
     InternalBot,
     NotificationIntegration,
 )
-from .templates import BaseBot, command, register_template
+from .templates import BaseBot, command
+from .test_chat import save_reply
 
 logger = logging.getLogger(__name__)
 
@@ -339,13 +340,13 @@ def conversation_key(bot_id: UUID, chat_id: UUID) -> str:
 
 
 async def ensure_conversation(session, *, agent_id: int, internal_bot_id: UUID, bot_id: UUID,
-                              chat_id: UUID, chat_type: str) -> AgentConversation:
+                              chat_id: UUID, chat_type: str, test_chat: bool = False) -> AgentConversation:
     key = conversation_key(bot_id, chat_id)
     conversation = await session.get(AgentConversation, key, with_for_update=True)
     if conversation is None:
         conversation = AgentConversation(
             conversation_id=key, agent_id=agent_id, internal_bot_id=internal_bot_id,
-            bot_id=bot_id, chat_id=chat_id, chat_type=chat_type,
+            bot_id=None if test_chat else bot_id, chat_id=chat_id, chat_type=chat_type,
         )
         session.add(conversation)
         await session.flush()
@@ -354,7 +355,8 @@ async def ensure_conversation(session, *, agent_id: int, internal_bot_id: UUID, 
 
 async def record_message_event(session_factory, *, agent_id: int, internal_bot_id: UUID, bot_id: UUID,
                                chat_id: UUID, chat_type: str, user_id: str, message_id: str, text: str,
-                               reply: dict | None = None, identity: dict | None = None) -> bool:
+                               reply: dict | None = None, identity: dict | None = None,
+                               test_chat: bool = False) -> bool:
     """Register a user message as a dialog event. Returns False for an already registered message."""
     source_id = _uuid(message_id)
     if source_id is None:
@@ -372,7 +374,7 @@ async def record_message_event(session_factory, *, agent_id: int, internal_bot_i
             async with session_factory.begin() as session:
                 conversation = await ensure_conversation(
                     session, agent_id=agent_id, internal_bot_id=internal_bot_id, bot_id=bot_id,
-                    chat_id=chat_id, chat_type=chat_type,
+                    chat_id=chat_id, chat_type=chat_type, test_chat=test_chat,
                 )
                 if await session.scalar(select(AgentEvent.id).where(AgentEvent.source_key == source_key)):
                     return False
@@ -740,6 +742,7 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
         pass_.status, pass_.model, pass_.finished_at = "decision_saved", model, now
         exclude = {"task": {"target"}} if decision.task is not None and decision.task.target is None else None
         pass_.decision = decision.model_dump(mode="json", exclude=exclude)
+        delivery_bot_id = conversation.bot_id or conversation.internal_bot_id
 
         # Every decision replaces the previous schedule; null clears it.
         conversation.schedule_version += 1
@@ -766,10 +769,10 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
             session.add(AgentAction(
                 pass_id=pass_.id, conversation_id=conversation.conversation_id, kind="send_message",
                 dedup_key=f"send:{pass_.id}", message_ref=outgoing.id,
-                bot_id=conversation.bot_id, chat_id=conversation.chat_id,
+                bot_id=delivery_bot_id, chat_id=conversation.chat_id,
                 payload={"text": decision.message, "reply_to_message_id": (
                     str(snapshot["reply_to_message_id"]) if snapshot["reply_to_message_id"] else None
-                )},
+                ), **({"test_chat": True} if conversation.bot_id is None else {})},
             ))
         if decision.task is not None:
             if initiator is None:
@@ -777,7 +780,7 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
             else:
                 task = AgentTask(
                     task_id=f"{TASK_ID_PREFIX}{uuid4().hex}", conversation_id=conversation.conversation_id,
-                    internal_bot_id=conversation.internal_bot_id, bot_id=conversation.bot_id,
+                    internal_bot_id=conversation.internal_bot_id, bot_id=delivery_bot_id,
                     chat_id=conversation.chat_id, reply_to_message_id=snapshot["reply_to_message_id"],
                     initiator_huid=initiator, initiator_identity=event.payload.get("identity") or None,
                     pass_id=pass_.id, external_system_id=system_id, a2a_target=a2a_target, text=decision.task.text,
@@ -788,7 +791,7 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
                 session.add(AgentAction(
                     pass_id=pass_.id, conversation_id=conversation.conversation_id, kind="submit_task",
                     dedup_key=f"task:{task.task_id}", task_id=task.task_id,
-                    bot_id=conversation.bot_id, chat_id=conversation.chat_id, payload={},
+                    bot_id=delivery_bot_id, chat_id=conversation.chat_id, payload={},
                 ))
         event.status, event.lock_token, event.locked_at, event.processed_at = "done", None, None, now
     logger.info(
@@ -859,8 +862,12 @@ async def deliver_next_action(session_factory, bot_client) -> bool:
 async def _deliver_message(session_factory, snapshot: dict, token: UUID, bot_client) -> bool:
     payload = snapshot["payload"]
     try:
-        reply_to = _uuid(payload.get("reply_to_message_id"))
-        if reply_to is not None:
+        if payload.get("test_chat"):
+            async with session_factory.begin() as session:
+                delivered = await save_reply(
+                    session, snapshot["chat_id"], payload["text"], delivery_key=snapshot["dedup_key"],
+                )
+        elif (reply_to := _uuid(payload.get("reply_to_message_id"))) is not None:
             delivered = await asyncio.wait_for(bot_client.reply_message(
                 bot_id=snapshot["bot_id"], sync_id=reply_to, body=payload["text"],
                 metadata={"agent_action": snapshot["dedup_key"]},
@@ -1322,9 +1329,6 @@ async def run_agent_worker(session_factory, bot_client) -> None:
 # --------------------------------------------------------------------------------------
 
 
-@register_template(
-    "agent", name="Агент", description="Отвечает пользователю через LLM-агента и делегирует задачи по A2A.",
-)
 class AgentBot(BaseBot):
     requires_grant_in_groups = True
     needs_sender_identity = True
@@ -1351,7 +1355,7 @@ class AgentBot(BaseBot):
         async with Session() as session:
             agent = await session.scalar(select(Agent).where(Agent.internal_bot_id == UUID(request.internal_bot_id)))
         if agent is None:
-            return "К этому боту не подключён агент. Обратитесь к администратору."
+            return "Я принимаю только команды. Обычные сообщения читать не умею."
         await record_message_event(
             Session, agent_id=agent.id, internal_bot_id=UUID(request.internal_bot_id),
             bot_id=UUID(request.bot_id), chat_id=UUID(request.chat_id), chat_type=request.chat_type,
@@ -1359,5 +1363,6 @@ class AgentBot(BaseBot):
             reply=request.metadata.get("reply"),
             identity={"ad_login": request.metadata.get("sender_ad_login"),
                       "ad_domain": request.metadata.get("sender_ad_domain")},
+            test_chat=request.metadata.get("test_chat", False),
         )
         return None
