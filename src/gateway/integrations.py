@@ -4,6 +4,8 @@ from typing import Literal, Protocol
 import httpx
 
 ExternalAuthType = Literal["none", "bearer", "api_key", "token", "basic"]
+ExternalProtocol = Literal["rest", "a2a"]
+EXTERNAL_SLUG_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
 
 
 @dataclass(frozen=True)
@@ -13,11 +15,20 @@ class ExternalSystem:
     url: str
     auth_type: ExternalAuthType
     _token: str | None = field(repr=False)
+    slug: str | None = None
+    protocol: ExternalProtocol | None = None
 
     @property
     def token(self) -> str | None:
         """Read-only accessor so callers do not reach into the private field."""
         return self._token
+
+    def matches(self, slug: str, protocol: ExternalProtocol) -> bool:
+        return (
+            self.slug == slug and self.protocol == protocol and bool(self.url)
+            and (self.auth_type == "none" or bool(self._token))
+            and (protocol != "a2a" or self.auth_type == "bearer")
+        )
 
     async def request(
         self,
@@ -57,6 +68,12 @@ class HandlerRequest:
     context: list[dict] = field(default_factory=list)
     external_system: ExternalSystem | None = field(default=None, repr=False)
     internal_bot_id: str | None = None
+
+    def require_external_system(self) -> ExternalSystem:
+        """Return the connection already resolved for a declared command."""
+        if self.external_system is None:
+            raise RuntimeError("External system was not resolved for this request")
+        return self.external_system
 
 
 @dataclass

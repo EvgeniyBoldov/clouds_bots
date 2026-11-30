@@ -11,13 +11,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TypeVar
 
-from .integrations import HandlerRequest, HandlerResult
+from .integrations import EXTERNAL_SLUG_PATTERN, ExternalProtocol, HandlerRequest, HandlerResult
 
 
 @dataclass(frozen=True)
 class CommandInfo:
     name: str
     description: str
+    external_system: str | None = None
+    protocol: ExternalProtocol = "rest"
 
 
 @dataclass(frozen=True)
@@ -26,14 +28,26 @@ class _Command:
     method_name: str
 
 
-def command(name: str, description: str = "") -> Callable:
+def command(
+    name: str,
+    description: str = "",
+    *,
+    external_system: str | None = None,
+    protocol: ExternalProtocol = "rest",
+) -> Callable:
     """Mark an async BaseBot method as an explicit BotX message command."""
     normalized = name.strip().lower()
     if not re.fullmatch(r"/[a-z0-9][a-z0-9_-]*", normalized):
         raise ValueError("Bot template command must be a slash name such as '/ping'")
+    if external_system is not None and not re.fullmatch(EXTERNAL_SLUG_PATTERN, external_system):
+        raise ValueError("External system slug must be a lowercase slug")
+    if protocol not in ("rest", "a2a"):
+        raise ValueError("External system protocol must be rest or a2a")
 
     def decorate(method: Callable) -> Callable:
-        method.__gateway_command__ = CommandInfo(normalized, description.strip())
+        method.__gateway_command__ = CommandInfo(
+            normalized, description.strip(), external_system, protocol,
+        )
         return method
 
     return decorate
@@ -44,7 +58,7 @@ class BaseBot:
 
     Subclasses may override inherited command methods or register another
     method for an inherited command name. Unmatched input goes to on_message.
-    Use request.external_system to call the HTTPS endpoint linked to this bot.
+    Commands may declare an external system by slug via the command decorator.
 
     Class flags let the ingress adapt without knowing template ids:
     ``requires_grant_in_groups`` extends the personal-chat ``use`` grant to group
@@ -80,6 +94,19 @@ class BaseBot:
     def has_command(cls, name: str | None) -> bool:
         return bool(name and name.strip().lower() in cls._commands())
 
+    @staticmethod
+    def command_name(request: HandlerRequest) -> str | None:
+        if request.command:
+            return request.command.strip().lower()
+        if request.text.startswith("/"):
+            return request.text.split(maxsplit=1)[0].lower()
+        return None
+
+    @classmethod
+    def command_info(cls, name: str | None) -> CommandInfo | None:
+        definition = cls._commands().get(name)
+        return definition.info if definition else None
+
     async def on_message(self, request: HandlerRequest) -> HandlerResult | str | None:
         """Handle ordinary text or commands not declared by this template."""
         return HandlerResult(text=request.text)
@@ -95,12 +122,13 @@ class BaseBot:
         return await self.on_message(request)
 
     async def dispatch(self, request: HandlerRequest) -> HandlerResult:
-        command_name = request.command
-        if not command_name and request.text.startswith("/"):
-            command_name = request.text.split(maxsplit=1)[0]
-        command_name = command_name.lower() if command_name else None
-        definition = self._commands().get(command_name) if command_name else None
+        command_name = self.command_name(request)
+        definition = self._commands().get(command_name)
         if definition is not None:
+            info = definition.info
+            system = request.external_system
+            if info.external_system and (system is None or not system.matches(info.external_system, info.protocol)):
+                return HandlerResult(text=f"Внешняя система «{info.external_system}» ({info.protocol.upper()}) не настроена.")
             result = await getattr(self, definition.method_name)(request)
         elif request.chat_type == "group" and request.metadata.get("is_reply_to_bot"):
             result = await self.on_reply(request)
@@ -176,7 +204,11 @@ def template_catalog() -> list[dict]:
             "name": registration.name,
             "description": registration.description,
             "commands": [
-                {"name": item.name, "description": item.description}
+                {
+                    "name": item.name,
+                    "description": item.description,
+                    **({"external_system": item.external_system, "protocol": item.protocol} if item.external_system else {}),
+                }
                 for item in registration.bot_class.command_catalog()
             ],
         }

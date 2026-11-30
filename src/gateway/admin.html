@@ -160,6 +160,7 @@
           <div class="form-field">
             <label class="field-label" for="bot-template">Тип бота</label>
             <select id="bot-template" name="template_id" required></select>
+            <p id="bot-template-systems" class="field-help" hidden></p>
           </div>
           <div class="form-field form-field-wide">
             <label class="field-label" for="internal-botx">Подключение BotX</label>
@@ -168,6 +169,7 @@
           <div class="form-field form-field-wide">
             <label class="field-label" for="internal-external-system">Внешняя система для запросов бота</label>
             <select id="internal-external-system" name="external_system_id"></select>
+            <p class="field-help">Команды со слагом используют свои подключения.</p>
           </div>
           <div class="form-field form-field-wide">
             <label class="field-label" for="internal-agent">Агент (мозг)</label>
@@ -197,8 +199,36 @@
             <textarea id="integration-description" name="description" rows="3" maxlength="4000" required></textarea>
           </div>
           <div class="form-field">
-            <label class="field-label" for="integration-outbound-url">Адрес API</label>
-            <input id="integration-outbound-url" name="outbound_url" type="url" maxlength="2048" placeholder="http://api.example.org:8080/v1/requests">
+            <label class="field-label" for="integration-slug">Слаг</label>
+            <input id="integration-slug" name="slug" maxlength="64" pattern="[a-z0-9][a-z0-9_\-]{0,63}" placeholder="status-api">
+            <p class="field-help">Постоянный идентификатор, который используется в коде ботов.</p>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="integration-protocol">Тип запросов</label>
+            <select id="integration-protocol" name="protocol">
+              <option value="">Прежнее подключение</option>
+              <option value="rest">REST</option>
+              <option value="a2a">A2A</option>
+            </select>
+          </div>
+          <div class="form-field form-field-wide">
+            <label class="field-label" id="integration-url-label" for="integration-outbound-url">Адрес API</label>
+            <input id="integration-outbound-url" name="outbound_url" type="url" maxlength="2048" placeholder="https://api.example.org/v1">
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="integration-auth">Тип авторизации</label>
+            <select id="integration-auth" name="outbound_auth_type" required>
+              <option value="none">Без авторизации</option>
+              <option value="bearer">Bearer</option>
+              <option value="api_key">API-ключ (X-API-Key)</option>
+              <option value="token">Authorization: Token</option>
+              <option value="basic">Basic (Base64)</option>
+            </select>
+          </div>
+          <div class="form-field" id="integration-outbound-token-field" hidden>
+            <label class="field-label" for="integration-outbound-token">Токен</label>
+            <input id="integration-outbound-token" name="outbound_token" type="password" maxlength="4096" autocomplete="new-password">
+            <p id="integration-outbound-token-help" class="field-help" hidden>Оставьте пустым, чтобы сохранить токен.</p>
           </div>
           <fieldset class="route-settings form-field-wide">
             <legend>Уведомления в BotX</legend>
@@ -224,13 +254,13 @@
             <textarea id="a2a-target-description" name="description" rows="4" maxlength="1500" required></textarea>
             <p class="field-help">По этому описанию модель выбирает исполнителя. Укажите, какие задачи ему стоит поручать.</p>
           </div>
-          <div class="form-field form-field-wide">
+          <div class="form-field form-field-wide" id="a2a-target-endpoint-field" hidden>
             <label class="field-label" for="a2a-target-endpoint">Адрес приёма поручений</label>
-            <input id="a2a-target-endpoint" name="endpoint" type="url" maxlength="2048" placeholder="https://example.org/agents/knowledge/tasks" required>
+            <input id="a2a-target-endpoint" name="endpoint" type="url" maxlength="2048">
           </div>
-          <div class="form-field form-field-wide">
+          <div class="form-field form-field-wide" id="a2a-target-token-field" hidden>
             <label class="field-label" for="a2a-target-token">Bearer-токен</label>
-            <input id="a2a-target-token" name="token" type="password" maxlength="4096" autocomplete="new-password" required>
+            <input id="a2a-target-token" name="token" type="password" maxlength="4096" autocomplete="new-password">
             <p id="a2a-target-token-help" class="field-help" hidden>Оставьте пустым, чтобы сохранить токен. Для нового адреса введите токен заново.</p>
           </div>
           <p class="create-error" role="alert" hidden></p>
@@ -314,23 +344,6 @@
             <button class="button button-quiet" type="button" data-close-dialog>Отмена</button>
             <button class="button button-primary" type="submit">Создать агента</button>
           </div>
-        </form>
-      </dialog>
-      <dialog id="integration-access-dialog" class="panel create-dialog" aria-labelledby="integration-access-heading">
-        <div class="panel-heading"><div><h2 id="integration-access-heading">Токен доступа</h2></div></div>
-        <form id="integration-access-form" class="bot-form">
-          <div class="form-field"><label class="field-label" for="integration-access-auth">Тип авторизации</label>
-            <select id="integration-access-auth" name="outbound_auth_type" required>
-              <option value="none">Без авторизации</option><option value="bearer">Bearer</option>
-              <option value="api_key">API-ключ (X-API-Key)</option><option value="token">Authorization: Token</option>
-              <option value="basic">Basic (Base64)</option>
-            </select>
-          </div>
-          <div class="form-field"><label class="field-label" for="integration-access-token">Токен</label>
-            <input id="integration-access-token" name="outbound_token" type="password" maxlength="4096" autocomplete="new-password">
-          </div>
-          <p class="create-error" role="alert" hidden></p>
-          <div class="form-actions modal-actions"><button class="button button-quiet" type="button" data-close-dialog>Отмена</button><button class="button button-primary" type="submit">Сохранить</button></div>
         </form>
       </dialog>
       <dialog id="grant-dialog" class="panel create-dialog" aria-labelledby="grant-dialog-heading">

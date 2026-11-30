@@ -32,6 +32,7 @@ from pydantic import (
     model_validator,
 )
 from sqlalchemy import delete, func, or_, select, text, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from . import agents, kopatych  # Register the built-in templates.
@@ -39,7 +40,15 @@ from .bot import account_provider, bot
 from .botx_client import BotXClient, BotXClientError, BotXConnectionError, BotXHTTPError
 from .chats import personal_chat_for_user, reconcile_bot_chats_periodically
 from .config import settings
-from .integrations import EchoHandler, ExternalAuthType, ExternalSystem, HandlerRequest, HttpHandler
+from .integrations import (
+    EXTERNAL_SLUG_PATTERN,
+    EchoHandler,
+    ExternalAuthType,
+    ExternalProtocol,
+    ExternalSystem,
+    HandlerRequest,
+    HttpHandler,
+)
 from .models import (
     Agent,
     AgentA2ATarget,
@@ -216,8 +225,9 @@ async def dispatch_template_message(bot_record: InternalBot | Bot, request: Hand
 
     template_class = registration.bot_class
     command_name = request.command.lower() if request.command else None
+    command_info = template_class.command_info(template_class.command_name(request))
     if (template_class.legacy_summary and command_name == "/summary"
-            and not template_class.has_command("/summary")):
+            and command_info is None):
         if isinstance(bot_record, InternalBot) and not bot_record.group_history_enabled:
             return "Хранение истории групп для этого бота выключено."
         payload = {
@@ -232,22 +242,35 @@ async def dispatch_template_message(bot_record: InternalBot | Bot, request: Hand
         registration.id == "echo"
         and bot_record.default_handler not in ("", "echo")
         and (request.chat_type != "group" or request.metadata.get("is_mentioned") or request.metadata.get("is_reply_to_bot") or command_name)
-        and not template_class.has_command(command_name)
+        and command_info is None
     ):
         result = await resolve_handler(bot_record.default_handler).handle(request)
     else:
-        if isinstance(bot_record, InternalBot) and bot_record.external_system_id is not None:
+        if command_info and command_info.external_system:
+            async with Session() as session:
+                system = await session.scalar(select(NotificationIntegration).where(
+                    NotificationIntegration.slug == command_info.external_system,
+                ))
+                connection = system_connection(system)
+            request = replace(request, external_system=connection)
+        elif isinstance(bot_record, InternalBot) and bot_record.external_system_id is not None:
             async with Session() as session:
                 system = await session.get(NotificationIntegration, bot_record.external_system_id)
                 if system and system.outbound_url:
-                    request = replace(request, external_system=ExternalSystem(
-                        system.id, system.name, system.outbound_url,
-                        system.outbound_auth_type, system.outbound_token,
-                    ))
+                    request = replace(request, external_system=system_connection(system))
         result = await template_class().dispatch(request)
     if result.status != "completed" or result.error:
         raise RuntimeError(result.error or "bot template handler failed")
     return result.text or ""
+
+
+def system_connection(system: NotificationIntegration | None) -> ExternalSystem | None:
+    if system is None or not system.outbound_url:
+        return None
+    return ExternalSystem(
+        system.id, system.name, system.outbound_url, system.outbound_auth_type,
+        system.outbound_token, system.slug, system.protocol,
+    )
 
 
 async def dispatch_queued_message(
@@ -1504,7 +1527,7 @@ _EXTERNAL_A2A_URL = _INTEGRATIONS_URL + "/{integration_id}/a2a-agents"
 class ExternalA2ARequest(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1, max_length=1500)
-    endpoint: AnyHttpUrl
+    endpoint: AnyHttpUrl | None = None
     token: SecretStr | None = None
 
     @field_validator("name", "description")
@@ -1516,7 +1539,9 @@ class ExternalA2ARequest(BaseModel):
 
     @field_validator("endpoint")
     @classmethod
-    def validate_endpoint(cls, value: AnyHttpUrl) -> AnyHttpUrl:
+    def validate_endpoint(cls, value: AnyHttpUrl | None) -> AnyHttpUrl | None:
+        if value is None:
+            return None
         if (value.username is not None or value.password is not None or value.query is not None
                 or value.fragment is not None or value.port == 0 or len(str(value)) > 2048):
             raise ValueError("Укажите полный адрес приёма поручений без учётных данных и параметров.")
@@ -1537,17 +1562,10 @@ def external_a2a_info(target: ExternalA2AAgent) -> dict:
 
 
 async def save_external_a2a_agent(integration_id: int, req: ExternalA2ARequest, target_id: int | None = None):
-    endpoint = str(req.endpoint)
     async with Session.begin() as session:
-        if await session.get(NotificationIntegration, integration_id, with_for_update=True) is None:
+        system = await session.get(NotificationIntegration, integration_id, with_for_update=True)
+        if system is None:
             raise HTTPException(404, "Внешняя система не найдена.")
-        query = select(ExternalA2AAgent.id).where(
-            ExternalA2AAgent.integration_id == integration_id, ExternalA2AAgent.endpoint == endpoint,
-        )
-        if target_id is not None:
-            query = query.where(ExternalA2AAgent.id != target_id)
-        if await session.scalar(query) is not None:
-            raise HTTPException(409, "Этот адрес уже используется другим A2A-агентом системы.")
         if target_id is None:
             target = ExternalA2AAgent(integration_id=integration_id)
             session.add(target)
@@ -1555,10 +1573,30 @@ async def save_external_a2a_agent(integration_id: int, req: ExternalA2ARequest, 
             target = await session.get(ExternalA2AAgent, target_id, with_for_update=True)
             if target is None or target.integration_id != integration_id:
                 raise HTTPException(404, "Внешний A2A-агент не найден.")
-        if req.token is not None:
-            target.token = req.token.get_secret_value()
-        elif target_id is None or target.endpoint != endpoint:
-            raise HTTPException(422, "Укажите Bearer-токен для этого адреса.")
+        endpoint = str(req.endpoint) if req.endpoint is not None else None
+        query = select(ExternalA2AAgent.id).where(ExternalA2AAgent.integration_id == integration_id)
+        if target_id is not None:
+            query = query.where(ExternalA2AAgent.id != target_id)
+        with session.no_autoflush:
+            if endpoint is None:
+                if target_id is not None and target.endpoint is not None:
+                    raise HTTPException(422, "Сохраните адрес существующего агента A2A.")
+                if req.token is not None:
+                    raise HTTPException(422, "Укажите токен в настройках внешней системы.")
+                if system.protocol != "a2a" or not system.outbound_url:
+                    raise HTTPException(422, "Настройте адрес и авторизацию внешней системы A2A.")
+                if await session.scalar(query.limit(1)) is not None:
+                    raise HTTPException(409, "У этой внешней системы уже есть агент A2A.")
+                target.token = None
+            else:
+                if system.protocol is not None and (target_id is None or target.endpoint is None):
+                    raise HTTPException(422, "Используйте адрес и токен внешней системы A2A.")
+                if await session.scalar(query.where(ExternalA2AAgent.endpoint == endpoint)) is not None:
+                    raise HTTPException(409, "Этот адрес уже используется другим A2A-агентом системы.")
+                if req.token is not None:
+                    target.token = req.token.get_secret_value()
+                elif target_id is None or target.endpoint != endpoint:
+                    raise HTTPException(422, "Укажите Bearer-токен для этого адреса.")
         target.name, target.description, target.endpoint = req.name, req.description, endpoint
         await session.flush()
         return external_a2a_info(target)
@@ -1596,6 +1634,8 @@ class NotificationRouteInput(NotificationRouteRequest):
 class NotificationIntegrationRequest(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1, max_length=4000)
+    slug: str | None = Field(default=None, pattern=EXTERNAL_SLUG_PATTERN)
+    protocol: ExternalProtocol | None = None
     routes: list[NotificationRouteInput] | None = Field(default=None, max_length=100)
     outbound_url: AnyHttpUrl | None = None
     outbound_auth_type: ExternalAuthType = "none"
@@ -1668,6 +1708,7 @@ async def list_notification_integrations():
         for row, token in rows:
             integration = result.setdefault(row.id, {
                 "id": row.id, "name": row.name, "description": row.description,
+                "slug": row.slug, "protocol": row.protocol,
                 "created_at": row.created_at, "tokens": [], "routes": [], "a2a_agents": [],
                 "outbound_url": row.outbound_url, "outbound_auth_type": row.outbound_auth_type,
                 "outbound_token_set": bool(row.outbound_token),
@@ -1754,13 +1795,44 @@ def update_outbound_settings(row: NotificationIntegration, req: NotificationInte
     row.outbound_token = token
 
 
+def validate_a2a_connection(row: NotificationIntegration):
+    if row.protocol == "a2a" and row.outbound_url:
+        if httpx.URL(row.outbound_url).query:
+            raise HTTPException(422, "Укажите адрес приёма поручений A2A без параметров запроса.")
+        if row.outbound_auth_type != "bearer" or not row.outbound_token:
+            raise HTTPException(422, "Для подключения A2A укажите Bearer-токен.")
+
+
+async def save_system_connection(session, row: NotificationIntegration, req: NotificationIntegrationRequest):
+    if req.slug is not None:
+        if row.slug is not None and req.slug != row.slug:
+            raise HTTPException(409, "Слаг внешней системы уже используется как постоянный идентификатор.")
+        row.slug = req.slug
+    if req.protocol is not None:
+        row.protocol = req.protocol
+    if (row.slug is None) != (row.protocol is None):
+        raise HTTPException(422, "Укажите слаг и тип подключения внешней системы.")
+    update_outbound_settings(row, req)
+    validate_a2a_connection(row)
+    if row.id is not None and (row.protocol == "rest" or not row.outbound_url):
+        query = select(ExternalA2AAgent.id).where(ExternalA2AAgent.integration_id == row.id)
+        if row.protocol != "rest":
+            query = query.where(ExternalA2AAgent.endpoint.is_(None))
+        with session.no_autoflush:
+            if await session.scalar(query.limit(1)) is not None:
+                raise HTTPException(409, "Изменение отключит связанного агента A2A.")
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        raise HTTPException(409, "Этот слаг уже используется другой внешней системой.") from exc
+
+
 @app.post(_INTEGRATIONS_URL, dependencies=[Depends(authorized)], status_code=201)
 async def create_notification_integration(req: NotificationIntegrationRequest):
     async with Session.begin() as session:
         row = NotificationIntegration(name=req.name, description=req.description, outbound_auth_type="none")
-        update_outbound_settings(row, req)
         session.add(row)
-        await session.flush()
+        await save_system_connection(session, row, req)
         if req.routes:
             await replace_notification_routes(session, row.id, req.routes)
     return {"id": row.id}
@@ -1773,7 +1845,7 @@ async def update_notification_integration(integration_id: NotificationPathId, re
         if not row:
             raise HTTPException(404, "Integration not found")
         row.name, row.description = req.name, req.description
-        update_outbound_settings(row, req)
+        await save_system_connection(session, row, req)
         if req.routes is not None:
             await replace_notification_routes(session, row.id, req.routes)
     return {"id": row.id}
@@ -1793,6 +1865,7 @@ async def set_integration_access(integration_id: NotificationPathId, req: Integr
             raise HTTPException(404, "Внешняя система не найдена.")
         row.outbound_auth_type = req.outbound_auth_type
         row.outbound_token = token
+        validate_a2a_connection(row)
     return Response(status_code=204)
 
 

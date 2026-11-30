@@ -14,6 +14,7 @@ from sqlalchemy import or_, select, update
 
 from .botx_client import BotXClient
 from .config import settings
+from .connectors import RestConnector
 from .integrations import ExternalSystem, HandlerRequest
 from .models import AssignmentEvent, Bot, Job, KopatychRun, NotificationIntegration
 from .templates import BaseBot, command, register_template
@@ -76,9 +77,8 @@ class AssignmentCallback(BaseModel):
         return self
 
 
-class PortalClient:
+class PortalClient(RestConnector):
     def __init__(self, system: ExternalSystem, *, legacy: bool = False) -> None:
-        self.system = system
         self.legacy = legacy
         self.base_url = httpx.URL(system.url)
         path = self.base_url.path.rstrip("/")
@@ -90,15 +90,15 @@ class PortalClient:
                 or self.base_url.query or self.base_url.fragment or self.base_url.userinfo):
             raise ValueError("Configure the ML Portal assignments collection URL")
         self.base_url = self.base_url.copy_with(path=path)
+        super().__init__(replace(system, url=str(self.base_url)))
 
     async def request(self, method, *, route="", params=None, payload=None):
-        url = self.base_url.copy_with(path=self.base_url.path + route)
-        endpoint = replace(self.system, url=str(url))
-        if self.legacy:
-            return await endpoint.request(method, params=params, json=payload)
-        return await endpoint.request(method, params=params, json=payload, extra_headers={
+        headers = None if self.legacy else {
             "X-Assignment-Connector": f"clouds:{settings.kopatych_connector_id}",
-        })
+        }
+        return await super().request(
+            method, route, params=params, json=payload, extra_headers=headers,
+        )
 
     async def admit(self, payload: dict) -> PortalRun:
         response = await self.request("POST", payload=payload)
@@ -108,16 +108,16 @@ class PortalClient:
         payload = {"event_id": event_id, "pause_id": str(pause_id), "value": value}
         if not self.legacy:
             payload["user"] = {"clouds": sender}
-        await self.request("POST", route=f"/{run_id}/responses", payload=payload)
+        await self.request("POST", route=f"{run_id}/responses", payload=payload)
 
     async def cancel(self, run_id: UUID, event_id: str, sender: str) -> None:
         payload = {"event_id": event_id}
         if not self.legacy:
             payload["user"] = {"clouds": sender}
-        await self.request("POST", route=f"/{run_id}/cancel", payload=payload)
+        await self.request("POST", route=f"{run_id}/cancel", payload=payload)
 
     async def events(self, run: KopatychRun) -> list[PortalEvent]:
-        response = await self.request("GET", route=f"/{run.run_id}/events", params={
+        response = await self.request("GET", route=f"{run.run_id}/events", params={
             "after_sequence": run.cursor, "limit": 10,
         })
         payload = response.json()
@@ -130,12 +130,14 @@ class PortalClient:
         return PortalEvents.model_validate(payload).items
 
     async def ack(self, run_id: UUID, event_id: UUID, message_id: UUID) -> None:
-        await self.request("POST", route=f"/{run_id}/events/{event_id}/ack", payload={
+        await self.request("POST", route=f"{run_id}/events/{event_id}/ack", payload={
             "external_message_id": str(message_id),
         })
 
 
 def _portal(system: ExternalSystem, bot_id: UUID, sender_id: str, *, stored_url: str | None = None) -> PortalClient | None:
+    if system.protocol == "a2a":
+        return None
     if stored_url is not None and httpx.URL(stored_url).path.rstrip("/").endswith(LEGACY_PATH):
         token = settings.kopatych_user_tokens.get(f"{bot_id}:{sender_id}")
         if token is None or system.url.rstrip("/") != stored_url.rstrip("/"):
@@ -548,6 +550,7 @@ async def _poll_run(session_factory, bot_client, request_id: UUID) -> None:
             return
         client = _portal(ExternalSystem(
             system.id, system.name, system.outbound_url, system.outbound_auth_type, system.outbound_token,
+            system.slug, system.protocol,
         ), run.bot_id, run.sender_id, stored_url=run.portal_url)
         if client is None:
             return

@@ -114,6 +114,8 @@ class NotificationIntegration(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(200))
     description: Mapped[str] = mapped_column(Text)
+    slug: Mapped[str | None] = mapped_column(String(64), unique=True, index=True)
+    protocol: Mapped[str | None] = mapped_column(String(4))
     outbound_url: Mapped[str | None] = mapped_column(String(2048))
     outbound_auth_type: Mapped[str] = mapped_column(String(16), default="none", server_default="none")
     outbound_token: Mapped[str | None] = mapped_column(Text)
@@ -128,8 +130,8 @@ class ExternalA2AAgent(Base):
     )
     name: Mapped[str] = mapped_column(String(200))
     description: Mapped[str] = mapped_column(Text)
-    endpoint: Mapped[str] = mapped_column(String(2048))
-    token: Mapped[str] = mapped_column(Text)
+    endpoint: Mapped[str | None] = mapped_column(String(2048))
+    token: Mapped[str | None] = mapped_column(Text)
     __table_args__ = (UniqueConstraint("integration_id", "endpoint", name="uq_external_a2a_agent_route"),)
 
 

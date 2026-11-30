@@ -727,6 +727,11 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
                     raise LLMOutputError("Выбранный внешний агент A2A больше не доступен.")
                 system_id = target.integration_id
                 a2a_target = {"id": target.id, "name": target.name, "endpoint": target.endpoint}
+                if target.endpoint is None:
+                    system = await session.get(NotificationIntegration, system_id)
+                    if system is None or system.protocol != "a2a" or not system.outbound_url:
+                        raise LLMOutputError("Внешняя система выбранного агента A2A не настроена.")
+                    a2a_target.update(endpoint=system.outbound_url, shared_connection=True)
             elif decision.task.target is None:
                 internal_bot = await session.get(InternalBot, conversation.internal_bot_id)
                 system_id = agent.external_system_id or (internal_bot.external_system_id if internal_bot else None)
@@ -882,21 +887,31 @@ async def _task_client(session_factory, task_id: str, endpoint: str | None = Non
         target, system = None, None
         if task and task.a2a_target is not None:
             target = await session.get(ExternalA2AAgent, task.a2a_target["id"])
+            if target is not None and task.a2a_target.get("shared_connection"):
+                system = await session.get(NotificationIntegration, target.integration_id)
         elif task and task.external_system_id:
             system = await session.get(NotificationIntegration, task.external_system_id)
     if task is None:
         raise TaskSubmissionRejected("task_missing", "Поручение больше не существует.", 404)
     if task.a2a_target is not None:
-        if (target is None or target.integration_id != task.external_system_id
-                or target.endpoint != task.a2a_target["endpoint"]):
+        if target is None or target.integration_id != task.external_system_id:
             raise TaskSubmissionRejected("a2a_target_unavailable", "Маршрут выбранного агента A2A больше не доступен.", 404)
-        connection = ExternalSystem(target.integration_id, target.name, target.endpoint, "bearer", target.token)
-    elif system and system.outbound_url:
+        if task.a2a_target.get("shared_connection"):
+            if system is None or system.protocol != "a2a" or target.endpoint is not None:
+                raise TaskSubmissionRejected("a2a_target_unavailable", "Внешняя система агента A2A больше не доступна.", 404)
+            address, auth_type, secret = system.outbound_url, system.outbound_auth_type, system.outbound_token
+        else:
+            address, auth_type, secret = target.endpoint, "bearer", target.token
+        if not address or address != task.a2a_target["endpoint"]:
+            raise TaskSubmissionRejected("a2a_target_unavailable", "Адрес приёма поручения A2A изменился.", 404)
+        connection = ExternalSystem(target.integration_id, target.name, address, auth_type, secret)
+    elif system and system.protocol != "rest" and system.outbound_url:
         connection = ExternalSystem(system.id, system.name, system.outbound_url, system.outbound_auth_type, system.outbound_token)
     else:
         raise TaskSubmissionRejected("portal_not_configured", "Внешняя система A2A не настроена для этого поручения.", 404)
     try:
-        client = A2AClient(connection, exact_endpoint=task.a2a_target is not None)
+        exact_endpoint = task.a2a_target is not None or (system is not None and system.protocol == "a2a")
+        client = A2AClient(connection, exact_endpoint=exact_endpoint)
     except ValueError as exc:
         raise TaskSubmissionRejected("portal_not_configured", str(exc), 422) from exc
     if endpoint is not None and endpoint != client.url:

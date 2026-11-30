@@ -74,21 +74,9 @@ Use `GET /api/v1/messages/123` with the same API key to read the current `status
 
 ## Requests from bots to external systems
 
-Under **Внешние системы**, set the HTTP or HTTPS address of the API endpoint. Select an authentication type and enter the API token if needed. Bearer, Token and Basic use the corresponding `Authorization` scheme. For Basic, enter the Base64-encoded `username:password`. An API key uses `X-API-Key`. Leave the token field blank when editing to keep the saved token, or select **Без авторизации** to clear it. The **Проверить связь** button checks TCP connectivity to the saved host and port. When the URL omits the port, the check uses 80 for HTTP and 443 for HTTPS.
+Register a stable slug and choose REST or A2A under **Внешние системы**. REST connectors define API operations in Python and use the address and credentials saved in the admin page. A new A2A agent takes its address and Bearer token from the external system. See the [connector and bot developer guide](docs/bot-connectors.md) for a complete example.
 
-In **Внутренние боты**, select the external system for the bot. The link is independent of notification routes, so a system can support either direction or both. A template receives the linked endpoint as `request.external_system` when the system has an address. Call `request.external_system.request(method, params=..., json=...)` to send an authenticated request to that endpoint. The helper returns an HTTP response for a successful status and raises an HTTPX exception for network errors or unsuccessful statuses. It verifies TLS for HTTPS and disables redirects. A failed job can retry the template, so use an idempotency identifier in the payload for operations with side effects.
-
-Example command in a registered template:
-
-```python
-@command("/status", "Запросить состояние внешней системы")
-async def status(self, request: HandlerRequest) -> str:
-    system = request.external_system
-    if system is None:
-        return "Внешняя система не настроена."
-    response = await system.request("GET", params={"check": "status"})
-    return str(response.json()["status"])
-```
+Existing templates that use a per-bot external-system link can continue reading `request.external_system`. The link is independent of incoming BotX notification routes.
 
 ## Bot behavior templates
 

@@ -14,6 +14,7 @@
     none: 'Без авторизации', bearer: 'Bearer', api_key: 'API-ключ (X-API-Key)',
     token: 'Authorization: Token', basic: 'Basic (Base64)',
   };
+  const protocolLabels = { rest: 'REST', a2a: 'A2A' };
   const tokenPurposeLabels = {
     assignment_events: 'Для событий поручений (Копатыч)',
     a2a_results: 'Для прежних обратных вызовов A2A',
@@ -222,8 +223,10 @@
           ['Bot ID', integrationText('span', bot.bot_id, 'mono')],
           ['CTS URL', bot.cts_url || 'Не указан'],
           ['Режим', handler.length ? 'Входящие и отправка' : 'Только отправка'],
-        ], { name: bot.name, type: 'botx' },
-        systems.map(system => ({ name: system.name, type: 'system', edge: 'send' })), handler),
+        ], relationshipGraph({ name: bot.name, type: 'botx' }, {
+          left: systems.map(system => ({ name: system.name, type: 'system', edge: 'send' })),
+          right: handler,
+        })),
         checkResult,
         deliveryLog(`/api/v1/admin/botx/${bot.bot_id}/logs`),
       );
@@ -272,6 +275,19 @@
     history.disabled = !groups.checked;
   }
 
+  function botSystemLink(bot, system, template, agent) {
+    const commands = system.slug ? template?.commands.filter(command =>
+      command.external_system === system.slug && command.protocol === system.protocol
+    ) || [] : [];
+    const delegates = agent && (agent.a2a_target_ids === null
+      ? system.protocol !== 'rest' && (agent.external_system_id ?? bot.external_system_id) === system.id
+      : system.a2a_agents.some(target => agent.a2a_target_ids?.includes(target.id)));
+    const usesLinkedSystem = bot.template_id !== 'agent' && bot.external_system_id === system.id;
+    if (!commands.length && !delegates && !usesLinkedSystem) return null;
+    const edge = delegates || system.protocol === 'a2a' ? 'a2a' : 'rest';
+    return { edge, commands: edge === 'rest' ? commands.map(command => command.name) : [] };
+  }
+
   function renderInternalBots() {
     const list = document.getElementById('internal-bots-list');
     const expanded = new Set([...grantViews].filter(([, view]) => view.details.open).map(([id]) => id));
@@ -280,11 +296,14 @@
     if (!internalBots.length) list.append(makeEmpty('Нет внутренних ботов', 'Создайте бота и выберите для него подключение BotX.'));
     for (const handler of internalBots) {
       const connection = bots.find(bot => bot.bot_id === handler.botx_id);
-      const system = integrations.find(item => item.id === handler.external_system_id);
       const card = document.createElement('article');
       card.className = 'template-card record-card';
       const template = templates.find(item => item.id === handler.template_id);
       const brain = agents.find(agent => agent.id === handler.agent_id) || null;
+      const systems = integrations.flatMap(item => {
+        const link = botSystemLink(handler, item, template, brain);
+        return link ? [{ name: item.name, type: 'system', ...link }] : [];
+      });
       const grant = integrationButton('Выдать доступ');
       grant.setAttribute('aria-haspopup', 'dialog');
       grant.disabled = !connection;
@@ -300,17 +319,25 @@
           ['LLM агента', brain ? (brain.llm_name || 'По умолчанию (настройки шлюза)') : '—'],
           ['Групповые чаты', handler.groups_enabled ? 'Включены' : 'Выключены'],
           ['История групп', handler.groups_enabled && handler.group_history_enabled ? 'Сохраняется' : 'Не сохраняется'],
-          ['Внешняя система', system?.name || 'Не выбрана'],
-        ], { name: handler.name, type: 'bot' },
-        connection ? [{ name: connection.name, type: 'botx', edge: 'exchange' }] : [],
-        system ? [{ name: system.name, type: 'system', edge: 'request' }] : [],
-        brain ? [{ name: brain.name, type: 'agent', edge: 'brain' }] : []),
+          ['Внешние системы', systems.map(item => item.name).join(', ') || 'Не настроены'],
+        ], relationshipGraph({ name: handler.name, type: 'bot' }, {
+          left: connection ? [{ name: connection.name, type: 'botx', edge: 'exchange' }] : [],
+          right: systems,
+          above: brain ? [{ name: brain.name, type: 'agent' }] : [],
+        })),
       );
       if (template?.commands.length) {
         const commandList = document.createElement('ul');
         commandList.className = 'command-list';
         for (const command of template.commands) {
-          commandList.append(integrationText('li', `${command.name} · ${command.description}`));
+          const row = document.createElement('li');
+          row.append(integrationText('strong', command.name));
+          if (command.description) row.append(integrationText('span', command.description));
+          if (command.external_system) {
+            row.append(integrationText('span',
+              `${command.external_system} (${protocolLabels[command.protocol]}) · ${commandConnectionStatus(command)}`));
+          }
+          commandList.append(row);
         }
         card.append(recordDetails('Команды', commandList));
       }
@@ -323,6 +350,25 @@
       list.append(card);
     }
     renderGrants();
+  }
+
+  function commandConnectionStatus(command) {
+    const system = integrations.find(item => item.slug === command.external_system);
+    if (!system) return 'Система не добавлена';
+    if (system.protocol !== command.protocol) return 'Выбран другой тип запросов';
+    if (!system.outbound_url) return 'Укажите адрес API';
+    if (command.protocol === 'a2a' && system.outbound_auth_type !== 'bearer') return 'Укажите авторизацию Bearer';
+    if (system.outbound_auth_type !== 'none' && !system.outbound_token_set) return 'Укажите токен';
+    return 'Подключение настроено';
+  }
+
+  function renderTemplateSystems(select) {
+    const hint = document.getElementById('bot-template-systems');
+    const template = templates.find(item => item.id === select.value);
+    const systems = new Set(template?.commands.filter(command => command.external_system)
+      .map(command => `${command.external_system} (${protocolLabels[command.protocol]})`));
+    hint.hidden = !systems.size;
+    hint.textContent = systems.size ? `Системы для команд: ${[...systems].join(', ')}.` : '';
   }
 
   function updateIdentityFields() {
@@ -405,7 +451,7 @@
     return details;
   }
 
-  function recordBody(attributes, center, left, right, above = []) {
+  function recordBody(attributes, graph) {
     const body = integrationText('div', '', 'record-body');
     const list = integrationText('dl', '', 'record-attributes');
     for (const [label, value] of attributes) {
@@ -414,16 +460,16 @@
       description.append(value);
       list.append(term, description);
     }
-    body.append(list, relationshipGraph(center, left, right, above));
+    body.append(list);
+    if (graph) body.append(graph);
     return body;
   }
 
   const graphTypes = {
-    botx: 'BotX', bot: 'Внутренний бот', system: 'Внешняя система', agent: 'Агент', llm: 'LLM', a2a: 'Внешний агент A2A',
+    botx: 'BotX', bot: 'Внутренний бот', system: 'Внешняя система', agent: 'AI', a2a: 'Внешний агент A2A',
   };
   const graphRelations = {
-    exchange: 'Входящие и ответы', send: 'Уведомления в BotX', request: 'Запросы бота к API',
-    delegate: 'Делегирование A2A', brain: 'Мозг бота', inference: 'Запросы к модели',
+    exchange: 'Сообщения', send: 'Уведомления', rest: 'Запросы REST', a2a: 'Поручения A2A',
   };
 
   function svgElement(tag, attributes = {}) {
@@ -432,21 +478,29 @@
     return element;
   }
 
-  function relationshipGraph(center, left = [], right = [], above = []) {
+  function relationshipGraph(center, { left = [], right = [], above = [] } = {}) {
     const panel = integrationText('figure', '', 'relationship-graph');
     const nodeWidth = 126;
     const nodeHeight = 52;
-    const spacing = 63;
-    const gap = 40;
-    const padding = 7;
-    const columns = 1 + Number(left.length > 0) + Number(right.length > 0);
-    const width = columns * nodeWidth + (columns - 1) * gap + padding * 2;
-    // Nodes above the root (the bot's brain) push the root down by one slot each.
-    const raised = above.length * spacing;
-    const height = padding * 2 + nodeHeight + (Math.max(1, left.length, right.length) - 1) * spacing + raised;
+    const spacing = 70;
+    const padding = 8;
+    const topGap = 24;
+    const topColumns = Math.min(above.length, 3);
+    const topSpacing = 12;
+    const topWidth = topColumns * nodeWidth + Math.max(0, topColumns - 1) * topSpacing;
+    const topHeight = above.length ? Math.ceil(above.length / topColumns) * spacing - (spacing - nodeHeight) : 0;
+    const sideGap = side => side.some(item => item.commands?.length) ? 143 : 40;
+    const leftGap = sideGap(left);
+    const rightGap = sideGap(right);
+    const topOverhang = Math.max(0, (topWidth - nodeWidth) / 2);
+    const leftWidth = Math.max(topOverhang, left.length ? nodeWidth + leftGap : 0);
+    const rightWidth = Math.max(topOverhang, right.length ? nodeWidth + rightGap : 0);
+    const sideHeight = nodeHeight + (Math.max(1, left.length, right.length) - 1) * spacing;
+    const raised = topHeight ? topHeight + topGap : 0;
+    const width = padding * 2 + leftWidth + nodeWidth + rightWidth;
+    const height = padding * 2 + sideHeight + raised;
     const root = {
-      ...center, x: padding + (left.length ? nodeWidth + gap : 0),
-      y: Math.min((height - raised) / 2, 110) + raised,
+      ...center, x: padding + leftWidth, y: padding + raised + sideHeight / 2,
     };
     const descriptions = [];
     const relationTypes = new Set();
@@ -484,62 +538,97 @@
       nodes.append(group);
     }
 
-    function addConnection(source, target, relation) {
+    function arrow(x, y, dx, dy) {
+      const backX = x - 6 * dx;
+      const backY = y - 6 * dy;
+      return `M ${backX + 4 * dy} ${backY - 4 * dx} L ${x} ${y} L ${backX - 4 * dy} ${backY + 4 * dx}`;
+    }
+
+    function addConnection(source, target, relation, commands = []) {
       const vertical = source.x === target.x;
-      const x1 = source.x + nodeWidth + 2;
-      const x2 = target.x - 2;
+      const dx = vertical ? 0 : Math.sign(target.x - source.x);
+      const dy = vertical ? Math.sign(target.y - source.y) : 0;
+      const x1 = source.x + nodeWidth / 2 + dx * (nodeWidth / 2 + 2);
+      const x2 = target.x + nodeWidth / 2 - dx * (nodeWidth / 2 + 2);
       const mid = (x1 + x2) / 2;
-      const y1 = vertical ? source.y + nodeHeight / 2 + 2 : source.y;
-      const y2 = vertical ? target.y - nodeHeight / 2 - 2 : target.y;
+      const y1 = source.y + dy * (nodeHeight / 2 + 2);
+      const y2 = target.y - dy * (nodeHeight / 2 + 2);
       const path = vertical
-        ? `M ${source.x + nodeWidth / 2} ${y1} L ${source.x + nodeWidth / 2} ${y2}`
+        ? `M ${x1} ${y1} L ${x2} ${y2}`
         : `M ${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2} ${y2}`;
-      const arrows = vertical
-        ? `M ${source.x + nodeWidth / 2 - 4} ${y2 - 6} L ${source.x + nodeWidth / 2} ${y2} L ${source.x + nodeWidth / 2 + 4} ${y2 - 6}`
-        : `M ${x2 - 6} ${y2 - 4} L ${x2} ${y2} L ${x2 - 6} ${y2 + 4}`
-          + (relation === 'exchange' ? ` M ${x1 + 6} ${y1 - 4} L ${x1} ${y1} L ${x1 + 6} ${y1 + 4}` : '');
+      const both = relation === 'exchange' || relation === 'brain';
       const group = svgElement('g', { class: `graph-edge graph-edge-${relation}` });
-      group.append(svgElement('path', { d: path }), svgElement('path', { d: arrows }));
+      group.append(svgElement('path', { d: path }), svgElement('path', { d: arrow(x2, y2, dx, dy) }));
+      if (both) group.append(svgElement('path', { d: arrow(x1, y1, -dx, -dy) }));
+      if (commands.length) {
+        const labelWidth = Math.abs(x2 - x1) - 10;
+        const label = svgElement('foreignObject', { x: mid - labelWidth / 2, y: (y1 + y2) / 2 - 22, width: labelWidth, height: 18 });
+        const names = commands.join(', ');
+        const text = integrationText('div', names, 'graph-edge-label');
+        text.title = names;
+        label.append(text);
+        group.append(label);
+      }
       edges.append(group);
-      relationTypes.add(relation);
-      const direction = relation === 'exchange' ? '↔' : '→';
-      descriptions.push(`${source.name} ${direction} ${target.name}: ${graphRelations[relation]}`);
+      const type = graphRelations[relation];
+      if (type) relationTypes.add(relation);
+      descriptions.push(`${source.name} ${both ? '↔' : '→'} ${target.name}${type ? ' · ' + type : ''}${commands.length ? ' · ' + commands.join(', ') : ''}`);
     }
 
     for (const [isLeft, side] of [[true, left], [false, right]]) {
-      const top = side.length > 1 ? (height - raised - (side.length - 1) * spacing) / 2 : root.y;
+      const top = root.y - (side.length - 1) * spacing / 2;
       side.forEach((item, index) => {
-        const node = { ...item, x: isLeft ? padding : root.x + nodeWidth + gap, y: top + index * spacing };
+        const x = isLeft ? root.x - nodeWidth - leftGap : root.x + nodeWidth + rightGap;
+        const node = { ...item, x, y: top + index * spacing };
         addNode(node);
-        addConnection(isLeft ? node : root, isLeft ? root : node, item.edge);
+        addConnection(isLeft ? node : root, isLeft ? root : node, item.edge, item.commands);
       });
     }
-    above.forEach((item, index) => {
-      const node = { ...item, x: root.x, y: root.y - (above.length - index) * spacing };
-      addNode(node);
-      addConnection(node, root, item.edge);
-    });
+    if (above[0]?.type === 'agent') {
+      const agent = { ...above[0], x: root.x, y: padding + nodeHeight / 2 };
+      addNode(agent);
+      addConnection(agent, root, 'brain');
+    } else if (above.length) {
+      const centerX = root.x + nodeWidth / 2;
+      above.forEach((item, index) => {
+        const col = index % topColumns;
+        const row = Math.floor(index / topColumns);
+        const rowLength = Math.min(topColumns, above.length - row * topColumns);
+        const rowWidth = rowLength * nodeWidth + (rowLength - 1) * topSpacing;
+        addNode({
+          ...item, x: centerX - rowWidth / 2 + col * (nodeWidth + topSpacing),
+          y: padding + nodeHeight / 2 + row * spacing,
+        });
+      });
+      const groupBottom = padding + topHeight + 4;
+      const groupHalfWidth = (topWidth - nodeWidth) / 2;
+      edges.append(svgElement('path', {
+        class: 'graph-edge graph-edge-membership',
+        d: `M ${centerX - groupHalfWidth} ${groupBottom} H ${centerX + groupHalfWidth} M ${centerX} ${groupBottom} V ${root.y - nodeHeight / 2 - 2}`,
+      }));
+      descriptions.push(`Агенты A2A системы «${root.name}» · ${above.map(item => item.name).join(', ')}`);
+    }
     addNode(root, true);
 
     svg.setAttribute('aria-label', descriptions.length
       ? descriptions.join('. ')
       : `${center.name}, ${graphTypes[center.type]}. Нет прямых связей.`);
     const scroller = integrationText('div', '', 'graph-scroll');
-    if (columns === 3) scroller.classList.add('graph-scroll-wide');
-    if (columns === 2) scroller.classList.add('graph-scroll-pair');
     scroller.append(svg);
-    if (columns > 1 || height > 265) {
+    if (width > 175) svg.style.minWidth = `${Math.ceil(width * 0.85)}px`;
+    if (width > 175 || height > 265) {
       scroller.setAttribute('role', 'region');
       scroller.tabIndex = 0;
       scroller.setAttribute('aria-label', 'Схема связей с прокруткой');
     }
     panel.append(scroller);
-    const legend = integrationText('figcaption', '', 'graph-legend');
-    for (const relation of relationTypes) {
-      legend.append(integrationText('span', graphRelations[relation], `graph-key graph-key-${relation}`));
+    if (relationTypes.size) {
+      const legend = integrationText('figcaption', '', 'graph-legend');
+      for (const relation of relationTypes) {
+        legend.append(integrationText('span', graphRelations[relation], `graph-key graph-key-${relation}`));
+      }
+      panel.append(legend);
     }
-    if (!relationTypes.size) legend.textContent = 'Нет прямых связей';
-    panel.append(legend);
     return panel;
   }
 
@@ -649,27 +738,38 @@
     credentials.id = `system-tokens-${integration.id}`;
     credentials.open = Boolean(document.getElementById(credentials.id)?.open);
     const connections = integration.routes.map(route => ({ name: route.bot_name, type: 'botx', edge: 'send' }));
-    const clients = internalBots.filter(bot => bot.external_system_id === integration.id);
+    const clients = internalBots.flatMap(bot => {
+      const template = templates.find(item => item.id === bot.template_id);
+      const agent = agents.find(item => item.id === bot.agent_id);
+      const link = botSystemLink(bot, integration, template, agent);
+      return link ? [{ name: bot.name, type: 'bot', ...link }] : [];
+    });
     const { button: check, notice: checkResult } = connectionCheck(
       integration.name, `${integrationsUrl}/${integration.id}/check`, 'Проверяем TCP-подключение…',
       result => `TCP-порт ${result.port} доступен.`, Boolean(integration.outbound_url),
     );
     const removeSystem = integrationButton('Удалить', 'remove-button');
     removeSystem.addEventListener('click', () => deleteRecord(removeSystem, `Удалить внешнюю систему «${integration.name}»? Связи и API-ключи будут удалены.`, `${integrationsUrl}/${integration.id}`));
-    const access = integrationButton('+Токен доступа');
-    access.addEventListener('click', () => openIntegrationAccess(integration));
     card.append(
-      recordHeading('integrations', integration, access, check, removeSystem),
+      recordHeading('integrations', integration, check, removeSystem),
       recordBody([
         ['Назначение', integrationText('span', integration.description, 'record-description')],
         ['Маршруты уведомлений BotX', String(connections.length)],
+        ['Слаг', integration.slug || 'Не задан'],
+        ['Тип запросов', protocolLabels[integration.protocol] || 'Прежнее подключение'],
         ['Адрес API', integration.outbound_url || 'Не указан'],
         ['Авторизация запросов бота', outboundAuthLabels[integration.outbound_auth_type]],
-      ], { name: integration.name, type: 'system' },
-      clients.map(bot => ({ name: bot.name, type: 'bot', edge: 'request' })), connections),
+      ], relationshipGraph({ name: integration.name, type: 'system' }, {
+        left: clients,
+        right: connections,
+        above: integration.a2a_agents.map(target => ({ name: target.name, type: 'a2a' })),
+      })),
       checkResult,
-      renderExternalA2ATargets(integration), credentials, deliveryLog(`${integrationsUrl}/${integration.id}/logs`),
+      credentials, deliveryLog(`${integrationsUrl}/${integration.id}/logs`),
     );
+    if (integration.protocol === 'a2a' || integration.a2a_agents.length) {
+      card.insertBefore(renderExternalA2ATargets(integration), credentials);
+    }
     return card;
   }
 
@@ -679,7 +779,11 @@
     add.setAttribute('aria-haspopup', 'dialog');
     add.addEventListener('click', () => openA2ATargetDialog(integration));
     const targets = integration.a2a_agents;
-    if (!targets.length) list.append(integrationText('p', 'Внешних агентов пока нет.', 'muted'));
+    if (!targets.length) {
+      list.append(integrationText('p', integration.outbound_url
+        ? 'Добавьте описание возможностей агента.' : 'Укажите адрес и Bearer-токен в настройках системы.', 'muted'));
+      if (integration.outbound_url) list.append(add);
+    }
     for (const target of targets) {
       const row = integrationText('div', '', 'data-row');
       const main = integrationText('div', '', 'data-main');
@@ -687,7 +791,7 @@
       main.append(
         integrationText('strong', target.name),
         integrationText('p', target.description, 'delivery-text'),
-        integrationText('small', target.endpoint),
+        integrationText('small', target.endpoint || integration.outbound_url),
         integrationText('small', users.length ? `Доступен агентам: ${users.map(agent => agent.name).join(', ')}` : 'Доступ пока не выдан'),
       );
       const edit = integrationButton('Изменить');
@@ -699,7 +803,7 @@
       row.append(main, edit, remove);
       list.append(row);
     }
-    const details = recordDetails(`Внешние агенты A2A · ${targets.length}`, list, add);
+    const details = recordDetails(`Внешние агенты A2A · ${targets.length}`, list);
     details.id = `system-a2a-${integration.id}`;
     details.open = Boolean(document.getElementById(details.id)?.open);
     return details;
@@ -830,6 +934,7 @@
       read: internalSettings,
       fill(form, record) {
         fillTemplates(form.elements.template_id, record?.template_id);
+        renderTemplateSystems(form.elements.template_id);
         const connection = form.elements.botx_id;
         const available = bots.filter(bot => !bot.internal_bot_id || bot.internal_bot_id === record?.id);
         connection.replaceChildren(new Option(available.length ? 'Выберите BotX' : 'Нет свободных подключений BotX', ''));
@@ -856,6 +961,14 @@
       fill(form, record) {
         form.elements.description.value = record?.description || '';
         form.elements.outbound_url.value = record?.outbound_url || '';
+        form.elements.slug.value = record?.slug || '';
+        form.elements.slug.readOnly = Boolean(record?.slug);
+        const protocol = form.elements.protocol;
+        protocol.options[0].disabled = !record || Boolean(record.protocol);
+        protocol.value = record ? record.protocol || '' : 'rest';
+        form.elements.outbound_auth_type.value = record?.outbound_auth_type || 'none';
+        form.dataset.savedAuthType = record?.outbound_token_set ? record.outbound_auth_type : '';
+        updateIntegrationConnectionFields(form);
         integrationRoutes.replaceChildren();
         for (const route of record?.routes || []) addRouteFields(route);
         updateAddRouteButton();
@@ -1052,13 +1165,9 @@
             : targets.map(target => target.name).join(', ') || 'Не выбраны'],
           ['Ревизия промпта', String(agent.prompt_revision)],
           ['Изменён', `${formatDate(agent.updated_at)} · ${agent.updated_by || '—'}`],
-        ], { name: agent.name, type: 'agent' },
-        internal ? [{ name: internal.name, type: 'bot', edge: 'brain' }] : [],
-        [
-          ...(agent.llm_id ? [{ name: agent.llm_name, type: 'llm', edge: 'inference' }] : []),
-          ...(legacy ? [{ name: system.name, type: 'system', edge: 'delegate' }] : []),
-          ...targets.map(target => ({ name: target.name, type: 'a2a', edge: 'delegate' })),
-        ]),
+        ], internal ? relationshipGraph({ name: internal.name, type: 'bot' }, {
+          above: [{ name: agent.name, type: 'agent' }],
+        }) : null),
         agentJournal(agent),
       );
       agentsList.append(card);
@@ -1096,8 +1205,7 @@
           ['Модель', llm.model],
           ['Токен', key],
           ['Используют агентов', String(llm.agents.length)],
-        ], { name: llm.name, type: 'llm' },
-        llm.agents.map(agent => ({ name: agent.name, type: 'agent', edge: 'inference' })), []),
+        ]),
         checkResult,
       );
       llmsList.append(card);
@@ -1429,7 +1537,6 @@
     return { message: record ? 'Изменения сохранены.' : 'LLM-подключение добавлено.', focusId: llmFocusId };
   }, loadTopology);
 
-  const integrationAccessDialog = document.getElementById('integration-access-dialog');
   const a2aTargetDialog = document.getElementById('a2a-target-dialog');
   let a2aTargetContext;
   function openA2ATargetDialog(integration, target = null) {
@@ -1438,8 +1545,13 @@
     form.reset();
     form.querySelector('.create-error').hidden = true;
     for (const field of ['name', 'description', 'endpoint']) form.elements[field].value = target?.[field] || '';
-    form.elements.token.required = !target;
-    document.getElementById('a2a-target-token-help').hidden = !target;
+    const hasOwnConnection = Boolean(target?.endpoint);
+    for (const field of ['endpoint', 'token']) {
+      document.getElementById(`a2a-target-${field}-field`).hidden = !hasOwnConnection;
+      form.elements[field].disabled = !hasOwnConnection;
+    }
+    form.elements.endpoint.required = hasOwnConnection;
+    document.getElementById('a2a-target-token-help').hidden = !hasOwnConnection;
     document.getElementById('a2a-target-heading').textContent = target ? 'Редактирование агента A2A' : 'Новый внешний агент A2A';
     document.getElementById('a2a-target-system').textContent = integration.name;
     a2aTargetDialog.showModal();
@@ -1454,32 +1566,32 @@
     });
     return { message: target ? 'Изменения сохранены.' : 'Внешний агент A2A добавлен.' };
   }, loadTopology);
-  let accessIntegration;
-  function openIntegrationAccess(integration) {
-    accessIntegration = integration;
-    const form = integrationAccessDialog.querySelector('form');
-    form.elements.outbound_auth_type.value = integration.outbound_auth_type || 'none';
-    form.elements.outbound_token.value = '';
-    updateAccessTokenField(form);
-    document.getElementById('integration-access-heading').textContent = `Токен доступа · ${integration.name}`;
-    integrationAccessDialog.showModal();
-  }
-  const integrationAccessForm = integrationAccessDialog.querySelector('form');
-  function updateAccessTokenField(form) {
-    const needsToken = form.elements.outbound_auth_type.value !== 'none';
-    form.elements.outbound_token.required = needsToken;
+  function updateIntegrationConnectionFields(form) {
+    const protocol = form.elements.protocol.value;
+    const isA2A = protocol === 'a2a';
+    const auth = form.elements.outbound_auth_type;
+    for (const option of auth.options) option.disabled = isA2A && option.value !== 'bearer';
+    if (isA2A) auth.value = 'bearer';
+    form.elements.slug.disabled = !protocol;
+    form.elements.slug.required = Boolean(protocol);
+    form.elements.outbound_url.required = isA2A;
+    document.getElementById('integration-url-label').textContent = isA2A
+      ? 'Адрес приёма поручений A2A' : (protocol === 'rest' ? 'Базовый адрес API' : 'Адрес API');
+    const needsToken = auth.value !== 'none';
+    const canKeepToken = auth.value === form.dataset.savedAuthType;
+    form.elements.outbound_token.required = needsToken && !canKeepToken;
     form.elements.outbound_token.disabled = !needsToken;
+    document.getElementById('integration-outbound-token-field').hidden = !needsToken;
+    document.getElementById('integration-outbound-token-help').hidden = !canKeepToken;
   }
-  integrationAccessForm.elements.outbound_auth_type.addEventListener('change', () => updateAccessTokenField(integrationAccessForm));
-  bindFormDialog(integrationAccessDialog, async form => {
-    const data = Object.fromEntries(new FormData(form));
-    await api(`${integrationsUrl}/${accessIntegration.id}/access-token`, { method: 'PATCH', body: JSON.stringify(data) });
-    return { message: 'Токен доступа сохранён.' };
-  }, loadTopology);
 
   const internalForm = document.getElementById('internal-bot-form');
   internalForm.elements.groups_enabled.addEventListener('change', () => setGroupHistoryState(internalForm));
+  internalForm.elements.template_id.addEventListener('change', event => renderTemplateSystems(event.target));
   const integrationForm = document.getElementById('integration-form');
+  for (const field of ['protocol', 'outbound_auth_type']) {
+    integrationForm.elements[field].addEventListener('change', () => updateIntegrationConnectionFields(integrationForm));
+  }
   for (const section of ['botx', 'bots', 'integrations']) recordEditors[section] = bindRecordDialog(section);
   recordEditors.ai = openAgentDialog;
   recordEditors.llm = openLLMDialog;
@@ -1540,10 +1652,15 @@
       routes.push({ bot_id: botId });
     }
     const fields = new FormData(form);
+    const token = fields.get('outbound_token');
     return {
       name: (fields.get('name') || '').trim(),
       description: fields.get('description'),
+      slug: fields.get('slug') || null,
+      protocol: fields.get('protocol') || null,
       outbound_url: (fields.get('outbound_url') || '').trim() || null,
+      outbound_auth_type: fields.get('outbound_auth_type'),
+      ...(token ? { outbound_token: token } : {}),
       routes,
     };
   }

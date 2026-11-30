@@ -1141,6 +1141,50 @@ async def test_agent_routes_to_one_of_its_configured_external_agents(world):
         assert (newest["text"], newest["status"]) == ("Отправь ещё раз.", "failed")
 
 
+async def test_a2a_agent_uses_external_system_address_and_rotated_token(world):
+    systems_url = "/api/v1/admin/notification-integrations"
+    system_url = f"{systems_url}/{world.system_id}"
+    target_url = f"{system_url}/a2a-agents"
+    agent_url = f"/api/v1/admin/agents/{world.agent_id}"
+    path = "/knowledge/tasks"
+    setup = {
+        "name": "Исполнитель", "description": "Обрабатывает документы", "slug": "knowledge",
+        "protocol": "a2a", "outbound_url": f"https://portal.test{path}",
+        "outbound_auth_type": "bearer", "outbound_token": "first-token",
+    }
+    async with admin_client() as admin:
+        (await admin.put(system_url, json=setup)).raise_for_status()
+        target = (await admin.post(target_url, json={
+            "name": "Знания", "description": "Отвечает по базе документов",
+        })).raise_for_status().json()
+        assert target["endpoint"] is None
+        assert (await admin.post(target_url, json={"name": "Второй", "description": "Дубликат"})).status_code == 409
+        assert "first-token" not in (await admin.get(systems_url)).text
+        (await admin.put(agent_url, json={
+            "name": "Помощник", "internal_bot_id": str(world.internal.id), "a2a_target_ids": [target["id"]],
+        })).raise_for_status()
+
+        llm = ScriptedLLM({"task": {"text": "Проверь документ", "target": target["id"]}})
+        assert await message(world, world.chat_a, "Проверь документ.")
+        assert await agents.process_next_event(world.sessions, llm)
+
+        world.portal.routes[path] = "rotated-token"
+        (await admin.patch(f"{system_url}/access-token", json={
+            "outbound_auth_type": "bearer", "outbound_token": "rotated-token",
+        })).raise_for_status()
+        await deliver_all(world, world.botx)
+        assert world.portal.received_paths == [path]
+
+        new_path = "/knowledge/new/tasks"
+        world.portal.routes[new_path] = "rotated-token"
+        moved = {key: value for key, value in setup.items() if key != "outbound_token"}
+        (await admin.put(system_url, json=moved | {"outbound_url": f"https://portal.test{new_path}"})).raise_for_status()
+        assert await message(world, world.chat_b, "Проверь следующий документ.")
+        llm = ScriptedLLM({"task": {"text": "Проверь следующий документ", "target": target["id"]}})
+        await process(world, llm, world.botx)
+        assert world.portal.received_paths == [path, new_path]
+
+
 async def test_admin_agent_prompt_requires_matching_revision_and_keeps_history(world):
     async with admin_client() as admin:
         assert (await admin.get("/api/v1/admin/agents", headers={"X-Admin-Token": "wrong"})).status_code == 401

@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
 from gateway import integrations, main, templates
+from gateway.connectors import RestConnector
 from gateway.models import (
     Base,
     Bot,
@@ -236,3 +237,87 @@ async def test_connection_check_uses_saved_host_and_port(gateway_client, monkeyp
     assert response.status_code == 502 and "8080" in response.json()["detail"]
     connect.side_effect = TimeoutError
     assert (await client.post(check_url)).status_code == 504
+
+
+async def test_inherited_rest_command_resolves_its_slug_on_every_dispatch(gateway_client, monkeypatch):
+    client, sessions = gateway_client
+    systems_url = "/api/v1/admin/notification-integrations"
+    payload = {"name": "Status", "description": "Status API", "slug": "status-api", "protocol": "rest"}
+    requests = []
+
+    def external_api(request):
+        requests.append(request)
+        return httpx.Response(200, json={"status": "ok"})
+
+    def external_client(**kwargs):
+        return httpx.AsyncClient(**kwargs, transport=httpx.MockTransport(external_api))
+
+    monkeypatch.setattr(integrations, "httpx", SimpleNamespace(URL=httpx.URL, AsyncClient=external_client))
+    monkeypatch.setattr(templates, "TEMPLATE_REGISTRY", templates.TEMPLATE_REGISTRY.copy())
+
+    class StatusConnector(RestConnector):
+        async def get_status(self):
+            response = await self.request("GET", "status/", params={"check": "detail"})
+            return response.json()["status"]
+
+    class StatusCommands(BaseBot):
+        @command("/status", "Check status", external_system="status-api")
+        async def status(self, request):
+            return await StatusConnector(request.require_external_system()).get_status()
+
+    @register_template("test-status-api", name="Status example")
+    class StatusBot(StatusCommands):
+        pass
+
+    bots_url = "/api/v1/admin/internal-bots"
+    created_bot = await client.post(bots_url, json={"name": "Status", "template_id": "test-status-api"})
+    bot_id = UUID(created_bot.raise_for_status().json()["id"])
+    catalog = (await client.get("/api/v1/admin/bot-templates")).raise_for_status().json()
+    template = next(item for item in catalog if item["id"] == "test-status-api")
+    assert template["commands"] == [{
+        "name": "/status", "description": "Check status", "external_system": "status-api", "protocol": "rest",
+    }]
+    async with sessions() as session:
+        bot = await session.get(InternalBot, bot_id)
+
+    async def dispatch():
+        return await main.dispatch_queued_message(
+            bot, uuid4(), uuid4(), {"sender_id": "user", "message_id": "1", "text": "/STATUS args"},
+        )
+
+    assert "не настроена" in await dispatch()
+    created = await client.post(systems_url, json=payload)
+    system_url = f"{systems_url}/{created.raise_for_status().json()['id']}"
+    assert "не настроена" in await dispatch()
+    assert not requests
+    assert (await client.post(systems_url, json=payload)).status_code == 409
+
+    a2a = payload | {"protocol": "a2a", "outbound_url": "https://status.example.org/tasks"}
+    assert (await client.put(system_url, json=a2a)).status_code == 422
+    a2a |= {"outbound_auth_type": "bearer", "outbound_token": "a2a-secret"}
+    assert (await client.put(system_url, json=a2a)).status_code == 200
+    assert "не настроена" in await dispatch()
+
+    first = payload | {
+        "outbound_url": "https://status.example.org/api/v1?format=json",
+        "outbound_auth_type": "bearer", "outbound_token": "first-secret",
+    }
+    assert (await client.put(system_url, json=first)).status_code == 200
+    assert await dispatch() == "ok"
+    assert str(requests[-1].url) == "https://status.example.org/api/v1/status/?format=json&check=detail"
+    assert requests[-1].headers["Authorization"] == "Bearer first-secret"
+
+    second = first | {"outbound_url": "https://new.example.org/api", "outbound_token": "rotated-secret"}
+    assert (await client.put(system_url, json=second | {"slug": "renamed"})).status_code == 409
+    assert (await client.put(system_url, json=second)).status_code == 200
+    assert await dispatch() == "ok"
+    assert str(requests[-1].url) == "https://new.example.org/api/status/?check=detail"
+    assert requests[-1].headers["Authorization"] == "Bearer rotated-secret"
+    assert "rotated-secret" not in (await client.get(systems_url)).text
+
+
+@pytest.mark.parametrize("path", ["https://another.example.org/status", "//another.example.org", "../status", "%2e%2e/status"])
+async def test_rest_connector_rejects_paths_outside_the_configured_api(path):
+    connector = RestConnector(integrations.ExternalSystem(1, "REST", "https://server.test/api", "none", None))
+    with pytest.raises(ValueError, match="relative REST path"):
+        await connector.request("GET", path)

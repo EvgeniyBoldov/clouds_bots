@@ -78,24 +78,21 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .route-fields .remove-button { margin-bottom: 5px; }
 #token-dialog-message:not(.error) { color: var(--muted); }
 .record-card { min-width: 0; container-type: inline-size; }
-.record-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr); align-items: center; gap: 20px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.record-body { display: grid; align-items: center; gap: 20px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.record-body:has(.relationship-graph) { grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr); }
 .record-attributes { display: grid; grid-template-columns: minmax(5.5rem, .9fr) minmax(0, 1.4fr); gap: 10px 12px; margin: 0; align-items: start; font-size: 12px; line-height: 1.5; }
 .record-attributes dt { color: var(--muted); }
 .record-attributes dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
 .record-attributes .status-tag { display: inline-block; padding: 2px 8px; }
 .record-description { white-space: pre-wrap; }
-.relationship-graph { --edge-exchange: #3266c8; --edge-send: #248355; min-width: 0; margin: 0; padding: 7px 9px; border: 1px solid #edf0f5; border-radius: 8px; background: #fafbfe; }
+.relationship-graph { min-width: 0; margin: 0; padding: 7px 9px; border: 1px solid #edf0f5; border-radius: 8px; background: #fafbfe; }
 .graph-scroll { max-height: 265px; overflow: auto; }
 .graph-scroll svg { display: block; max-width: 100%; height: auto; margin-inline: auto; }
-.graph-scroll-wide svg { min-width: 345px; }
-.graph-scroll-pair svg { min-width: 245px; }
 .graph-node-botx { --node-fill: #f0eaff; --node-stroke: #9778d1; --node-ink: #50358e; }
 .graph-node-bot { --node-fill: #eaf3ff; --node-stroke: #7499df; --node-ink: #234d95; }
 .graph-node-system { --node-fill: #e5f5ed; --node-stroke: #62a883; --node-ink: #216243; }
 .graph-node-a2a { --node-fill: #e5f5ed; --node-stroke: #62a883; --node-ink: #216243; }
 .graph-node-agent { --node-fill: #fff1e0; --node-stroke: #d79a4a; --node-ink: #7a4b12; }
-.graph-node-llm { --node-fill: #f3eefc; --node-stroke: #9b7cc9; --node-ink: #4f3580; }
-.graph-node-agent rect { stroke-dasharray: none; }
 .graph-brain { font-size: 16px; }
 .graph-node-label-brain { align-content: end; padding-bottom: 7px; }
 .graph-node rect { fill: var(--node-fill); stroke: var(--node-stroke); }
@@ -104,22 +101,18 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .graph-node-label strong { overflow: hidden; font-size: 13px; line-height: 1.2; text-overflow: ellipsis; white-space: nowrap; }
 .graph-node-label small { font-size: 10px; line-height: 1.2; }
 .graph-edge { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-.graph-edge-exchange, .graph-key-exchange { color: var(--edge-exchange); }
-.graph-edge-send, .graph-key-send { color: var(--edge-send); }
-.graph-edge-request, .graph-key-request { color: var(--edge-exchange); }
-.graph-edge-delegate, .graph-key-delegate { color: #c2762c; }
-.graph-edge-brain, .graph-key-brain { color: #c2762c; }
-.graph-edge-inference, .graph-key-inference { color: #7d5bb5; }
+.graph-edge-exchange, .graph-key-exchange { color: #3266c8; }
+.graph-edge-send, .graph-key-send { color: #248355; }
+.graph-edge-rest, .graph-key-rest { color: #7653ac; }
+.graph-edge-a2a, .graph-key-a2a { color: #a95c13; }
+.graph-edge-brain { color: #778094; }
+.graph-edge-membership { color: #62a883; }
+.graph-edge-label { overflow: hidden; padding: 0 3px; border-radius: 4px; background: #fafbfe; font-size: 11px; font-weight: 600; line-height: 18px; text-align: center; text-overflow: ellipsis; white-space: nowrap; }
 .graph-legend { display: flex; justify-content: center; flex-wrap: wrap; gap: 8px 12px; padding-top: 3px; color: var(--muted); font-size: 11px; }
 .graph-key { display: inline-flex; align-items: center; gap: 4px; }
-.graph-key-exchange::before { content: '↔'; }
-.graph-key-send::before { content: '→'; }
-.graph-key-request::before { content: '→'; }
-.graph-key-delegate::before { content: '→'; }
-.graph-key-brain::before { content: '↓'; }
-.graph-key-inference::before { content: '→'; }
+.graph-key::before { width: 7px; height: 7px; border-radius: 50%; background: currentColor; content: ''; }
 @container (max-width: 560px) {
-  .record-body { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .record-body:has(.relationship-graph) { grid-template-columns: minmax(0, 1fr); gap: 12px; }
 }
 @container (max-width: 315px) {
   .card-heading { flex-wrap: wrap; }
