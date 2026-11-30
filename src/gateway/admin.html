@@ -91,7 +91,7 @@
             <section id="ai-section" class="section-stack" hidden aria-labelledby="ai-heading">
               <section class="panel" aria-labelledby="llms-heading">
                 <div class="panel-heading">
-                  <div><h2 id="llms-heading">LLM-подключения</h2><p>Модели, к которым обращаются агенты: OpenAI-совместимые endpoint и LiteLLM.</p></div>
+                  <div><h2 id="llms-heading">LLM-подключения</h2></div>
                   <div class="list-actions">
                     <span id="llms-badge" class="count-badge">0</span>
                     <button id="create-llm-button" class="button button-quiet" type="button" aria-haspopup="dialog" aria-controls="llm-dialog">+ LLM</button>
@@ -289,46 +289,27 @@
         </form>
       </dialog>
       <dialog id="llm-dialog" class="panel create-dialog" aria-labelledby="llm-dialog-heading">
-        <div class="panel-heading"><div><h2 id="llm-dialog-heading">Новое LLM-подключение</h2><p>OpenAI-совместимый <code>POST /chat/completions</code> или LiteLLM-прокси.</p></div></div>
+        <div class="panel-heading"><div><h2 id="llm-dialog-heading">Новое подключение LiteLLM</h2></div></div>
         <form id="llm-form" class="bot-form">
           <div class="form-field">
             <label class="field-label" for="llm-name">Название</label>
             <input id="llm-name" name="name" maxlength="200" placeholder="GPT-4o mini" required>
           </div>
-          <div class="form-field">
-            <label class="field-label" for="llm-connector">Тип</label>
-            <select id="llm-connector" name="connector" required>
-              <option value="openai_http">OpenAI-совместимый (Authorization: Bearer)</option>
-              <option value="litellm_http">LiteLLM (X-Litellm-Api-Key)</option>
-            </select>
-          </div>
           <div class="form-field form-field-wide">
             <label class="field-label" for="llm-base-url">Адрес API</label>
-            <input id="llm-base-url" name="base_url" type="url" maxlength="500" placeholder="https://api.openai.com/v1" autocomplete="url" required>
-            <p class="field-help">Укажите базовый адрес API, включая префикс вроде <code>/v1</code>, если он есть. Можно указать и полный путь <code>/chat/completions</code>.</p>
+            <input id="llm-base-url" name="base_url" type="url" maxlength="500" placeholder="https://litellm.example.org" autocomplete="url" required>
+            <p class="field-help">Базовый адрес из ML Portal или полный URL запроса <code>/chat/completions</code>.</p>
           </div>
           <div class="form-field">
             <label class="field-label" for="llm-model">Модель</label>
             <input id="llm-model" name="model" maxlength="255" placeholder="gpt-4o-mini" required>
             <p class="field-help">Имя, которое принимает провайдер в параметре <code>model</code>.</p>
           </div>
-          <div class="form-field">
-            <label class="field-label" for="llm-auth-header">Заголовок авторизации</label>
-            <input id="llm-auth-header" name="auth_header_name" maxlength="128" placeholder="По умолчанию для типа подключения">
-          </div>
-          <div class="form-field">
-            <label class="field-label" for="llm-auth-scheme">Формат ключа</label>
-            <select id="llm-auth-scheme" name="auth_scheme">
-              <option value="">Автоматически по заголовку</option>
-              <option value="raw">Ключ без префикса</option>
-              <option value="bearer">Bearer</option>
-            </select>
-          </div>
           <div class="form-field form-field-wide" id="llm-key-field">
-            <label class="field-label" for="llm-api-key">Токен</label>
+            <label class="field-label" for="llm-api-key">Ключ API</label>
             <input id="llm-api-key" name="api_key" type="password" maxlength="4096" autocomplete="new-password">
             <p class="field-help" id="llm-key-help">Ключ провайдера. Сохраняется на сервере и не показывается обратно.</p>
-            <label class="check-label"><input type="checkbox" name="clear_api_key"> Удалить сохранённый ключ</label>
+            <label id="llm-clear-key" class="check-label" hidden><input type="checkbox" name="clear_api_key"> Удалить сохранённый ключ</label>
           </div>
           <p class="create-error" role="alert" hidden></p>
           <div class="form-actions modal-actions">

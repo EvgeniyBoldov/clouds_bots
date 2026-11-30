@@ -1281,8 +1281,8 @@ _LLMS_URL = "/api/v1/admin/llms"
 
 class LLMRequest(BaseModel):
     name: str = Field(min_length=1, max_length=200)
-    # Connector kinds of the portal's model registry that drive chat completions.
-    connector: Literal["openai_http", "litellm_http"] = "openai_http"
+    # Existing API clients can still specify a connector and auth profile explicitly.
+    connector: Literal["openai_http", "litellm_http"] | None = None
     base_url: str = Field(min_length=1, max_length=500)
     model: str = Field(min_length=1, max_length=255)
     # Absent or empty on update keeps the stored key; clear_api_key removes it.
@@ -1345,7 +1345,8 @@ async def list_llms():
 async def create_llm(req: LLMRequest):
     async with Session.begin() as session:
         record = AgentLLM(
-            name=validate_llm_name(req), connector=req.connector, base_url=req.base_url, model=req.model,
+            name=validate_llm_name(req), connector=req.connector or "litellm_http",
+            base_url=req.base_url, model=req.model,
             api_key=(req.api_key or "").strip() or None,
             auth_header_name=req.auth_header_name, auth_scheme=req.auth_scheme,
         )
@@ -1362,9 +1363,9 @@ async def update_llm(llm_id: AgentPathId, req: LLMRequest):
         record = await session.get(AgentLLM, llm_id, with_for_update=True)
         if record is None:
             raise HTTPException(404, "LLM-подключение не найдено.")
-        record.name, record.connector, record.base_url, record.model = (
-            validate_llm_name(req), req.connector, req.base_url, req.model,
-        )
+        record.name, record.base_url, record.model = validate_llm_name(req), req.base_url, req.model
+        if req.connector is not None:
+            record.connector = req.connector
         if "auth_header_name" in req.model_fields_set:
             record.auth_header_name = req.auth_header_name
         if "auth_scheme" in req.model_fields_set:

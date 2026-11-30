@@ -24,7 +24,7 @@ class Settings(BaseSettings):
     kopatych_delivery_mode: Literal["push", "poll"] = "poll"
     # Agent (LLM + A2A). The connector id is shared with the legacy assignment integration.
     agent_llm_base_url: str = ""
-    agent_llm_connector: Literal["openai_http", "litellm_http"] = "openai_http"
+    agent_llm_connector: Literal["openai_http", "litellm_http"] = "litellm_http"
     agent_llm_api_key: SecretStr = SecretStr("")
     agent_llm_model: str = ""
     agent_llm_timeout: float = Field(default=60.0, gt=0)

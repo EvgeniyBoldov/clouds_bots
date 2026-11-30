@@ -1316,7 +1316,7 @@
           ['Тип', llm.connector_name || llm.connector],
           ['Адрес API', integrationText('span', llm.base_url, 'mono')],
           ['Модель', llm.model],
-          ['Токен', key],
+          ['Ключ API', key],
           ['Используют агентов', String(llm.agents.length)],
         ]),
         checkResult,
@@ -1591,7 +1591,7 @@
   }, loadTopology);
 
   // ---------------------------------------------------------------------------------------
-  // LLM connections (the portal's model connectors): address, type, token and model
+  // LLM connections
   // ---------------------------------------------------------------------------------------
 
   const llmForm = document.getElementById('llm-form');
@@ -1605,43 +1605,31 @@
     llmForm.reset();
     llmFormError.hidden = true;
     llmForm.elements.name.value = record?.name || '';
-    llmForm.elements.connector.value = record?.connector || 'openai_http';
     llmForm.elements.base_url.value = record?.base_url || '';
     llmForm.elements.model.value = record?.model || '';
-    llmForm.elements.auth_header_name.value = record?.auth_header_name || '';
-    llmForm.elements.auth_scheme.value = record?.auth_scheme || '';
-    llmForm.elements.api_key.value = '';
-    llmForm.elements.api_key.required = false;
     llmForm.elements.api_key.disabled = false;
-    llmForm.elements.api_key.placeholder = record?.has_key ? 'Сохранён — оставьте пустым, чтобы не менять' : 'sk-… (для локальных моделей можно оставить пустым)';
-    llmForm.elements.clear_api_key.checked = false;
+    llmForm.elements.api_key.placeholder = record?.has_key ? 'Ключ сохранён' : '';
     llmForm.elements.clear_api_key.disabled = !record?.has_key;
+    document.getElementById('llm-clear-key').hidden = !record?.has_key;
     document.getElementById('llm-key-help').textContent = record?.has_key
-      ? 'Ключ сохранён на сервере и не показывается. Введите новое значение, чтобы заменить, или отметьте удаление.'
-      : 'Ключ провайдера. Сохраняется на сервере и не показывается обратно.';
-    document.getElementById('llm-dialog-heading').textContent = record ? 'Редактирование · ' + record.name : 'Новое LLM-подключение';
-    const description = llmDialog.querySelector('.panel-heading p');
-    if (description) description.hidden = Boolean(record);
+      ? 'Оставьте поле пустым, чтобы сохранить текущий ключ.'
+      : 'Оставьте поле пустым, если LiteLLM доступен без ключа.';
+    document.getElementById('llm-dialog-heading').textContent = record ? 'Редактирование · ' + record.name : 'Новое подключение LiteLLM';
     llmForm.querySelector('button[type="submit"]').textContent = record ? 'Сохранить' : 'Добавить LLM';
     llmDialog.showModal();
     llmForm.elements.name.focus();
   }
 
   llmForm.elements.clear_api_key.addEventListener('change', () => {
-    const clear = llmForm.elements.clear_api_key.checked;
-    llmForm.elements.api_key.disabled = clear;
-    llmForm.elements.api_key.required = false;
+    llmForm.elements.api_key.disabled = llmForm.elements.clear_api_key.checked;
   });
 
   bindFormDialog(llmDialog, async form => {
     const record = llmRecord;
     const data = {
       name: form.elements.name.value.trim(),
-      connector: form.elements.connector.value,
       base_url: form.elements.base_url.value.trim(),
       model: form.elements.model.value.trim(),
-      auth_header_name: form.elements.auth_header_name.value.trim() || null,
-      auth_scheme: form.elements.auth_scheme.value || null,
       clear_api_key: form.elements.clear_api_key.checked,
     };
     const key = form.elements.api_key.value.trim();

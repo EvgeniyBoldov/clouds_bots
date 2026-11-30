@@ -19,9 +19,12 @@ with a bounded number of attempts and exponential backoff owned by the caller.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import re
+import socket
+import ssl
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -155,6 +158,28 @@ def _redact(text: str, secrets: tuple[str, ...]) -> str:
         if secret:
             text = text.replace(secret, "***")
     return text
+
+
+def _connection_diagnostic(exc: Exception | httpx.Response) -> tuple[str | None, str | None]:
+    if isinstance(exc, httpx.ProxyError):
+        return "proxy_error", "Could not connect through the HTTP proxy."
+    if not isinstance(exc, httpx.ConnectError):
+        return None, None
+
+    cause: BaseException | None = exc.__cause__
+    while cause is not None:
+        if isinstance(cause, socket.gaierror):
+            return "dns_resolution", "Could not resolve the LLM endpoint hostname."
+        if isinstance(cause, ssl.SSLCertVerificationError):
+            return "tls_certificate", "Could not verify the LLM endpoint TLS certificate."
+        if isinstance(cause, ssl.SSLError):
+            return "tls_handshake", "TLS handshake with the LLM endpoint failed."
+        if isinstance(cause, OSError):
+            code = errno.errorcode.get(cause.errno)
+            if code is not None:
+                return code, f"Connection to the LLM endpoint failed ({code})."
+        cause = cause.__cause__
+    return None, None
 
 
 def parse_json_object(content: str) -> dict:
@@ -432,6 +457,8 @@ class OpenAICompatibleLLM:
             code, safe, retryable = LLMErrorCode.UNKNOWN, "LLM request failed", True
         if not retryable:
             retry_after_ms = None
+        if code is LLMErrorCode.CONNECTION and status_code is None:
+            provider_code, provider_message = _connection_diagnostic(exc)
 
         def diagnostic(value: Any, limit: int) -> str | None:
             if not isinstance(value, (str, int)) or isinstance(value, bool):

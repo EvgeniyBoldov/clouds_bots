@@ -1385,7 +1385,7 @@ def test_a2a_tasks_url_rejects_credentials_and_parameters():
 
 async def create_llm(world, **overrides) -> dict:
     body = {
-        "name": "GPT", "connector": "openai_http", "base_url": "https://llm.test/v1/",
+        "name": "GPT", "base_url": "https://llm.test/v1/",
         "model": "gpt-4o-mini", "api_key": "sk-llm-secret", **overrides,
     }
     async with admin_client() as admin:
@@ -1434,7 +1434,7 @@ async def test_llm_connections_are_managed_and_checked_like_the_portal(world):
 
         # LiteLLM uses its own header instead of Authorization.
         lite = (await admin.post(url, json={
-            "name": "Lite", "connector": "litellm_http", "base_url": "https://llm.test/litellm",
+            "name": "Lite", "base_url": "https://llm.test/litellm",
             "model": "claude", "api_key": "lk-1",
         })).json()
         assert lite["connector_name"] == "LiteLLM"
@@ -1442,7 +1442,7 @@ async def test_llm_connections_are_managed_and_checked_like_the_portal(world):
         headers = world.llm_endpoint.requests[-1]["headers"]
         assert headers["x-litellm-api-key"] == "lk-1" and "authorization" not in headers
         assert world.llm_endpoint.requests[-1]["url"] == "https://llm.test/litellm/chat/completions"
-        lite_body = {"name": "Lite", "connector": "litellm_http", "base_url": lite["base_url"], "model": "claude"}
+        lite_body = {"name": "Lite", "base_url": lite["base_url"], "model": "claude"}
         updated = await admin.put(f"{url}/{lite['id']}", json=lite_body | {"auth_header_name": "Authorization"})
         assert updated.json()["auth_header_name"] == "Authorization"
         assert (await admin.post(f"{url}/{lite['id']}/check")).json()["status"] == "healthy"
@@ -1485,7 +1485,8 @@ async def test_agent_on_its_own_llm_connection_follows_edits_without_restart(wor
         await message(world, world.chat_a, "вопрос")
         assert await agents.process_next_event(world.sessions, registry)
         request = world.llm_endpoint.requests[-1]
-        assert request["body"]["model"] == "gpt-4o-mini" and request["headers"]["authorization"] == "Bearer sk-llm-secret"
+        assert request["body"]["model"] == "gpt-4o-mini" and request["headers"]["x-litellm-api-key"] == "sk-llm-secret"
+        assert "authorization" not in request["headers"]
         system, envelope = request["body"]["messages"][0], json.loads(request["body"]["messages"][-1]["content"])
         assert system["role"] == "system" and "Ты — помощник команды." in system["content"]
         assert envelope["wake"]["kind"] == "message"
@@ -1504,7 +1505,8 @@ async def test_agent_on_its_own_llm_connection_follows_edits_without_restart(wor
         await message(world, world.chat_a, "ещё")
         assert await agents.process_next_event(world.sessions, registry)
         request = world.llm_endpoint.requests[-1]
-        assert request["body"]["model"] == "gpt-4o" and request["headers"]["authorization"] == "Bearer sk-2"
+        assert request["body"]["model"] == "gpt-4o" and request["headers"]["x-litellm-api-key"] == "sk-2"
+        assert "authorization" not in request["headers"]
         async with world.sessions() as session:
             assert [p.model for p in await fetch(session, AgentPass)] == ["gpt-4o-mini", "gpt-4o"]
     finally:

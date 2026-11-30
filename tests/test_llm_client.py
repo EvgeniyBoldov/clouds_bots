@@ -1,4 +1,7 @@
+import errno
 import json
+import socket
+import ssl
 
 import httpx
 import pytest
@@ -233,6 +236,29 @@ async def test_request_build_error_is_diagnosed_before_transport(caplog):
         await llm.aclose()
     assert info.value.code is LLMErrorCode.INVALID_REQUEST and not info.value.retryable
     assert "stage=build" in caplog.text and "ValueError" in caplog.text
+
+
+@pytest.mark.parametrize(("cause", "diagnostic"), [
+    (socket.gaierror(socket.EAI_NONAME, "private hostname"), "dns_resolution"),
+    (ssl.SSLCertVerificationError(1, "private hostname"), "tls_certificate"),
+    (ssl.SSLError(1, "private hostname"), "tls_handshake"),
+    (ConnectionRefusedError(errno.ECONNREFUSED, "private hostname"), "ECONNREFUSED"),
+])
+async def test_connection_failures_identify_transport_cause_without_logging_exception_text(cause, diagnostic, caplog):
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("private hostname", request=request) from cause
+
+    llm = make_llm(handler, connector="litellm_http")
+    try:
+        with pytest.raises(LLMProviderError) as info:
+            await llm.chat([{"role": "user", "content": "sk-test-secret"}])
+    finally:
+        await llm.aclose()
+    assert info.value.code is LLMErrorCode.CONNECTION and info.value.retryable
+    assert info.value.status_code is None
+    assert info.value.provider_code == diagnostic
+    assert "stage=send status=None" in caplog.text and diagnostic in caplog.text
+    assert "private hostname" not in caplog.text and "sk-test-secret" not in caplog.text
 
 
 async def test_unconfigured_llm_fails_fast():
