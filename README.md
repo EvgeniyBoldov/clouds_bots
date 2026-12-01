@@ -116,7 +116,7 @@ The admin UI grants a user `use` access per bot. Email addresses resolve through
 
 Production release and deployment instructions: [docs/deployment.md](docs/deployment.md).
 
-Group message delivery depends on the eXpress bot card: add the bot to the chat and set the available message types (`allowed_data`) to `all`. The gateway stores received group messages when group history is enabled for the internal bot and the chat has history enabled. Templates can override `on_group_message` to inspect ordinary group messages (it returns nothing by default), `on_mention` for structured bot mentions, and `on_reply` for replies whose `reply.author_id` matches the bot ID; decorated commands take priority. `HandlerRequest.metadata` contains `is_mentioned`, `is_reply_to_bot`, and the reply's author, message ID and body. Direct messages continue to use `on_message`. The platform only delivers messages permitted by its bot settings; it does not provide earlier chat history through this handler.
+Group message delivery depends on the eXpress bot card: add the bot to the chat and set the available message types (`allowed_data`) to `all`. The gateway stores received group messages when group history is enabled for the internal bot and the chat has history enabled. Templates can override `on_group_message` to inspect ordinary group messages (it returns nothing by default), `on_mention` for structured bot mentions, and `on_reply` for replies whose `reply.author_id` matches the bot ID; decorated commands take priority. `HandlerRequest.metadata` contains `is_mentioned`, `is_reply_to_bot`, the reply's author, message ID and body, plus the sender's directory `sender_name` and device `sender_timezone` (both `null` when eXpress sent none). Direct messages continue to use `on_message`. The platform only delivers messages permitted by its bot settings; it does not provide earlier chat history through this handler.
 
 `GET /api/v1/chats/{chat_id}/messages?run_id=<uuid>&limit=50` returns stored messages from the assignment's source chat, including ordinary group messages from users without permission to run Kopatych. It requires an integration API key, enabled history, and a chat marked as available in the gateway. The endpoint reads from the gateway database. The stored copy does not track user edits or deletions.
 
@@ -182,6 +182,18 @@ Gateway сохраняет событие и ставит отправку в и
 `reply_event` возвращает HTTP 404, шлюз отправляет ответ отдельным сообщением в тот же чат.
 В группе агент реагирует на упоминания и ответы на свои сообщения.
 
+С каждым сообщением eXpress передаёт имя пользователя из каталога (`username` в колбэке;
+отдельных полей имени и фамилии в BotX нет) и часовой пояс устройства. Шлюз сохраняет имя
+у сообщения (`sender_name` в истории и тест-чате, `/summary` подписывает реплики именем) и
+передаёт агенту в последнем сообщении конверта: `sender` (`huid`, `name`, в группе —
+`mention`), `now` (UTC) и `now_local` (дата, время и день недели в поясе собеседника, без
+пояса устройства — `GATEWAY_KOPATYCH_TIMEZONE`). Если в колбэке имени не было, шлюз
+запрашивает его один раз у CTS (`GET /api/v3/botx/users/by_huid`, таймаут 5 секунд) и не
+блокирует событие при ошибке. Упоминание — это тег pybotx `<embed_mention>USER:{huid}:{имя}</embed_mention>`:
+модель вставляет готовую строку `sender.mention` в `message`, а `send_message`/`reply_message`
+развёртывают её в настоящее упоминание eXpress. Теги упоминаний, созданные моделью
+самостоятельно, из ответа вырезаются; в личных чатах упоминания не предлагаются.
+
 Во вкладке **Внутренние боты** выберите подключение BotX, бэкенд команд и агента для текста.
 Бэкенд получает зарегистрированные команды со слэшем. Обычные сообщения обрабатывает
 назначенный агент. Если агент не выбран, бот отвечает, что принимает только команды.
@@ -195,12 +207,21 @@ Gateway сохраняет событие и ставит отправку в и
 (остальные параметры — в [.env.example](.env.example)). Если не задано ни то, ни другое,
 проходы завершаются ошибкой, которая видна в журнале агента.
 
-Для поручений добавьте в карточке внешней системы исполнителей A2A. Для каждого укажите
-описание возможностей, полный адрес приёма поручений и Bearer-токен. В карточке локального
-агента выберите разрешённых исполнителей. Шлюз добавляет к системному промпту их имена,
-описания и идентификаторы при каждом проходе. Ревизия текста промпта при этом сохраняется.
-Модель выбирает одного исполнителя в `task.target`. Адреса и токены используются шлюзом
-для отправки запросов. Для каждого исполнителя одной системы нужен отдельный адрес.
+Для поручений создайте внешнюю систему типа **A2A** с адресом приёма поручений и
+Bearer-токеном, а затем добавьте в её карточке исполнителей A2A. У исполнителя укажите
+название, слаг и описание возможностей: адрес и авторизацию он наследует от системы,
+а слаг (чистая строка из латиницы, цифр и дефисов — точки и пробелы заменяются на дефисы)
+передаётся в теле поручения полем `agent`, чтобы внешняя система знала выбранного
+исполнителя. Разные исполнители одной системы различаются слагом. В карточке локального
+агента выберите разрешённых исполнителей: шлюз добавляет к системному промпту их имена,
+описания и идентификаторы при каждом проходе, а модель выбирает одного в `task.target`.
+Агенты A2A видны только у систем типа A2A; смена типа на REST удаляет их — шлюз спросит
+подтверждение (через API это флаг `delete_a2a_agents`).
+
+В теле поручения поле `user` несёт данные пользователя, от имени которого оно отправлено:
+`clouds` (huid), `name` (имя из каталога eXpress), `ad_login` и `ad_domain`, `timezone`
+(пояс его устройства) и `mail` — последний появляется после связывания личности через CTS.
+`data.timezone` остаётся поясом шлюза (`GATEWAY_KOPATYCH_TIMEZONE`).
 
 Получив подтверждение постановки, шлюз опрашивает `GET /api/v1/a2a/tasks/{task_id}`
 на адресе исполнителя с тем же Bearer-токеном и заголовком `X-Assignment-Connector`.

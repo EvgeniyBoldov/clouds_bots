@@ -199,7 +199,7 @@ async def legacy_summary(bot_id: uuid.UUID, chat_id: uuid.UUID, payload: dict) -
         handler = resolve_handler(chat_record.handler_name or "summary")
         chunks, chunk = [], ""
         for row in messages:
-            line = f"{row.sender_id}: {row.body}\n"
+            line = f"{row.sender_name or row.sender_id}: {row.body}\n"
             if len(chunk) + len(line) > 5000 and chunk:
                 chunks.append(chunk)
                 chunk = ""
@@ -313,6 +313,8 @@ async def dispatch_queued_message(
                   "is_reply_to_bot": payload.get("is_reply_to_bot", False),
                   "test_chat": payload.get("kind") == "test_message",
                   "reply": payload.get("reply"),
+                  "sender_name": payload.get("sender_name"),
+                  "sender_timezone": payload.get("sender_timezone"),
                   "sender_ad_login": payload.get("sender_ad_login"),
                   "sender_ad_domain": payload.get("sender_ad_domain")},
         internal_bot_id=str(bot_record.id),
@@ -481,7 +483,9 @@ async def process_jobs(bot_client):
                             **({"delivered_message_id": str(delivered_message_id)} if delivered_message_id is not None else {}),
                         }
                     elif payload.get("retain_content") is False and status in {"completed", "failed"}:
-                        record.payload = {k: v for k, v in payload.items() if k not in {"text", "reply", "sender_ad_login", "sender_ad_domain"}}
+                        record.payload = {k: v for k, v in payload.items() if k not in {
+                            "text", "reply", "sender_name", "sender_timezone", "sender_ad_login", "sender_ad_domain",
+                        }}
                     if reply_to_log is not None:
                         record.payload = {
                             **record.payload, "bot_reply": True, "delivery_error": delivery_error,
@@ -826,7 +830,8 @@ async def read_bot_test_chat(internal_bot_id: uuid.UUID, chat_id: uuid.UUID):
         ).limit(1))
         return {
             "messages": [
-                {"id": item.message_id, "direction": item.direction, "text": item.body}
+                {"id": item.message_id, "direction": item.direction, "text": item.body,
+                 "sender_name": item.sender_name}
                 for item in reversed(messages)
             ],
             "pending": bool(queued or delivery or (event and event.status in ("pending", "processing"))),
@@ -1653,38 +1658,21 @@ _EXTERNAL_A2A_URL = _INTEGRATIONS_URL + "/{integration_id}/a2a-agents"
 class ExternalA2ARequest(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1, max_length=1500)
-    endpoint: AnyHttpUrl | None = None
-    token: SecretStr | None = None
+    slug: str = Field(pattern=EXTERNAL_SLUG_PATTERN)
 
-    @field_validator("name", "description")
+    @field_validator("name", "description", "slug")
     @classmethod
     def validate_text(cls, value: str) -> str:
         if not value.strip() or "\x00" in value:
-            raise ValueError("Введите название и описание возможностей.")
+            raise ValueError("Введите название, слаг и описание возможностей.")
         return value.strip()
-
-    @field_validator("endpoint")
-    @classmethod
-    def validate_endpoint(cls, value: AnyHttpUrl | None) -> AnyHttpUrl | None:
-        if value is None:
-            return None
-        if (value.username is not None or value.password is not None or value.query is not None
-                or value.fragment is not None or value.port == 0 or len(str(value)) > 2048):
-            raise ValueError("Укажите полный адрес приёма поручений без учётных данных и параметров.")
-        return value
-
-    @field_validator("token")
-    @classmethod
-    def validate_token(cls, value: SecretStr | None) -> SecretStr | None:
-        if value is not None:
-            token = value.get_secret_value()
-            if not 1 <= len(token) <= 4096 or any(not 33 <= ord(char) <= 126 for char in token):
-                raise ValueError("Укажите Bearer-токен из 1–4096 печатных ASCII-символов без пробелов.")
-        return value
 
 
 def external_a2a_info(target: ExternalA2AAgent) -> dict:
-    return {"id": target.id, "name": target.name, "description": target.description, "endpoint": target.endpoint}
+    return {
+        "id": target.id, "name": target.name, "description": target.description,
+        "slug": target.slug, "endpoint": target.endpoint,
+    }
 
 
 async def save_external_a2a_agent(integration_id: int, req: ExternalA2ARequest, target_id: int | None = None):
@@ -1699,31 +1687,20 @@ async def save_external_a2a_agent(integration_id: int, req: ExternalA2ARequest, 
             target = await session.get(ExternalA2AAgent, target_id, with_for_update=True)
             if target is None or target.integration_id != integration_id:
                 raise HTTPException(404, "Внешний A2A-агент не найден.")
-        endpoint = str(req.endpoint) if req.endpoint is not None else None
-        query = select(ExternalA2AAgent.id).where(ExternalA2AAgent.integration_id == integration_id)
+        if system.protocol != "a2a" or not system.outbound_url:
+            raise HTTPException(422, "Агенты A2A наследуют адрес и авторизацию: настройте систему типа A2A.")
+        query = select(ExternalA2AAgent.id).where(
+            ExternalA2AAgent.integration_id == integration_id,
+            ExternalA2AAgent.slug == req.slug,
+        )
         if target_id is not None:
             query = query.where(ExternalA2AAgent.id != target_id)
         with session.no_autoflush:
-            if endpoint is None:
-                if target_id is not None and target.endpoint is not None:
-                    raise HTTPException(422, "Сохраните адрес существующего агента A2A.")
-                if req.token is not None:
-                    raise HTTPException(422, "Укажите токен в настройках внешней системы.")
-                if system.protocol != "a2a" or not system.outbound_url:
-                    raise HTTPException(422, "Настройте адрес и авторизацию внешней системы A2A.")
-                if await session.scalar(query.limit(1)) is not None:
-                    raise HTTPException(409, "У этой внешней системы уже есть агент A2A.")
-                target.token = None
-            else:
-                if system.protocol is not None and (target_id is None or target.endpoint is None):
-                    raise HTTPException(422, "Используйте адрес и токен внешней системы A2A.")
-                if await session.scalar(query.where(ExternalA2AAgent.endpoint == endpoint)) is not None:
-                    raise HTTPException(409, "Этот адрес уже используется другим A2A-агентом системы.")
-                if req.token is not None:
-                    target.token = req.token.get_secret_value()
-                elif target_id is None or target.endpoint != endpoint:
-                    raise HTTPException(422, "Укажите Bearer-токен для этого адреса.")
-        target.name, target.description, target.endpoint = req.name, req.description, endpoint
+            if await session.scalar(query.limit(1)) is not None:
+                raise HTTPException(409, "Этот слаг уже используется другим агентом системы.")
+        # The connection is the system's; a legacy own endpoint is dropped on save.
+        target.name, target.description, target.slug = req.name, req.description, req.slug
+        target.endpoint, target.token = None, None
         await session.flush()
         return external_a2a_info(target)
 
@@ -1766,6 +1743,8 @@ class NotificationIntegrationRequest(BaseModel):
     outbound_url: AnyHttpUrl | None = None
     outbound_auth_type: ExternalAuthType = "none"
     outbound_token: SecretStr | None = None
+    # Confirms deleting the system's A2A agents when the protocol leaves A2A.
+    delete_a2a_agents: bool = False
 
     @field_validator("outbound_url")
     @classmethod
@@ -1930,6 +1909,7 @@ def validate_a2a_connection(row: NotificationIntegration):
 
 
 async def save_system_connection(session, row: NotificationIntegration, req: NotificationIntegrationRequest):
+    previous_protocol = row.protocol
     if req.slug is not None:
         if row.slug is not None and req.slug != row.slug:
             raise HTTPException(409, "Слаг внешней системы уже используется как постоянный идентификатор.")
@@ -1940,13 +1920,16 @@ async def save_system_connection(session, row: NotificationIntegration, req: Not
         raise HTTPException(422, "Укажите слаг и тип подключения внешней системы.")
     update_outbound_settings(row, req)
     validate_a2a_connection(row)
-    if row.id is not None and (row.protocol == "rest" or not row.outbound_url):
-        query = select(ExternalA2AAgent.id).where(ExternalA2AAgent.integration_id == row.id)
-        if row.protocol != "rest":
-            query = query.where(ExternalA2AAgent.endpoint.is_(None))
-        with session.no_autoflush:
-            if await session.scalar(query.limit(1)) is not None:
-                raise HTTPException(409, "Изменение отключит связанного агента A2A.")
+    if row.id is not None and previous_protocol == "a2a" and row.protocol != "a2a":
+        # Agents inherit the system's A2A connection; switching away removes them.
+        agents = (await session.scalars(
+            select(ExternalA2AAgent).where(ExternalA2AAgent.integration_id == row.id)
+        )).all()
+        if agents:
+            if not req.delete_a2a_agents:
+                raise HTTPException(409, "Смена типа удалит внешних агентов A2A. Подтвердите удаление.")
+            for target in agents:
+                await session.delete(target)
     try:
         await session.flush()
     except IntegrityError as exc:
@@ -2420,7 +2403,7 @@ async def read_chat_messages(
             Message.bot_id == run.bot_id, Message.chat_id == chat_id,
         ).order_by(Message.created_at.desc(), Message.id.desc()).limit(limit))).all()
         return {"chat_id": str(chat_id), "messages": [
-            {"message_id": row.message_id, "sender_id": row.sender_id,
+            {"message_id": row.message_id, "sender_id": row.sender_id, "sender_name": row.sender_name,
              "direction": row.direction, "text": row.body, "created_at": row.created_at,
              "message_type": row.message_type} for row in reversed(rows)
         ]}

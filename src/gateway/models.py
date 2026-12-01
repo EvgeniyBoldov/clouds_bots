@@ -84,6 +84,7 @@ class Message(Base):
     chat_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), index=True)
     message_id: Mapped[str] = mapped_column(String(200))
     sender_id: Mapped[str] = mapped_column(String(200))
+    sender_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     direction: Mapped[str] = mapped_column(String(16))
     body: Mapped[str] = mapped_column(Text)
     message_type: Mapped[str] = mapped_column(String(64), default="text")
@@ -136,9 +137,15 @@ class ExternalA2AAgent(Base):
     )
     name: Mapped[str] = mapped_column(String(200))
     description: Mapped[str] = mapped_column(Text)
+    # Identifies the chosen agent to the external system (task body field "agent").
+    slug: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Legacy agents kept their own route; new ones inherit the system's connection.
     endpoint: Mapped[str | None] = mapped_column(String(2048))
     token: Mapped[str | None] = mapped_column(Text)
-    __table_args__ = (UniqueConstraint("integration_id", "endpoint", name="uq_external_a2a_agent_route"),)
+    __table_args__ = (
+        UniqueConstraint("integration_id", "endpoint", name="uq_external_a2a_agent_route"),
+        Index("uq_external_a2a_agent_slug", "integration_id", "slug", unique=True),
+    )
 
 
 class NotificationToken(Base):
@@ -309,6 +316,9 @@ class AgentConversation(Base):
     next_wake_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     schedule_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     initiator_huid: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    initiator_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    # The last initiator's device zone; the model gets wall-clock facts in it.
+    timezone: Mapped[str | None] = mapped_column(String(64), nullable=True)
     reply_to_message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     __table_args__ = (UniqueConstraint("agent_id", "chat_id"), Index("ix_agent_conversations_wake", "next_wake_at"))
@@ -356,6 +366,7 @@ class AgentMessage(Base):
     conversation_id: Mapped[str] = mapped_column(ForeignKey("agent_conversations.conversation_id", ondelete="CASCADE"))
     message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     sender_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    sender_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     direction: Mapped[str] = mapped_column(String(16))
     body: Mapped[str] = mapped_column(Text)
     event_id: Mapped[int | None] = mapped_column(ForeignKey("agent_events.id", ondelete="SET NULL"), nullable=True)
@@ -375,7 +386,9 @@ class AgentTask(Base):
     chat_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
     reply_to_message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     initiator_huid: Mapped[str] = mapped_column(String(200))
+    initiator_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     initiator_mail: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    initiator_timezone: Mapped[str | None] = mapped_column(String(64), nullable=True)
     initiator_identity: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     pass_id: Mapped[int | None] = mapped_column(ForeignKey("agent_passes.id", ondelete="SET NULL"), nullable=True)
     external_system_id: Mapped[int | None] = mapped_column(ForeignKey("notification_integrations.id", ondelete="SET NULL"), nullable=True)

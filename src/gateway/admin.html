@@ -222,7 +222,7 @@
           <div class="form-field">
             <label class="field-label" for="integration-slug">Слаг</label>
             <input id="integration-slug" name="slug" maxlength="64" pattern="[a-z0-9][a-z0-9_\-]{0,63}" placeholder="status-api">
-            <p class="field-help">Постоянный идентификатор, который используется в коде ботов.</p>
+            <p class="field-help">Постоянный идентификатор, который используется в коде ботов. Точки и пробелы заменяются на дефисы.</p>
           </div>
           <div class="form-field">
             <label class="field-label" for="integration-protocol">Тип запросов</label>
@@ -270,19 +270,15 @@
             <label class="field-label" for="a2a-target-name">Название</label>
             <input id="a2a-target-name" name="name" maxlength="200" required>
           </div>
+          <div class="form-field">
+            <label class="field-label" for="a2a-target-slug">Слаг</label>
+            <input id="a2a-target-slug" name="slug" maxlength="64" pattern="[a-z0-9][a-z0-9_\-]{0,63}" placeholder="knowledge" required>
+            <p class="field-help">Идентификатор агента: передаётся внешней системе как выбранный исполнитель. Точки и пробелы заменяются на дефисы.</p>
+          </div>
           <div class="form-field form-field-wide">
             <label class="field-label" for="a2a-target-description">Описание возможностей</label>
             <textarea id="a2a-target-description" name="description" rows="4" maxlength="1500" required></textarea>
-            <p class="field-help">По этому описанию модель выбирает исполнителя. Укажите, какие задачи ему стоит поручать.</p>
-          </div>
-          <div class="form-field form-field-wide" id="a2a-target-endpoint-field" hidden>
-            <label class="field-label" for="a2a-target-endpoint">Адрес приёма поручений</label>
-            <input id="a2a-target-endpoint" name="endpoint" type="url" maxlength="2048">
-          </div>
-          <div class="form-field form-field-wide" id="a2a-target-token-field" hidden>
-            <label class="field-label" for="a2a-target-token">Bearer-токен</label>
-            <input id="a2a-target-token" name="token" type="password" maxlength="4096" autocomplete="new-password">
-            <p id="a2a-target-token-help" class="field-help" hidden>Оставьте пустым, чтобы сохранить токен. Для нового адреса введите токен заново.</p>
+            <p class="field-help">По этому описанию модель выбирает исполнителя. Укажите, какие задачи ему стоит поручать. Адрес и Bearer-токен агент наследует от системы.</p>
           </div>
           <p class="create-error" role="alert" hidden></p>
           <div class="form-actions modal-actions"><button class="button button-quiet" type="button" data-close-dialog>Отмена</button><button class="button button-primary" type="submit">Сохранить</button></div>
@@ -502,7 +498,7 @@
             <li><strong>LLM-подключение</strong>: адрес API, тип (OpenAI-совместимый или LiteLLM), токен и имя модели. Кнопка «Проверить связь» отправляет короткий запрос через тот же адаптер, которым пользуется агент; ответ 429 считается доступностью — маршрут, модель и ключ действительны.</li>
             <li><strong>Агент</strong>: выберите LLM, вставьте промпт и сохраните. Бота можно выбрать сразу или позже.</li>
             <li><strong>Внутренний бот</strong>: в его карточке выберите агента в поле «Агент для текста». Один агент привязывается к одному боту.</li>
-            <li>Добавьте исполнителей в карточки внешних систем и выберите доступных в карточке агента. Шлюз опрашивает адрес поручения с тем же Bearer-токеном, который использует при постановке задачи.</li>
+            <li>Добавьте исполнителей в карточку внешней системы типа A2A и выберите доступных в карточке агента. Шлюз опрашивает адрес поручения с тем же Bearer-токеном системы, а слаг выбранного исполнителя передаётся в поле <code>agent</code>.</li>
           </ol>
           <p>Без LLM-подключения агент использует настройки шлюза <code>GATEWAY_AGENT_LLM_*</code>. Если не задано ни то, ни другое, проходы завершаются ошибкой и попадают в журнал.</p>
         </section>

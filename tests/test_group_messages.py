@@ -54,6 +54,53 @@ def test_group_history_and_routing(monkeypatch):
     asyncio.run(exercise())
 
 
+def test_ingress_keeps_the_sender_name_and_zone(monkeypatch):
+    from gateway import main
+    from gateway.bot import incoming_message
+    from gateway.models import Base, Bot, InternalBot, Job, Message, UserGrant
+
+    async def exercise():
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        monkeypatch.setattr(main, "Session", sessions)
+        bot_id, chat_id, huid = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        async with sessions.begin() as session:
+            session.add(Bot(id=bot_id, name="test", enabled=True))
+            await session.flush()
+            internal = InternalBot(botx_id=bot_id, name="agent")
+            session.add(internal)
+            await session.flush()
+            session.add(UserGrant(internal_bot_id=internal.id, user_id=str(huid), permission="use"))
+        # eXpress delivers the directory name and the device zone with every callback.
+        incoming = SimpleNamespace(
+            bot=SimpleNamespace(id=bot_id), chat=SimpleNamespace(id=chat_id, type="chat"),
+            sender=SimpleNamespace(huid=huid, username="  <embed_mention>USER:x:</embed_mention> Иванов  Иван ",
+                                   device=SimpleNamespace(timezone="Asia/Novosibirsk")),
+            sync_id=uuid.uuid4(), body="привет", mentions=SimpleNamespace(contacts=[]), reply=None,
+        )
+        await incoming_message(incoming, None)
+        async with sessions() as session:
+            [job] = (await session.scalars(select(Job))).all()
+            [stored] = (await session.scalars(select(Message))).all()
+        name = "Иванов Иван"
+        assert job.payload["sender_name"] == name and job.payload["sender_timezone"] == "Asia/Novosibirsk"
+        assert stored.sender_name == name
+        seen = []
+
+        async def capture(_record, request):
+            seen.append(request.metadata)
+            return ""
+
+        monkeypatch.setattr(main, "dispatch_internal_bot_message", capture)
+        await main.dispatch_queued_message(internal, bot_id, chat_id, job.payload)
+        assert seen[0]["sender_name"] == name and seen[0]["sender_timezone"] == "Asia/Novosibirsk"
+        await engine.dispose()
+
+    asyncio.run(exercise())
+
+
 def test_template_group_hooks():
     class Example(BaseBot):
         @command("/go")

@@ -32,6 +32,13 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from .config import settings
+from .identity import (
+    display_name,
+    local_time_facts,
+    mention_tag,
+    safe_timezone,
+    strip_foreign_mentions,
+)
 from .integrations import ExternalSystem, HandlerRequest
 from .llm_client import (
     LLMErrorCode,
@@ -76,7 +83,13 @@ PROTOCOL = (
     "- next_wake_at — время следующего пробуждения в UTC (ISO 8601, только будущее) или null, "
     "чтобы снять прежнее расписание;\n"
     "- task — поручение внешнему агенту от имени инициатора диалога (null — не поручать).\n"
-    "Каждое поле независимо и может быть null; message и task.text при наличии — непустые строки."
+    "Каждое поле независимо и может быть null; message и task.text при наличии — непустые строки.\n"
+    "Контекст в последнем сообщении: now — текущий момент в UTC; now_local — та же минута в часовом "
+    "поясе собеседника (date, time, weekday); sender — собеседник: huid, name (полное имя из eXpress, "
+    "может быть записано как «Фамилия Имя»), в группе также mention — готовое упоминание.\n"
+    "Обращайся к собеседнику по имени из sender.name, не по фамилии; без имени — нейтрально. "
+    "В группе вставляй sender.mention в message целиком, чтобы пришло уведомление; в личном чате "
+    "и без mention не упоминай. Не создавай упоминания сам."
 )
 
 
@@ -295,18 +308,33 @@ def _safe_detail(response: httpx.Response) -> str:
 def task_payload(task: AgentTask) -> dict:
     """Build the CONTRACT.md task body from the stored delegation."""
     user: dict[str, Any] = {"clouds": task.initiator_huid}
+    # Everything the gateway knows about the initiator travels with the task.
+    if task.initiator_name:
+        user["name"] = task.initiator_name
     if task.initiator_mail:
         user["mail"] = task.initiator_mail
+    identity = task.initiator_identity or {}
+    if identity.get("ad_login") and identity.get("ad_domain"):
+        user["ad_login"] = identity["ad_login"]
+        user["ad_domain"] = identity["ad_domain"]
+    if task.initiator_timezone:
+        # The initiator's device zone; data.timezone stays the gateway's own.
+        user["timezone"] = task.initiator_timezone
     data: dict[str, Any] = {"text": task.text, "timezone": settings.kopatych_timezone}
     if task.referenced_context:
         data["referenced_context"] = task.referenced_context
-    return {
+    body = {
         "task_id": task.task_id,
         "conversation_id": task.conversation_id,
         "source": {"type": "clouds", "id": settings.kopatych_connector_id},
         "user": user,
         "data": data,
     }
+    agent_slug = (task.a2a_target or {}).get("slug")
+    if agent_slug:
+        # Identifies the selected agent inside the external system.
+        body["agent"] = agent_slug
+    return body
 
 
 async def resolve_identity_mail(session_factory, task: AgentTask) -> str | None:
@@ -357,17 +385,20 @@ async def ensure_conversation(session, *, agent_id: int, internal_bot_id: UUID, 
 async def record_message_event(session_factory, *, agent_id: int, internal_bot_id: UUID, bot_id: UUID,
                                chat_id: UUID, chat_type: str, user_id: str, message_id: str, text: str,
                                reply: dict | None = None, identity: dict | None = None,
+                               sender_name: str | None = None, sender_timezone: str | None = None,
                                test_chat: bool = False) -> bool:
     """Register a user message as a dialog event. Returns False for an already registered message."""
     source_id = _uuid(message_id)
     if source_id is None:
         return False
     source_key = f"message:{bot_id}:{source_id}"
+    sender_name = display_name(sender_name)
     referenced = None
     if isinstance(reply, dict) and isinstance(reply.get("body"), str) and reply["body"].strip():
         referenced = {"text": reply["body"][:1000], "message_id": str(reply.get("message_id") or "")}
     payload = {
-        "text": text, "sender_id": user_id, "message_id": str(source_id), "chat_type": chat_type,
+        "text": text, "sender_id": user_id, "sender_name": sender_name, "message_id": str(source_id),
+        "chat_type": chat_type, "sender_timezone": safe_timezone(sender_timezone),
         "referenced_context": referenced, "identity": identity or {},
     }
     for attempt in (1, 2):
@@ -379,8 +410,14 @@ async def record_message_event(session_factory, *, agent_id: int, internal_bot_i
                 )
                 if await session.scalar(select(AgentEvent.id).where(AgentEvent.source_key == source_key)):
                     return False
+                same_user = conversation.initiator_huid == user_id
+                # A later callback of the same speaker without a name keeps the known one.
+                sender_name = sender_name or (conversation.initiator_name if same_user else None)
+                payload["sender_name"] = sender_name
                 conversation.reply_to_message_id = source_id
                 conversation.initiator_huid = user_id
+                conversation.initiator_name = sender_name
+                conversation.timezone = safe_timezone(sender_timezone, conversation.timezone)
                 event = AgentEvent(
                     conversation_id=conversation.conversation_id, source_key=source_key, kind="message",
                     payload=payload, not_before=_now(),
@@ -389,7 +426,7 @@ async def record_message_event(session_factory, *, agent_id: int, internal_bot_i
                 await session.flush()
                 session.add(AgentMessage(
                     conversation_id=conversation.conversation_id, message_id=source_id, sender_id=user_id,
-                    direction="incoming", body=text, event_id=event.id,
+                    sender_name=sender_name, direction="incoming", body=text, event_id=event.id,
                 ))
             return True
         except IntegrityError:
@@ -526,7 +563,8 @@ async def process_next_event(session_factory, llm) -> bool:
             "conversation_id": conversation.conversation_id, "chat_type": conversation.chat_type,
             "internal_bot_id": conversation.internal_bot_id, "bot_id": conversation.bot_id,
             "chat_id": conversation.chat_id, "reply_to_message_id": conversation.reply_to_message_id,
-            "initiator_huid": conversation.initiator_huid, "llm_id": agent.llm_id, "a2a_targets": targets,
+            "initiator_huid": conversation.initiator_huid, "initiator_name": conversation.initiator_name,
+            "timezone": conversation.timezone, "llm_id": agent.llm_id, "a2a_targets": targets,
         }
     try:
         decision, model = await run_pass(session_factory, client, snapshot)
@@ -571,6 +609,9 @@ async def run_pass(session_factory, llm, snapshot: dict) -> tuple[AgentDecision,
         try:
             raw = await llm.structured(messages, AgentDecision.model_json_schema())
             decision = AgentDecision.model_validate(raw)
+            # Only the gateway's own mention may reach BotX; a model-made tag would become a real one.
+            cleaned = strip_foreign_mentions(decision.message, (sender_block(snapshot) or {}).get("mention"))
+            decision.message = (cleaned.strip() or None) if cleaned is not None else None
             if decision.task is not None:
                 if targets is None and decision.task.target is not None:
                     raise ValueError("Используйте прежний формат поручения без target.")
@@ -625,7 +666,30 @@ async def load_tasks(session, conversation_id: str) -> list[AgentTask]:
 
 
 def target_label(target: dict | None) -> dict | None:
-    return {"id": target["id"], "name": target["name"]} if target else None
+    if not target:
+        return None
+    label = {"id": target["id"], "name": target["name"]}
+    if target.get("slug"):
+        label["slug"] = target["slug"]
+    return label
+
+
+def sender_block(snapshot: dict) -> dict | None:
+    """Who the agent talks to: the author of a message event, else the dialog's last initiator."""
+    payload = snapshot["payload"]
+    if snapshot["kind"] == "message":
+        huid, name = payload.get("sender_id"), payload.get("sender_name")
+        # A callback without a name: the dialog remembers it for the same speaker.
+        if not name and huid == snapshot.get("initiator_huid"):
+            name = snapshot.get("initiator_name")
+    else:
+        huid, name = snapshot.get("initiator_huid"), snapshot.get("initiator_name")
+    if not huid:
+        return None
+    block = {"huid": huid, "name": name}
+    if snapshot["chat_type"] == "group":
+        block["mention"] = mention_tag(huid, name)
+    return block
 
 
 def build_messages(prompt: str, *, snapshot: dict, transcript: list[AgentMessage],
@@ -633,7 +697,7 @@ def build_messages(prompt: str, *, snapshot: dict, transcript: list[AgentMessage
     payload = snapshot["payload"]
     if snapshot["kind"] == "message":
         wake = {
-            "kind": "message", "text": payload.get("text"), "sender_huid": payload.get("sender_id"),
+            "kind": "message", "text": payload.get("text"),
             "chat_type": payload.get("chat_type"), "message_id": payload.get("message_id"),
             **({"reply_to": payload["referenced_context"]} if payload.get("referenced_context") else {}),
         }
@@ -643,11 +707,13 @@ def build_messages(prompt: str, *, snapshot: dict, transcript: list[AgentMessage
             **{key: payload[key] for key in ("result", "error") if payload.get(key) is not None},
         }
     else:
-        wake = {"kind": "timer", "scheduled_for": payload.get("wake_at"),
-                "initiator_huid": snapshot.get("initiator_huid")}
+        wake = {"kind": "timer", "scheduled_for": payload.get("wake_at")}
+    sender = sender_block(snapshot)
     envelope = {
         "wake": wake,
         "now": now.isoformat(),
+        "now_local": local_time_facts(now, safe_timezone(snapshot.get("timezone"), settings.kopatych_timezone)),
+        **({"sender": sender} if sender else {}),
         "tasks": [
             {
                 "task_id": task.task_id, "status": task.status, "text": task.text,
@@ -674,8 +740,10 @@ def build_messages(prompt: str, *, snapshot: dict, transcript: list[AgentMessage
     messages: list[dict[str, str]] = [{"role": "system", "content": f"{prompt.rstrip()}\n\n{protocol}"}]
     for row in transcript:
         content = row.body
-        if row.direction == "incoming" and snapshot["chat_type"] == "group" and row.sender_id:
-            content = f"[{row.sender_id[:8]}] {content}"
+        if row.direction == "incoming" and snapshot["chat_type"] == "group":
+            author = row.sender_name or (row.sender_id[:8] if row.sender_id else None)
+            if author:
+                content = f"[{author}] {content}"
         messages.append({"role": "user" if row.direction == "incoming" else "assistant", "content": content})
     messages.append({"role": "user", "content": json.dumps(envelope, ensure_ascii=False)})
     return messages
@@ -689,6 +757,23 @@ def _initiator(snapshot: dict, conversation: AgentConversation) -> str | None:
         return snapshot["payload"].get("initiator_huid") or None
     # Timer: the initiator stored when the schedule was planned.
     return conversation.initiator_huid or snapshot.get("initiator_huid")
+
+
+def _initiator_name(snapshot: dict, conversation: AgentConversation) -> str | None:
+    """The display name of the initiator _initiator() returns, when the gateway knows it."""
+    if snapshot["kind"] == "message":
+        return snapshot["payload"].get("sender_name") or None
+    if snapshot["kind"] == "result":
+        # The dialog remembers the name of its own initiator, not of whoever wrote last.
+        return conversation.initiator_name if snapshot["payload"].get("initiator_huid") == conversation.initiator_huid else None
+    return conversation.initiator_name
+
+
+def _initiator_timezone(snapshot: dict, conversation: AgentConversation) -> str | None:
+    """The initiator's device zone: their own for message wakes, else the dialog's last one."""
+    if snapshot["kind"] == "message":
+        return snapshot["payload"].get("sender_timezone") or None
+    return conversation.timezone
 
 
 async def _locked_event(session, snapshot: dict, token: UUID) -> AgentEvent | None:
@@ -733,7 +818,8 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
                 if target is None:
                     raise LLMOutputError("Выбранный внешний агент A2A больше не доступен.")
                 system_id = target.integration_id
-                a2a_target = {"id": target.id, "name": target.name, "endpoint": target.endpoint}
+                a2a_target = {"id": target.id, "name": target.name, "slug": target.slug,
+                              "endpoint": target.endpoint}
                 if target.endpoint is None:
                     system = await session.get(NotificationIntegration, system_id)
                     if system is None or system.protocol != "a2a" or not system.outbound_url:
@@ -787,7 +873,9 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
                     task_id=f"{TASK_ID_PREFIX}{uuid4().hex}", conversation_id=conversation.conversation_id,
                     internal_bot_id=conversation.internal_bot_id, bot_id=delivery_bot_id,
                     chat_id=conversation.chat_id, reply_to_message_id=snapshot["reply_to_message_id"],
-                    initiator_huid=initiator, initiator_identity=event.payload.get("identity") or None,
+                    initiator_huid=initiator, initiator_name=_initiator_name(snapshot, conversation),
+                    initiator_timezone=_initiator_timezone(snapshot, conversation),
+                    initiator_identity=event.payload.get("identity") or None,
                     pass_id=pass_.id, external_system_id=system_id, a2a_target=a2a_target, text=decision.task.text,
                     referenced_context=event.payload.get("referenced_context") or None,
                 )
@@ -1170,8 +1258,8 @@ async def agent_journal(session, agent_id: int, before_id: int | None = None, li
                 "id": event.id, "kind": event.kind, "status": event.status, "attempts": event.attempts,
                 "created_at": event.created_at, "not_before": event.not_before, "processed_at": event.processed_at,
                 "error": event.error, "conversation_id": event.conversation_id, "chat_id": str(chat_id),
-                **({"text": event.payload.get("text"), "sender_id": event.payload.get("sender_id")}
-                   if event.kind == "message" else {}),
+                **({"text": event.payload.get("text"), "sender_id": event.payload.get("sender_id"),
+                    "sender_name": event.payload.get("sender_name")} if event.kind == "message" else {}),
                 **({"result_status": event.payload.get("status"), "task_id": event.payload.get("task_id"),
                     "error_detail": event.payload.get("error")} if event.kind == "result" else {}),
             },
@@ -1379,13 +1467,36 @@ class AgentBot(BaseBot):
             agent = await session.scalar(select(Agent).where(Agent.internal_bot_id == UUID(request.internal_bot_id)))
         if agent is None:
             return "Я принимаю только команды. Обычные сообщения читать не умею."
+        sender_name = request.metadata.get("sender_name")
+        if not sender_name and not request.metadata.get("test_chat") and (huid := _uuid(request.user_id)):
+            sender_name = await lookup_display_name(Session, UUID(request.bot_id), huid)
         await record_message_event(
             Session, agent_id=agent.id, internal_bot_id=UUID(request.internal_bot_id),
             bot_id=UUID(request.bot_id), chat_id=UUID(request.chat_id), chat_type=request.chat_type,
             user_id=request.user_id, message_id=request.message_id, text=text,
+            sender_name=sender_name, sender_timezone=request.metadata.get("sender_timezone"),
             reply=request.metadata.get("reply"),
             identity={"ad_login": request.metadata.get("sender_ad_login"),
                       "ad_domain": request.metadata.get("sender_ad_domain")},
             test_chat=request.metadata.get("test_chat", False),
         )
         return None
+
+
+async def lookup_display_name(session_factory, bot_id: UUID, user_huid: UUID) -> str | None:
+    """Best-effort name from CTS when the callback carried none; a short timeout keeps the queue moving."""
+    from .botx_client import BotXClient
+
+    async with session_factory() as session:
+        bot = await session.get(Bot, bot_id)
+    if bot is None or not bot.cts_url or not bot.secret_key:
+        return None
+    try:
+        async with BotXClient(bot_id=bot.id, cts_url=bot.cts_url, secret_key=bot.secret_key,
+                              timeout=5.0) as client:
+            record = await client.find_user_by_huid(user_huid)
+    except Exception as exc:  # noqa: BLE001 - a missing name must never block the event
+        logger.warning("Sender name lookup for %s in bot %s failed: %s", user_huid, bot_id, exc)
+        return None
+    record = record or {}
+    return display_name(record.get("name") or record.get("public_name"))

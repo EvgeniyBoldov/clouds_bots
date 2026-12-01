@@ -5,7 +5,7 @@ import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -31,6 +31,7 @@ from gateway.models import (
     AgentTask,
     Base,
     Bot,
+    ExternalA2AAgent,
     InternalBot,
     NotificationIntegration,
 )
@@ -154,12 +155,14 @@ class FakePortal:
         return httpx.Response(202, json={"task_id": body["task_id"]})
 
     def _refusal(self, body: dict) -> tuple[int, str, str] | None:
-        if set(body) - {"task_id", "conversation_id", "source", "user", "data"}:
+        if set(body) - {"task_id", "conversation_id", "source", "user", "data", "agent"}:
             return 422, "validation_error", "extra fields are forbidden"
         for key in ("task_id", "conversation_id"):
             value = body.get(key)
             if not isinstance(value, str) or not 1 <= len(value) <= 255 or " " in value:
                 return 422, "validation_error", f"bad {key}"
+        if "agent" in body and (not isinstance(body["agent"], str) or not body["agent"].strip()):
+            return 422, "validation_error", "bad agent"
         if body["source"].get("type") != "clouds" or not body["user"].get("clouds"):
             return 403, "initiator_required", "user.clouds is required"
         text = body["data"].get("text")
@@ -221,6 +224,12 @@ async def world(monkeypatch, tmp_path):
     monkeypatch.setattr(main.settings, "agent_llm_max_attempts", 3)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(asyncio, "sleep", lambda delay: real_sleep(min(delay, 0)))
+
+    async def no_name_lookup(session_factory, bot_id, user_huid):
+        # The default route has no CTS; a dedicated test covers the lookup itself.
+        return None
+
+    monkeypatch.setattr(agents, "lookup_display_name", no_name_lookup)
 
     portal = FakePortal()
     llm_endpoint = FakeLLMEndpoint()
@@ -367,13 +376,14 @@ async def test_agent_answers_two_dialogs_delegates_and_wakes_on_all_three_reason
     # Wake 1 — a new user message, seen with the pinned prompt and no open tasks.
     assert llm.system_prompt(0).startswith("Ты — помощник команды.\n\n")
     assert llm.envelope(0)["wake"] == {
-        "kind": "message", "text": "Сколько VPN-подключений было вчера?", "sender_huid": world.user_a,
+        "kind": "message", "text": "Сколько VPN-подключений было вчера?",
         "chat_type": "personal", "message_id": str(first_message),
     }
+    assert llm.envelope(0)["sender"] == {"huid": world.user_a, "name": None}
     assert llm.envelope(0)["tasks"] == [] and "now" in llm.envelope(0)
     # The second dialog is independent and gets its own wake.
     assert llm.envelope(1)["wake"]["text"] == "Привет"
-    assert llm.envelope(1)["wake"]["sender_huid"] == world.user_b
+    assert llm.envelope(1)["sender"]["huid"] == world.user_b
 
     # Replies go to the dialog that woke the agent, in thread under its last message.
     assert [(sent.sync_id, sent.body) for sent in world.botx.sent] == [
@@ -389,7 +399,7 @@ async def test_agent_answers_two_dialogs_delegates_and_wakes_on_all_three_reason
     assert payload["conversation_id"] == conv_a
     assert payload["source"] == {"type": "clouds", "id": "express"}
     assert "reply_to" not in payload
-    assert payload["user"] == {"clouds": world.user_a}
+    assert payload["user"] == {"clouds": world.user_a, "ad_login": "alice", "ad_domain": "corp"}
     assert payload["data"] == {"text": "Сколько VPN-подключений было вчера?", "timezone": "Europe/Moscow"}
 
     async with world.sessions() as session:
@@ -457,7 +467,7 @@ async def test_agent_answers_two_dialogs_delegates_and_wakes_on_all_three_reason
     await fire_timers(world)
     await process(world, llm, world.botx)
     assert llm.envelope(3)["wake"]["kind"] == "timer"
-    assert llm.envelope(3)["wake"]["initiator_huid"] == world.user_a
+    assert llm.envelope(3)["sender"]["huid"] == world.user_a
     assert llm.envelope(3)["tasks"][0]["status"] == "succeeded"
     assert llm.transcript(3)[-2:] == [
         ("assistant", "Сейчас спрошу Почемучку."), ("assistant", "Вчера было 12 подключений."),
@@ -973,6 +983,27 @@ async def test_task_submission_with_mismatched_ack_is_retried_not_trusted(world)
         assert not await fetch(session, AgentEvent, AgentEvent.kind == "result")
 
 
+async def test_task_user_carries_the_initiator_identity(world):
+    llm = ScriptedLLM({"message": "Спрошу.", "task": {"text": "задача"}})
+    assert await agents.record_message_event(
+        world.sessions, agent_id=world.agent_id, internal_bot_id=world.internal.id, bot_id=world.bot_id,
+        chat_id=world.chat_a, chat_type="personal", user_id=world.user_a, message_id=str(uuid4()),
+        text="сделай", sender_name="Иванов Иван Иванович", sender_timezone="Asia/Novosibirsk",
+        identity={"ad_login": "ivanovi", "ad_domain": "corp"},
+    )
+    await process(world, llm)
+    await deliver_all(world, world.botx)
+    # Everything the gateway knows about the initiator travels inside the task's user field.
+    assert [request["user"] for request in world.portal.requests] == [{
+        "clouds": world.user_a, "name": "Иванов Иван Иванович",
+        "ad_login": "ivanovi", "ad_domain": "corp", "timezone": "Asia/Novosibirsk",
+    }]
+    async with world.sessions() as session:
+        task = await one(session, AgentTask)
+        assert task.initiator_name == "Иванов Иван Иванович"
+        assert task.initiator_timezone == "Asia/Novosibirsk"
+
+
 async def test_task_submission_resolves_initiator_mail_when_identity_is_not_linked(world, monkeypatch):
     world.portal.linked.clear()
     cts = FakeCTS()
@@ -993,7 +1024,8 @@ async def test_task_submission_resolves_initiator_mail_when_identity_is_not_link
     await deliver_all(world, world.botx)
     # The first attempt was refused for a missing mail; the second carried the resolved mail.
     assert [r["user"] for r in world.portal.requests] == [
-        {"clouds": world.user_a}, {"clouds": world.user_a, "mail": "alice@corp.test"},
+        {"clouds": world.user_a, "ad_login": "alice", "ad_domain": "corp"},
+        {"clouds": world.user_a, "ad_login": "alice", "ad_domain": "corp", "mail": "alice@corp.test"},
     ]
     assert cts.lookups == [("alice", "corp")]
     assert created == [{"bot_id": world.bot_id, "cts_url": "https://cts.test", "secret_key": "cts-secret", "verify": True}]
@@ -1062,8 +1094,12 @@ async def test_group_reply_answers_in_thread_and_carries_referenced_context(worl
     )
     assert await agents.process_next_event(world.sessions, llm)
     assert llm.envelope(0)["wake"] == {
-        "kind": "message", "text": "проверь это", "sender_huid": world.user_a, "chat_type": "group",
+        "kind": "message", "text": "проверь это", "chat_type": "group",
         "message_id": str(incoming), "reply_to": {"text": "Содержимое документа", "message_id": str(question)},
+    }
+    # Groups get a ready-made mention of the speaker; the model only has to copy it.
+    assert llm.envelope(0)["sender"] == {
+        "huid": world.user_a, "name": None, "mention": f"<embed_mention>USER:{world.user_a}:</embed_mention>",
     }
     await deliver_all(world, world.botx)
     [sent] = world.botx.sent
@@ -1088,7 +1124,7 @@ async def test_group_reply_answers_in_thread_and_carries_referenced_context(worl
     assert llm.transcript(1)[:2] == [
         ("user", f"[{world.user_a[:8]}] проверь это"), ("assistant", "Проверю."),
     ]
-    assert llm.envelope(1)["wake"]["sender_huid"] == world.user_b
+    assert llm.envelope(1)["sender"]["huid"] == world.user_b
 
 
 # --------------------------------------------------------------------------------------
@@ -1098,24 +1134,27 @@ async def test_group_reply_answers_in_thread_and_carries_referenced_context(worl
 
 async def test_agent_routes_to_one_of_its_configured_external_agents(world):
     systems = "/api/v1/admin/notification-integrations"
-    catalog = f"{systems}/{world.system_id}/a2a-agents"
+    system_url = f"{systems}/{world.system_id}"
+    catalog = f"{system_url}/a2a-agents"
     agent_url = f"/api/v1/admin/agents/{world.agent_id}"
-    paths = ("/knowledge/tasks", "/analytics/tasks", "/restricted/tasks")
-    world.portal.routes.update({path: f"a2a-token-{i}" for i, path in enumerate(paths)})
     async with admin_client() as admin:
+        # The system's own address and token are what every agent inherits.
+        assert (await admin.put(system_url, json={
+            "name": "Почемучка", "description": "Портал поручений", "slug": "portal", "protocol": "a2a",
+        })).raise_for_status()
         targets = []
-        for i, path in enumerate(paths):
-            body = {
-                "name": f"Исполнитель {i}", "description": f"Компетенция для {path}",
-                "endpoint": "https://portal.test" + path, "token": world.portal.routes[path],
-            }
-            target = (await admin.post(catalog, json=body)).raise_for_status().json()
-            assert "token" not in target
+        for slug in ("knowledge", "analytics", "restricted"):
+            target = (await admin.post(catalog, json={
+                "name": f"Исполнитель {slug}", "description": f"Компетенция {slug}", "slug": slug,
+            })).raise_for_status().json()
+            assert target["endpoint"] is None
             targets.append(target)
-        assert (await admin.post(catalog, json=body)).status_code == 409
+        # Agents of one system differ by their slug, not by an address.
+        assert (await admin.post(catalog, json={
+            "name": "Дубликат", "description": "Тот же слаг", "slug": "knowledge",
+        })).status_code == 409
         listed = (await admin.get(systems)).raise_for_status().json()
-        assert listed[0]["a2a_agents"] == targets
-        assert all(secret not in json.dumps(listed) for secret in world.portal.routes.values())
+        assert listed[0]["a2a_agents"] == sorted(targets, key=lambda item: item["name"])
         agent_body = {
             "name": "Помощник", "internal_bot_id": str(world.internal.id),
             "external_system_id": world.system_id,
@@ -1138,13 +1177,16 @@ async def test_agent_routes_to_one_of_its_configured_external_agents(world):
         assert all(target["description"] in system_prompt for target in targets[:2])
         assert targets[2]["description"] not in system_prompt
         assert "https://portal.test" not in system_prompt
-        assert all(secret not in system_prompt for secret in world.portal.routes.values())
-        assert world.portal.received_paths == [paths[1]]
+        assert world.portal.received_paths == ["/api/v1/a2a/tasks"]
 
         async with world.sessions() as session:
             task = await one(session, AgentTask)
-        selected = {"id": targets[1]["id"], "name": targets[1]["name"]}
-        assert task.a2a_target == selected | {"endpoint": targets[1]["endpoint"]}
+        selected = {"id": targets[1]["id"], "name": targets[1]["name"], "slug": "analytics"}
+        # The chosen agent's slug travels to the external system; the connection is inherited.
+        assert task.a2a_target == selected | {
+            "endpoint": "https://portal.test/api/v1/a2a/tasks", "shared_connection": True,
+        }
+        assert world.portal.requests[0]["agent"] == "analytics"
         token = await issue_token(world, world.system_id, "a2a_results")
         result = await admin.post("/api/v1/a2a/results", headers={"Authorization": f"Bearer {token}"}, json={
             "event_id": "external-result", "task_id": task.task_id, "conversation_id": task.conversation_id,
@@ -1156,31 +1198,57 @@ async def test_agent_routes_to_one_of_its_configured_external_agents(world):
         journal = (await admin.get(agent_url + "/journal")).raise_for_status().json()
         assert journal["entries"][0]["task"]["a2a_target"] == selected
 
-        queued = ScriptedLLM({"task": {"text": "Проверь документ", "target": targets[0]["id"]}})
-        assert await message(world, world.chat_a, "Проверь документ.")
-        assert await agents.process_next_event(world.sessions, queued)
-        edit_url = f"{catalog}/{targets[0]['id']}"
-        changed = {
-            "name": targets[0]["name"], "description": targets[0]["description"],
-            "endpoint": "https://portal.test/new/knowledge/tasks",
-        }
-        assert (await admin.put(edit_url, json=changed)).status_code == 422
-        assert (await admin.put(edit_url, json=changed | {"token": "replacement-token"})).is_success
-        await deliver_all(world, world.botx)
-        tasks = (await admin.get(agent_url + "/tasks")).raise_for_status().json()
-        assert tasks[0]["result"]["error"]["code"] == "a2a_target_unavailable"
-        assert world.portal.received_paths == [paths[1]]
-        await process(world, ScriptedLLM({}), world.botx)
-
         # Explicitly empty bindings disable delegation, including the old per-bot fallback.
         assert (await admin.put(agent_url, json=agent_body | {"a2a_target_ids": []})).is_success
         assert await message(world, world.chat_b, "Отправь ещё раз.")
         denied = ScriptedLLM(*[{"task": {"text": "старый маршрут"}}] * 3)
         await process(world, denied, world.botx)
-        assert world.portal.received_paths == [paths[1]]
+        assert world.portal.received_paths == ["/api/v1/a2a/tasks"]
         journal = (await admin.get(agent_url + "/journal")).raise_for_status().json()
         newest = journal["entries"][0]["event"]
         assert (newest["text"], newest["status"]) == ("Отправь ещё раз.", "failed")
+
+        # Leaving A2A deletes the inherited agents, and only with a confirmation.
+        rest = {"name": "Почемучка", "description": "Портал поручений", "slug": "portal", "protocol": "rest"}
+        assert (await admin.put(system_url, json=rest)).status_code == 409
+        assert (await admin.put(system_url, json=rest | {"delete_a2a_agents": True})).raise_for_status()
+        assert (await admin.get(systems)).json()[0]["a2a_agents"] == []
+
+
+async def test_a2a_agents_exist_only_on_a2a_systems_and_inherit_the_connection(world):
+    systems = "/api/v1/admin/notification-integrations"
+    system_url = f"{systems}/{world.system_id}"
+    catalog = f"{system_url}/a2a-agents"
+    async with admin_client() as admin:
+        # The world's system is a legacy one: an agent needs an A2A system to inherit from.
+        assert (await admin.post(catalog, json={
+            "name": "Исполнитель", "description": "Компетенция", "slug": "knowledge",
+        })).status_code == 422
+        assert (await admin.put(system_url, json={
+            "name": "Почемучка", "description": "Портал поручений", "slug": "portal", "protocol": "a2a",
+        })).raise_for_status()
+        created = (await admin.post(catalog, json={
+            "name": "Исполнитель", "description": "Компетенция", "slug": "knowledge",
+        })).raise_for_status().json()
+        assert created["slug"] == "knowledge" and created["endpoint"] is None
+        # The slug is the agent's identity and can be renamed; the connection stays inherited.
+        renamed = (await admin.put(f"{catalog}/{created['id']}", json={
+            "name": "Исполнитель", "description": "Компетенция", "slug": "docs",
+        })).raise_for_status().json()
+        assert renamed["slug"] == "docs"
+
+        # A legacy agent with its own route migrates to the system connection on save.
+        async with world.sessions.begin() as session:
+            session.add(ExternalA2AAgent(
+                integration_id=world.system_id, name="Старый", description="Прежний маршрут",
+                endpoint="https://portal.test/old/tasks", token="old-token",
+            ))
+        listed = (await admin.get(systems)).raise_for_status().json()[0]["a2a_agents"]
+        legacy = next(item for item in listed if item["name"] == "Старый")
+        migrated = (await admin.put(f"{catalog}/{legacy['id']}", json={
+            "name": "Старый", "description": "Прежний маршрут", "slug": "legacy",
+        })).raise_for_status().json()
+        assert migrated["endpoint"] is None
 
 
 async def test_a2a_agent_uses_external_system_address_and_rotated_token(world):
@@ -1197,10 +1265,15 @@ async def test_a2a_agent_uses_external_system_address_and_rotated_token(world):
     async with admin_client() as admin:
         (await admin.put(system_url, json=setup)).raise_for_status()
         target = (await admin.post(target_url, json={
-            "name": "Знания", "description": "Отвечает по базе документов",
+            "name": "Знания", "description": "Отвечает по базе документов", "slug": "documents",
         })).raise_for_status().json()
-        assert target["endpoint"] is None
-        assert (await admin.post(target_url, json={"name": "Второй", "description": "Дубликат"})).status_code == 409
+        assert target["endpoint"] is None and target["slug"] == "documents"
+        # A second agent of the same system is fine with its own slug.
+        second = (await admin.post(target_url, json={
+            "name": "Второй", "description": "Ещё компетенция", "slug": "search",
+        })).raise_for_status().json()
+        assert second["id"] != target["id"]
+        assert (await admin.post(target_url, json={"name": "Дубликат", "description": "Тот же слаг", "slug": "documents"})).status_code == 409
         assert "first-token" not in (await admin.get(systems_url)).text
         (await admin.put(agent_url, json={
             "name": "Помощник", "internal_bot_id": str(world.internal.id), "a2a_target_ids": [target["id"]],
@@ -1216,6 +1289,7 @@ async def test_a2a_agent_uses_external_system_address_and_rotated_token(world):
         })).raise_for_status()
         await deliver_all(world, world.botx)
         assert world.portal.received_paths == [path]
+        assert world.portal.requests[0]["agent"] == "documents"
 
         new_path = "/knowledge/new/tasks"
         world.portal.routes[new_path] = "rotated-token"
@@ -1225,6 +1299,7 @@ async def test_a2a_agent_uses_external_system_address_and_rotated_token(world):
         llm = ScriptedLLM({"task": {"text": "Проверь следующий документ", "target": target["id"]}})
         await process(world, llm, world.botx)
         assert world.portal.received_paths == [path, new_path]
+        assert world.portal.requests[1]["agent"] == "documents"
 
 
 async def test_admin_agent_prompt_requires_matching_revision_and_keeps_history(world):
@@ -1616,3 +1691,132 @@ async def test_bot_dialog_attaches_the_agent_brain(world):
         assert (await admin.put(f"{bots_url}/{second['id']}", json=second_body | {"agent_id": 999999})).status_code == 404
         assert (await admin.delete(f"{bots_url}/{world.internal.id}")).status_code == 204
         assert (await admin.get(f"{agents_url}/{brain_id}")).status_code == 404
+
+
+# --------------------------------------------------------------------------------------
+# Sender identity: names, wall-clock facts and mentions
+# --------------------------------------------------------------------------------------
+
+REAL_NAME_LOOKUP = agents.lookup_display_name
+
+
+async def test_sender_name_and_local_time_reach_the_model(world, monkeypatch):
+    monkeypatch.setattr(main.settings, "kopatych_timezone", "Europe/Moscow")
+    incoming = uuid4()
+    assert await agents.record_message_event(
+        world.sessions, agent_id=world.agent_id, internal_bot_id=world.internal.id, bot_id=world.bot_id,
+        chat_id=world.chat_a, chat_type="group", user_id=world.user_a, message_id=str(incoming),
+        text="проверь это", sender_name="  Иванов\n  Иван ", sender_timezone="Asia/Novosibirsk",
+    )
+    llm = ScriptedLLM(
+        {"message": "Привет!"}, {"message": "Ну что?", "next_wake_at": in_an_hour()}, {"message": "Позже."},
+    )
+    await process(world, llm, world.botx)
+    envelope = llm.envelope(0)
+    # The model sees who it talks to, with a ready-made mention for groups.
+    assert envelope["sender"] == {
+        "huid": world.user_a, "name": "Иванов Иван",
+        "mention": f"<embed_mention>USER:{world.user_a}:Иванов Иван</embed_mention>",
+    }
+    # Wall-clock facts come in the speaker's device zone; "now" stays UTC ISO 8601.
+    assert envelope["now_local"]["timezone"] == "Asia/Novosibirsk" and envelope["now_local"]["utc_offset"] == "+07:00"
+    assert {"date", "time", "weekday"} <= envelope["now_local"].keys()
+    assert datetime.fromisoformat(envelope["now"]) <= datetime.now(UTC)
+    prompt = llm.system_prompt(0)
+    assert "sender.mention" in prompt and "now_local" in prompt and "Фамилия Имя" in prompt
+    # A nameless follow-up of the same speaker keeps the known name, and group lines carry it.
+    assert await agents.record_message_event(
+        world.sessions, agent_id=world.agent_id, internal_bot_id=world.internal.id, bot_id=world.bot_id,
+        chat_id=world.chat_a, chat_type="group", user_id=world.user_a, message_id=str(uuid4()), text="ну что?",
+    )
+    await process(world, llm, world.botx)
+    assert llm.envelope(1)["sender"]["name"] == "Иванов Иван"
+    assert llm.transcript(1)[0] == ("user", "[Иванов Иван] проверь это")
+    # The timer wake still knows the initiator and the zone.
+    await fire_timers(world)
+    await process(world, llm, world.botx)
+    assert llm.envelope(2)["sender"]["name"] == "Иванов Иван"
+    assert llm.envelope(2)["now_local"]["timezone"] == "Asia/Novosibirsk"
+    async with world.sessions() as session:
+        conversation = await one(session, AgentConversation)
+        assert conversation.initiator_name == "Иванов Иван" and conversation.timezone == "Asia/Novosibirsk"
+        stored = await fetch(session, AgentMessage, AgentMessage.direction == "incoming")
+        assert [m.sender_name for m in stored] == ["Иванов Иван", "Иванов Иван"]
+        journal = await agents.agent_journal(session, world.agent_id)
+        assert [entry["event"].get("sender_name") for entry in journal["entries"]] == [None, "Иванов Иван", "Иванов Иван"]
+
+
+async def test_only_the_gateway_mention_reaches_botx(world):
+    own = f"<embed_mention>USER:{world.user_a}:</embed_mention>"
+    foreign = "<embed_mention>USER:22222222-2222-2222-2222-222222222222:Чужой</embed_mention>"
+    llm = ScriptedLLM(
+        {"message": f"{own} Привет, держись! {foreign}"},
+        {"message": f"  {foreign}  "},  # nothing but a foreign mention: nothing is sent
+        {"message": "Третье."},
+    )
+    for text in ("первое", "второе", "третье"):
+        assert await agents.record_message_event(
+            world.sessions, agent_id=world.agent_id, internal_bot_id=world.internal.id, bot_id=world.bot_id,
+            chat_id=world.chat_a, chat_type="group", user_id=world.user_a, message_id=str(uuid4()), text=text,
+        )
+    await process(world, llm, world.botx, passes=3)
+    assert [sent.body for sent in world.botx.sent] == [f"{own} Привет, держись!", "Третье."]
+    async with world.sessions() as session:
+        assert [p.decision["message"] for p in await fetch(session, AgentPass)] == [
+            f"{own} Привет, держись!", None, "Третье.",
+        ]
+
+
+async def test_personal_dialogs_offer_no_mention_and_drop_model_made_ones(world, monkeypatch):
+    monkeypatch.setattr(main.settings, "kopatych_timezone", "Europe/Moscow")
+    tag = f"<embed_mention>USER:{world.user_a}:Иванов Иван</embed_mention>"
+    llm = ScriptedLLM({"message": f"{tag} Привет, Иванов Иван!"})
+    await message(world, world.chat_a, "привет")
+    await process(world, llm, world.botx)
+    assert llm.envelope(0)["sender"] == {"huid": world.user_a, "name": None}
+    assert world.botx.sent[0].body == "Привет, Иванов Иван!"
+    # Without a device zone the gateway zone describes the wall clock.
+    assert llm.envelope(0)["now_local"]["timezone"] == "Europe/Moscow"
+
+
+async def test_name_is_fetched_from_cts_when_the_callback_had_none(world, monkeypatch):
+    monkeypatch.setattr(agents, "lookup_display_name", REAL_NAME_LOOKUP)
+    looked = []
+
+    class FakeCTS:
+        def __init__(self, **kwargs):
+            self.timeout = kwargs["timeout"]
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+        async def find_user_by_huid(self, huid):
+            looked.append((huid, self.timeout))
+            return {"name": "Иванов Иван", "public_name": "Иван"}
+
+    monkeypatch.setattr(botx_client, "BotXClient", FakeCTS)
+    template = agents.AgentBot()
+    assert (await template.on_message(request_for(world, "привет"))) is None
+    assert looked == [(UUID(world.user_a), 5.0)]
+    async with world.sessions() as session:
+        stored_event = await one(session, AgentEvent)
+        assert stored_event.payload["sender_name"] == "Иванов Иван"
+        assert (await one(session, AgentMessage)).sender_name == "Иванов Иван"
+
+    # A name from the callback skips CTS; a failing lookup never blocks the event,
+    # and the speaker's known name is kept.
+    assert (await template.on_message(request_for(world, "с именем", metadata={"sender_name": "Пётр"}))) is None
+    assert len(looked) == 1
+
+    class BrokenCTS(FakeCTS):
+        async def find_user_by_huid(self, huid):
+            raise botx_client.BotXConnectionError("CTS is down")
+
+    monkeypatch.setattr(botx_client, "BotXClient", BrokenCTS)
+    assert (await template.on_message(request_for(world, "ещё раз"))) is None
+    async with world.sessions() as session:
+        events = await fetch(session, AgentEvent)
+        assert [e.payload["sender_name"] for e in events] == ["Иванов Иван", "Пётр", "Пётр"]

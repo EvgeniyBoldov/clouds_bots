@@ -215,6 +215,25 @@ async def test_group_notification_falls_back_to_a_generic_name_for_unknown_users
     assert mention["mention_data"] == {"user_huid": str(huid), "name": "Пользователь"}
 
 
+async def test_find_user_by_huid_returns_the_directory_record_or_none():
+    huid, other = uuid4(), uuid4()
+    record = {"user_huid": str(huid), "name": "Иванов Иван", "public_name": "Иван",
+              "ad_login": "ivanovi", "ad_domain": "corp", "emails": ["i.ivanov@corp.test"]}
+    requests: list[httpx.Request] = []
+
+    def cts(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if dict(request.url.params) == {"user_huid": str(huid)}:
+            return httpx.Response(200, json={"result": record})
+        return httpx.Response(404, json={"error": "user not found"})
+
+    async with make_client(cts) as client:
+        assert await client.find_user_by_huid(huid) == record
+        assert await client.find_user_by_huid(other) is None
+    assert all(request.method == "GET" and request.url.path == "/api/v3/botx/users/by_huid"
+               for request in requests)
+
+
 @pytest.mark.parametrize("status_code", [401, 404, 500])
 async def test_error_statuses_are_wrapped_as_http_errors(status_code):
     cts = CTS(status_code=status_code, json_body={"error": "boom"})

@@ -877,12 +877,14 @@
       ], relationshipGraph({ name: integration.name, type: 'system' }, {
         left: clients,
         right: connections,
-        above: integration.a2a_agents.map(target => ({ name: target.name, type: 'a2a' })),
+        above: integration.protocol === 'a2a'
+          ? integration.a2a_agents.map(target => ({ name: target.name, type: 'a2a' })) : [],
       })),
       checkResult,
       credentials, deliveryLog(`${integrationsUrl}/${integration.id}/logs`),
     );
-    if (integration.protocol === 'a2a' || integration.a2a_agents.length) {
+    // Agents exist only on A2A systems: they inherit that system's connection.
+    if (integration.protocol === 'a2a') {
       card.insertBefore(renderExternalA2ATargets(integration), credentials);
     }
     return card;
@@ -895,9 +897,8 @@
     add.addEventListener('click', () => openA2ATargetDialog(integration));
     const targets = integration.a2a_agents;
     if (!targets.length) {
-      list.append(integrationText('p', integration.outbound_url
-        ? 'Добавьте описание возможностей агента.' : 'Укажите адрес и Bearer-токен в настройках системы.', 'muted'));
-      if (integration.outbound_url) list.append(add);
+      list.append(integrationText('p', 'Добавьте исполнителей — адрес и Bearer-токен наследуются от этой системы.', 'muted'));
+      list.append(add);
     }
     for (const target of targets) {
       const row = integrationText('div', '', 'data-row');
@@ -906,6 +907,7 @@
       main.append(
         integrationText('strong', target.name),
         integrationText('p', target.description, 'delivery-text'),
+        integrationText('small', `Слаг: ${target.slug || '—'}`),
         integrationText('small', target.endpoint || integration.outbound_url),
         integrationText('small', users.length ? `Доступен агентам: ${users.map(agent => agent.name).join(', ')}` : 'Доступ пока не выдан'),
       );
@@ -1396,7 +1398,9 @@
     if (event.chat_id) context.push(`чат ${event.chat_id.slice(0, 8)}…`);
     if (event.attempts > 1) context.push(`попыток: ${event.attempts}`);
     main.append(integrationText('strong', `${agentWakeKinds[event.kind] || event.kind} · ${context.join(' · ')}`));
-    if (event.text) main.append(integrationText('p', event.text, 'delivery-text'));
+    if (event.text) {
+      main.append(integrationText('p', event.sender_name ? `${event.sender_name}: ${event.text}` : event.text, 'delivery-text'));
+    }
     if (event.kind === 'result') {
       const outcome = event.result_status === 'failed' && event.error_detail
         ? `ошибка: ${event.error_detail.code || ''} ${event.error_detail.message || ''}`.trim()
@@ -1644,27 +1648,45 @@
 
   const a2aTargetDialog = document.getElementById('a2a-target-dialog');
   let a2aTargetContext;
+  let a2aSlugTouched = false;
+
+  function cleanSlugInput(value) {
+    // A plain slug: dots and spaces (and any colon) become a dash, the rest goes.
+    return value.toLowerCase().replace(/[\s.:]+/g, '-').replace(/[^a-z0-9_-]/g, '')
+      .replace(/^-+/, '').slice(0, 64);
+  }
+
+  function slugify(value) {
+    return cleanSlugInput(value).replace(/-+$/, '');
+  }
+
+  const a2aTargetForm = a2aTargetDialog.querySelector('form');
+  a2aTargetForm.elements.name.addEventListener('input', () => {
+    if (!a2aSlugTouched) a2aTargetForm.elements.slug.value = slugify(a2aTargetForm.elements.name.value);
+  });
+  a2aTargetForm.elements.slug.addEventListener('input', event => {
+    a2aSlugTouched = true;
+    event.target.value = cleanSlugInput(event.target.value);
+  });
+
   function openA2ATargetDialog(integration, target = null) {
     a2aTargetContext = { integration, target };
     const form = a2aTargetDialog.querySelector('form');
     form.reset();
     form.querySelector('.create-error').hidden = true;
-    for (const field of ['name', 'description', 'endpoint']) form.elements[field].value = target?.[field] || '';
-    const hasOwnConnection = Boolean(target?.endpoint);
-    for (const field of ['endpoint', 'token']) {
-      document.getElementById(`a2a-target-${field}-field`).hidden = !hasOwnConnection;
-      form.elements[field].disabled = !hasOwnConnection;
-    }
-    form.elements.endpoint.required = hasOwnConnection;
-    document.getElementById('a2a-target-token-help').hidden = !hasOwnConnection;
+    for (const field of ['name', 'description', 'slug']) form.elements[field].value = target?.[field] || '';
+    a2aSlugTouched = Boolean(target?.slug);
     document.getElementById('a2a-target-heading').textContent = target ? 'Редактирование агента A2A' : 'Новый внешний агент A2A';
     document.getElementById('a2a-target-system').textContent = integration.name;
     a2aTargetDialog.showModal();
   }
   bindFormDialog(a2aTargetDialog, async form => {
     const { integration, target } = a2aTargetContext;
-    const data = Object.fromEntries(new FormData(form));
-    if (!data.token) delete data.token;
+    const data = {
+      name: form.elements.name.value.trim(),
+      description: form.elements.description.value,
+      slug: form.elements.slug.value.trim(),
+    };
     const path = `${integrationsUrl}/${integration.id}/a2a-agents`;
     await api(target ? `${path}/${target.id}` : path, {
       method: target ? 'PUT' : 'POST', body: JSON.stringify(data),
@@ -1693,6 +1715,9 @@
   const internalForm = document.getElementById('internal-bot-form');
   internalForm.elements.template_id.addEventListener('change', event => renderTemplateSystems(event.target));
   const integrationForm = document.getElementById('integration-form');
+  integrationForm.elements.slug.addEventListener('input', event => {
+    event.target.value = cleanSlugInput(event.target.value);
+  });
   for (const field of ['protocol', 'outbound_auth_type']) {
     integrationForm.elements[field].addEventListener('change', () => updateIntegrationConnectionFields(integrationForm));
   }
@@ -1746,7 +1771,7 @@
 
   addRouteButton.addEventListener('click', () => addRouteFields().focus());
 
-  function readIntegrationSettings(form) {
+  function readIntegrationSettings(form, record) {
     const routes = [];
     const botIds = new Set();
     for (const row of integrationRoutes.children) {
@@ -1757,14 +1782,23 @@
     }
     const fields = new FormData(form);
     const token = fields.get('outbound_token');
+    const protocol = fields.get('protocol') || null;
+    // Agents inherit the A2A connection: leaving A2A deletes them, with a confirmation.
+    const removesAgents = record?.protocol === 'a2a' && protocol !== 'a2a' && record.a2a_agents?.length > 0;
+    if (removesAgents && !window.confirm(
+      `Смена типа запросов удалит внешних агентов A2A: ${record.a2a_agents.map(item => item.name).join(', ')}. Продолжить?`
+    )) {
+      throw new Error('Сохранение отменено: оставьте тип A2A или подтвердите удаление агентов.');
+    }
     return {
       name: (fields.get('name') || '').trim(),
       description: fields.get('description'),
       slug: fields.get('slug') || null,
-      protocol: fields.get('protocol') || null,
+      protocol,
       outbound_url: (fields.get('outbound_url') || '').trim() || null,
       outbound_auth_type: fields.get('outbound_auth_type'),
       ...(token ? { outbound_token: token } : {}),
+      ...(removesAgents ? { delete_a2a_agents: true } : {}),
       routes,
     };
   }

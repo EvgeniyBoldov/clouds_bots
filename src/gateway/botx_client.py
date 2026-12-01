@@ -222,6 +222,16 @@ class BotXClient:
             return None
         return self._user_record(self._result(payload, "users/by_login"), "users/by_login")
 
+    async def find_user_by_huid(self, user_huid: uuid.UUID) -> dict | None:
+        """GET /api/v3/botx/users/by_huid — the user record (``name``, ``public_name``, AD fields), or None on 404."""
+        path = "api/v3/botx/users/by_huid"
+        payload = await self._request(
+            "GET", path, params={"user_huid": str(user_huid)}, not_found_ok=True
+        )
+        if payload is None:
+            return None
+        return self._user_record(self._result(payload, path), path)
+
     async def create_chat(self, name: str, chat_type: str, members: list[uuid.UUID]) -> uuid.UUID:
         """POST /api/v3/botx/chats/create — returns the id of the new chat."""
         result = self._result(
@@ -248,11 +258,7 @@ class BotXClient:
         """POST /api/v4/botx/notifications/direct — returns the delivery result."""
         notification = {"body": text}
         if mention_huid is not None:
-            path = "api/v3/botx/users/by_huid"
-            user_payload = await self._request(
-                "GET", path, params={"user_huid": str(mention_huid)}, not_found_ok=True,
-            )
-            user = self._user_record(self._result(user_payload, path), path) if user_payload is not None else None
+            user = await self.find_user_by_huid(mention_huid)
             name = user.get("name") if user else None
             mention_id = str(uuid.uuid5(mention_huid, "botx-user-mention"))
             notification = {

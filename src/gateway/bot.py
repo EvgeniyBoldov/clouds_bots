@@ -16,6 +16,8 @@ from pybotx import (
 from pybotx.bot.exceptions import AmbiguousBotAccountError
 from sqlalchemy import select
 
+from .identity import display_name, safe_timezone
+
 collector = HandlerCollector()
 
 
@@ -97,6 +99,9 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
     bot_id = _identifier(message.bot.id)
     chat_id = _identifier(message.chat.id)
     user_id = str(message.sender.huid)
+    # eXpress sends the directory name and the device zone in the callback itself.
+    sender_name = display_name(getattr(message.sender, "username", None))
+    sender_timezone = safe_timezone(getattr(getattr(message.sender, "device", None), "timezone", None))
     message_id = str(message.sync_id)
     body = message.body
     # IncomingMessage exposes structured mention entities; never infer mentions from plain text.
@@ -151,12 +156,14 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
         if not keep_history and not can_dispatch:
             return
         session.add(InboundEvent(bot_id=bot_id, message_id=message_id, chat_id=chat_id,
-                                 payload={"sender_id": user_id, "chat_type": chat_type,
+                                 payload={"sender_id": user_id, "sender_name": sender_name,
+                                          "chat_type": chat_type,
                                           "is_group": is_group, "is_mentioned": is_mentioned,
                                           "is_reply_to_bot": is_reply_to_bot}))
         if keep_history:
             session.add(Message(bot_id=bot_id, chat_id=chat_id, message_id=message_id,
-                                sender_id=user_id, direction="incoming", body=body,
+                                sender_id=user_id, sender_name=sender_name,
+                                direction="incoming", body=body,
                                 metadata_json={"chat_type": chat_type, "is_mentioned": is_mentioned,
                                                "is_reply_to_bot": is_reply_to_bot}))
         if not can_dispatch:
@@ -165,7 +172,9 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
         session.add(Job(bot_id=bot_id, chat_id=chat_id, payload={"kind": "message", "text": body,
                     "internal_bot_id": str(internal_bot.id),
                     "retain_content": keep_history,
-                    "message_id": message_id, "sender_id": user_id, "command": command,
+                    "message_id": message_id, "sender_id": user_id,
+                    "sender_name": sender_name, "sender_timezone": sender_timezone,
+                    "command": command,
                     **({"sender_ad_login": getattr(message.sender, "ad_login", None),
                         "sender_ad_domain": getattr(message.sender, "ad_domain", None)}
                         if not command or (template_class and template_class.needs_sender_identity) else {}),
