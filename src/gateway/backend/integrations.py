@@ -1,3 +1,5 @@
+import base64
+import binascii
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
@@ -8,6 +10,25 @@ from .config import settings
 ExternalAuthType = Literal["none", "bearer", "api_key", "token", "basic"]
 ExternalProtocol = Literal["rest", "a2a"]
 EXTERNAL_SLUG_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
+A2A_SOURCE_PART = r"[a-z0-9][a-z0-9_-]{0,47}"
+A2A_SOURCE_PATTERN = rf"^{A2A_SOURCE_PART}(:{A2A_SOURCE_PART})?$"
+
+
+def encode_basic_credentials(value: str) -> str:
+    """Accept user:password and existing Base64 credentials."""
+    if ":" in value:
+        username, _, _ = value.partition(":")
+        if username and all(ord(char) >= 32 and ord(char) != 127 for char in value):
+            return base64.b64encode(value.encode("utf-8")).decode("ascii")
+    else:
+        try:
+            decoded = base64.b64decode(value, validate=True)
+            username, separator, _ = decoded.partition(b":")
+            if username and separator and all(char >= 32 and char != 127 for char in decoded):
+                return value
+        except (ValueError, binascii.Error):
+            pass
+    raise ValueError("Для Basic укажите логин:пароль или готовое значение Base64.")
 
 
 @dataclass(frozen=True)
@@ -29,8 +50,16 @@ class ExternalSystem:
         return (
             self.slug == slug and self.protocol == protocol and bool(self.url)
             and (self.auth_type == "none" or bool(self._token))
-            and (protocol != "a2a" or self.auth_type == "bearer")
         )
+
+    def auth_headers(self) -> dict[str, str]:
+        if self.auth_type == "none":
+            return {}
+        if not self._token:
+            raise ValueError("Токен внешней системы отсутствует.")
+        if self.auth_type == "api_key":
+            return {"X-API-Key": self._token}
+        return {"Authorization": f"{self.auth_type.title()} {self._token}"}
 
     async def request(
         self,
@@ -41,14 +70,8 @@ class ExternalSystem:
         extra_headers: dict[str, str] | None = None,
     ) -> httpx.Response:
         """Send a request to the configured HTTP or HTTPS endpoint."""
-        headers = dict(extra_headers or {})
-        if self.auth_type != "none":
-            if self._token is None:
-                raise RuntimeError("External system token is missing")
-            if self.auth_type == "api_key":
-                headers["X-API-Key"] = self._token
-            else:
-                headers["Authorization"] = f"{self.auth_type.title()} {self._token}"
+        headers = httpx.Headers(extra_headers)
+        headers.update(self.auth_headers())
         url = httpx.URL(self.url)
         if params is not None:
             url = url.copy_merge_params(params)

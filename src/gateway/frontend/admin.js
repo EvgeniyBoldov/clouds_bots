@@ -12,7 +12,7 @@
   const llmsUrl = '/api/v1/admin/llms';
   const outboundAuthLabels = {
     none: 'Без авторизации', bearer: 'Bearer', api_key: 'API-ключ (X-API-Key)',
-    token: 'Authorization: Token', basic: 'Basic (Base64)',
+    token: 'Authorization: Token', basic: 'Basic',
   };
   const protocolLabels = { rest: 'REST', a2a: 'A2A' };
   const tokenPurposeLabels = {
@@ -480,7 +480,6 @@
     if (!system) return 'Система не добавлена';
     if (system.protocol !== command.protocol) return 'Выбран другой тип запросов';
     if (!system.outbound_url) return 'Укажите адрес API';
-    if (command.protocol === 'a2a' && system.outbound_auth_type !== 'bearer') return 'Укажите авторизацию Bearer';
     if (system.outbound_auth_type !== 'none' && !system.outbound_token_set) return 'Укажите токен';
     return 'Подключение настроено';
   }
@@ -1089,6 +1088,7 @@
         protocol.options[0].disabled = !record || Boolean(record.protocol);
         protocol.value = record ? record.protocol || '' : 'rest';
         form.elements.outbound_auth_type.value = record?.outbound_auth_type || 'none';
+        form.elements.a2a_source.value = record?.a2a_source || '';
         form.dataset.savedAuthType = record?.outbound_token_set ? record.outbound_auth_type : '';
         updateIntegrationConnectionFields(form);
         integrationRoutes.replaceChildren();
@@ -1704,8 +1704,8 @@
     const protocol = form.elements.protocol.value;
     const isA2A = protocol === 'a2a';
     const auth = form.elements.outbound_auth_type;
-    for (const option of auth.options) option.disabled = isA2A && option.value !== 'bearer';
-    if (isA2A) auth.value = 'bearer';
+    form.elements.a2a_source.disabled = !isA2A;
+    document.getElementById('integration-a2a-source-field').hidden = !isA2A;
     form.elements.slug.disabled = !protocol;
     form.elements.slug.required = Boolean(protocol);
     form.elements.outbound_url.required = isA2A;
@@ -1715,6 +1715,8 @@
       ? 'Адрес приёма поручений A2A' : (protocol === 'rest' ? 'Базовый адрес API' : 'Адрес API');
     const needsToken = auth.value !== 'none';
     const canKeepToken = auth.value === form.dataset.savedAuthType;
+    document.getElementById('integration-outbound-token-label').textContent = auth.value === 'basic'
+      ? 'Логин:пароль' : 'Токен';
     form.elements.outbound_token.required = needsToken && !canKeepToken;
     form.elements.outbound_token.disabled = !needsToken;
     document.getElementById('integration-outbound-token-field').hidden = !needsToken;
@@ -1806,6 +1808,7 @@
       protocol,
       outbound_url: (fields.get('outbound_url') || '').trim() || null,
       outbound_auth_type: fields.get('outbound_auth_type'),
+      ...(protocol === 'a2a' ? { a2a_source: fields.get('a2a_source').trim() || null } : {}),
       ...(token ? { outbound_token: token } : {}),
       ...(removesAgents ? { delete_a2a_agents: true } : {}),
       routes,

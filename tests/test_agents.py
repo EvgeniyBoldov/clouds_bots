@@ -128,6 +128,8 @@ class FakePortal:
         self.linked: set[str] = set()
         self.scripted: list[httpx.Response] = []
         self.routes = {"/api/v1/a2a/tasks": "portal-token"}
+        self.connector = "clouds:express"
+        self.auth_type = "bearer"
         self.received_paths: list[str] = []
         self.polls: list[str] = []
         self.poll_responses: list[httpx.Response] = []
@@ -135,8 +137,12 @@ class FakePortal:
     def handler(self, request: httpx.Request) -> httpx.Response:
         path, _, task_id = request.url.path.rpartition("/") if request.method == "GET" else (request.url.path, "", "")
         assert path in self.routes, request.url
-        assert request.headers["Authorization"] == f"Bearer {self.routes[path]}"
-        assert request.headers["X-Assignment-Connector"] == "clouds:express"
+        if self.auth_type == "bearer":
+            assert request.headers["Authorization"] == f"Bearer {self.routes[path]}"
+        else:
+            assert "Authorization" not in request.headers
+            assert request.headers.get("X-API-Key") == self.routes[path]
+        assert request.headers.get("X-Assignment-Connector") == self.connector
         if request.method == "GET":
             self.polls.append(task_id)
             if self.poll_responses:
@@ -166,7 +172,8 @@ class FakePortal:
                 return 422, "validation_error", f"bad {key}"
         if "agent" in body and (not isinstance(body["agent"], str) or not body["agent"].strip()):
             return 422, "validation_error", "bad agent"
-        if body["source"].get("type") != "clouds" or not body["user"].get("clouds"):
+        expected_source = {"type": "clouds", "id": "express"} if self.connector else None
+        if body.get("source") != expected_source or not body["user"].get("clouds"):
             return 403, "initiator_required", "user.clouds is required"
         text = body["data"].get("text")
         if not isinstance(text, str) or not text.strip() or len(text) > 20000:
@@ -258,6 +265,7 @@ async def world(monkeypatch, tmp_path):
             name="Почемучка", description="",
             outbound_url="https://portal.test/api/v1/a2a/tasks",
             outbound_auth_type="bearer", outbound_token="portal-token",
+            a2a_source="clouds:express",
         )
         session.add_all([system, Bot(id=bot_id, name="Агент", cts_url="https://cts.test", secret_key="cts-secret")])
         await session.flush()
@@ -1201,6 +1209,7 @@ async def test_agent_routes_to_one_of_its_configured_external_agents(world, own_
             if own_endpoint:
                 target = await session.get(ExternalA2AAgent, targets[1]["id"])
                 target.endpoint, target.token = legacy_url, "portal-token"
+                target.a2a_source = "clouds:express"
             else:
                 system = await session.get(NotificationIntegration, world.system_id)
                 system.outbound_url = legacy_url
@@ -1282,6 +1291,29 @@ async def test_a2a_system_rejects_alias_on_save_and_resolves_existing_address(wo
     assert world.portal.received_paths == ["/api/v1/a2a/tasks"]
     async with world.sessions() as session:
         assert (await one(session, AgentTask)).status == "submitted"
+
+
+@pytest.mark.parametrize(("auth_type", "token"), [
+    ("bearer", "mlp_int_test-key"),
+    ("api_key", "service-key"),
+    ("none", None),
+])
+async def test_a2a_uses_saved_auth_without_a_source_override(world, auth_type, token):
+    url = f"/api/v1/admin/notification-integrations/{world.system_id}"
+    async with admin_client() as admin:
+        (await admin.put(url, json={
+            "name": "Почемучка", "description": "Портал", "slug": "portal", "protocol": "a2a",
+            "outbound_auth_type": auth_type, "outbound_token": token, "a2a_source": None,
+        })).raise_for_status()
+    world.portal.connector = None
+    world.portal.auth_type = auth_type
+    world.portal.routes["/api/v1/a2a/tasks"] = token
+    _, task = await delegate(world)
+    await deliver_all(world, world.botx)
+    await make_actions_due(world)
+    await deliver_all(world, world.botx)
+    assert "source" not in world.portal.requests[0]
+    assert world.portal.polls == [task.task_id]
 
 
 async def test_a2a_agents_exist_only_on_a2a_systems_and_inherit_the_connection(world):

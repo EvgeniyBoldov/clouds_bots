@@ -1,3 +1,4 @@
+import base64
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
@@ -160,7 +161,9 @@ async def test_template_requests_use_only_the_linked_external_system(gateway_cli
         assert kwargs["follow_redirects"] is False
         return httpx.AsyncClient(**kwargs, transport=httpx.MockTransport(external_api))
 
-    monkeypatch.setattr(integrations, "httpx", SimpleNamespace(URL=httpx.URL, AsyncClient=external_client))
+    monkeypatch.setattr(integrations, "httpx", SimpleNamespace(
+        URL=httpx.URL, Headers=httpx.Headers, AsyncClient=external_client,
+    ))
     monkeypatch.setattr(base, "TEMPLATE_REGISTRY", base.TEMPLATE_REGISTRY.copy())
 
     @register_template("test-external", name="Test external system")
@@ -191,10 +194,17 @@ async def test_template_requests_use_only_the_linked_external_system(gateway_cli
     assert str(requests[0].url) == f"{endpoint}/api?format=json&check=status"
     assert requests[0].headers["X-API-Key"] == "external-secret"
     assert "Authorization" not in requests[0].headers
+    basic = payload | {"outbound_auth_type": "basic"}
+    del basic["outbound_token"]
+    assert (await client.put(system_url, json=basic)).status_code == 422
+    (await client.put(system_url, json=basic | {"outbound_token": "user:pass word"})).raise_for_status()
+    assert await dispatch() == "running"
+    assert requests[-1].headers["Authorization"] == "Basic " + base64.b64encode(b"user:pass word").decode()
+    assert "X-API-Key" not in requests[-1].headers
     assert (await client.put(bot_url, json=bot_payload)).json()["external_system_id"] == system_id
     assert (await client.put(bot_url, json={**bot_payload, "external_system_id": None})).status_code == 200
     assert await dispatch() == "unlinked"
-    assert len(requests) == 1
+    assert len(requests) == 2
 
 
 async def test_connection_check_uses_saved_host_and_port(gateway_client, monkeypatch):
@@ -254,7 +264,9 @@ async def test_inherited_rest_command_resolves_its_slug_on_every_dispatch(gatewa
     def external_client(**kwargs):
         return httpx.AsyncClient(**kwargs, transport=httpx.MockTransport(external_api))
 
-    monkeypatch.setattr(integrations, "httpx", SimpleNamespace(URL=httpx.URL, AsyncClient=external_client))
+    monkeypatch.setattr(integrations, "httpx", SimpleNamespace(
+        URL=httpx.URL, Headers=httpx.Headers, AsyncClient=external_client,
+    ))
     monkeypatch.setattr(base, "TEMPLATE_REGISTRY", base.TEMPLATE_REGISTRY.copy())
 
     class StatusConnector(RestConnector):

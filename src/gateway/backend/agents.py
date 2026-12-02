@@ -257,15 +257,17 @@ def a2a_tasks_url(url: str, *, allow_custom_path: bool = False) -> str:
 
 
 class A2AClient:
-    def __init__(self, system: ExternalSystem, *, allow_custom_path: bool = False) -> None:
+    def __init__(
+        self, system: ExternalSystem, *, allow_custom_path: bool = False, source: str | None = None,
+    ) -> None:
         self.system = system
         self.url = a2a_tasks_url(system.url, allow_custom_path=allow_custom_path)
-        if system.auth_type != "bearer" or not system.token:
-            raise ValueError("Подключение A2A должно использовать авторизацию Bearer.")
-        self.headers = {
-            "Authorization": f"Bearer {system.token}",
-            "X-Assignment-Connector": f"clouds:{settings.kopatych_connector_id}",
-        }
+        self.headers = system.auth_headers()
+        self.source = None
+        if source is not None:
+            kind, separator, connector_id = source.partition(":")
+            self.source = {"type": kind, "id": connector_id} if separator else {"id": kind}
+            self.headers["X-Assignment-Connector"] = source
 
     def _log_body(self, body: str) -> str:
         token = self.system.token
@@ -362,7 +364,7 @@ def _safe_detail(response: httpx.Response) -> str:
     return f"HTTP {response.status_code}"
 
 
-def task_payload(task: AgentTask) -> dict:
+def task_payload(task: AgentTask, source: dict[str, str] | None) -> dict:
     """Build the CONTRACT.md task body from the stored delegation."""
     user: dict[str, Any] = {"clouds": task.initiator_huid}
     # Everything the gateway knows about the initiator travels with the task.
@@ -383,10 +385,11 @@ def task_payload(task: AgentTask) -> dict:
     body = {
         "task_id": task.task_id,
         "conversation_id": task.conversation_id,
-        "source": {"type": "clouds", "id": settings.kopatych_connector_id},
         "user": user,
         "data": data,
     }
+    if source is not None:
+        body["source"] = source
     agent_slug = (task.a2a_target or {}).get("slug")
     if agent_slug:
         # Identifies the selected agent inside the external system.
@@ -1069,18 +1072,21 @@ async def _task_client(session_factory, task_id: str, endpoint: str | None = Non
             if system is None or system.protocol != "a2a" or target.endpoint is not None:
                 raise TaskSubmissionRejected("a2a_target_unavailable", "Внешняя система агента A2A больше не доступна.", 404)
             address, auth_type, secret = system.outbound_url, system.outbound_auth_type, system.outbound_token
+            source = system.a2a_source
         else:
             address, auth_type, secret = target.endpoint, "bearer", target.token
+            source = target.a2a_source
         if not address:
             raise TaskSubmissionRejected("a2a_target_unavailable", "Адрес приёма поручения A2A изменился.", 404)
         connection = ExternalSystem(target.integration_id, target.name, address, auth_type, secret)
     elif system and system.protocol != "rest" and system.outbound_url:
         connection = ExternalSystem(system.id, system.name, system.outbound_url, system.outbound_auth_type, system.outbound_token)
+        source = system.a2a_source
     else:
         raise TaskSubmissionRejected("portal_not_configured", "Внешняя система A2A не настроена для этого поручения.", 404)
     try:
         allow_custom_path = task.a2a_target is not None or (system is not None and system.protocol == "a2a")
-        client = A2AClient(connection, allow_custom_path=allow_custom_path)
+        client = A2AClient(connection, allow_custom_path=allow_custom_path, source=source)
         if task.a2a_target is not None:
             selected_endpoint = task.a2a_target["endpoint"]
             if selected_endpoint != connection.url and (
@@ -1100,7 +1106,7 @@ async def _task_client(session_factory, task_id: str, endpoint: str | None = Non
 async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
     try:
         task, client = await _task_client(session_factory, snapshot["task_id"])
-        body = task_payload(task)
+        body = task_payload(task, client.source)
         recovered = False
         if snapshot["payload"].get("recover_before_polling"):
             try:

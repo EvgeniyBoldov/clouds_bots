@@ -262,13 +262,18 @@
               <option value="bearer">Bearer</option>
               <option value="api_key">API-ключ (X-API-Key)</option>
               <option value="token">Authorization: Token</option>
-              <option value="basic">Basic (Base64)</option>
+              <option value="basic">Basic</option>
             </select>
           </div>
           <div class="form-field" id="integration-outbound-token-field" hidden>
-            <label class="field-label" for="integration-outbound-token">Токен</label>
+            <label class="field-label" id="integration-outbound-token-label" for="integration-outbound-token">Токен</label>
             <input id="integration-outbound-token" name="outbound_token" type="password" maxlength="4096" autocomplete="new-password">
-            <p id="integration-outbound-token-help" class="field-help" hidden>Оставьте пустым, чтобы сохранить токен.</p>
+            <p id="integration-outbound-token-help" class="field-help" hidden>Оставьте пустым, чтобы сохранить учётные данные.</p>
+          </div>
+          <div class="form-field" id="integration-a2a-source-field" hidden>
+            <label class="field-label" for="integration-a2a-source">Идентификатор источника A2A</label>
+            <input id="integration-a2a-source" name="a2a_source" type="text" maxlength="97" autocomplete="off">
+            <p class="field-help">Для Почемучки с токеном интеграции оставьте пустым. Укажите ID, если принимающая система требует X-Assignment-Connector.</p>
           </div>
           <fieldset class="route-settings form-field-wide">
             <legend>Уведомления в BotX</legend>

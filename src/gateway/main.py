@@ -47,6 +47,7 @@ from .backend.botx_client import (
 from .backend.chats import personal_chat_for_user, reconcile_bot_chats_periodically, record_chat
 from .backend.config import settings
 from .backend.integrations import (
+    A2A_SOURCE_PATTERN,
     EXTERNAL_SLUG_PATTERN,
     EchoHandler,
     ExternalAuthType,
@@ -54,6 +55,7 @@ from .backend.integrations import (
     ExternalSystem,
     HandlerRequest,
     HttpHandler,
+    encode_basic_credentials,
 )
 from .backend.models import (
     Agent,
@@ -1791,7 +1793,7 @@ async def save_external_a2a_agent(integration_id: int, req: ExternalA2ARequest, 
                 raise HTTPException(409, "Этот слаг уже используется другим агентом системы.")
         # The connection is the system's; a legacy own endpoint is dropped on save.
         target.name, target.description, target.slug = req.name, req.description, req.slug
-        target.endpoint, target.token = None, None
+        target.endpoint, target.token, target.a2a_source = None, None, None
         await session.flush()
         return external_a2a_info(target)
 
@@ -1834,6 +1836,7 @@ class NotificationIntegrationRequest(BaseModel):
     outbound_url: AnyHttpUrl | None = None
     outbound_auth_type: ExternalAuthType = "none"
     outbound_token: SecretStr | None = None
+    a2a_source: str | None = Field(default=None, pattern=A2A_SOURCE_PATTERN)
     # Confirms deleting the system's A2A agents when the protocol leaves A2A.
     delete_a2a_agents: bool = False
 
@@ -1907,7 +1910,7 @@ async def list_notification_integrations():
                 "slug": row.slug, "protocol": row.protocol,
                 "created_at": row.created_at, "tokens": [], "routes": [], "a2a_agents": [],
                 "outbound_url": row.outbound_url, "outbound_auth_type": row.outbound_auth_type,
-                "outbound_token_set": bool(row.outbound_token),
+                "outbound_token_set": bool(row.outbound_token), "a2a_source": row.a2a_source,
             })
             if token:
                 integration["tokens"].append(notification_token_info(token))
@@ -1970,25 +1973,39 @@ async def replace_notification_routes(session, integration_id: int, inputs: list
             route.chat_ids = list(dict.fromkeys(str(chat_id) for chat_id in item.chat_ids))
 
 
+def validate_outbound_credentials(auth_type: ExternalAuthType, secret: SecretStr | None) -> str | None:
+    token = secret.get_secret_value() if secret is not None else None
+    if auth_type == "none":
+        if token is not None:
+            raise HTTPException(422, "Токен не нужен для авторизации без токена.")
+        return None
+    if token is None or not 1 <= len(token) <= 4096:
+        raise HTTPException(422, "Укажите учётные данные для выбранного типа авторизации.")
+    if auth_type == "basic":
+        try:
+            return encode_basic_credentials(token)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    if any(not 33 <= ord(char) <= 126 for char in token):
+        raise HTTPException(422, "Токен должен содержать печатные ASCII-символы без пробелов.")
+    return token
+
+
 def update_outbound_settings(row: NotificationIntegration, req: NotificationIntegrationRequest):
     if "outbound_url" in req.model_fields_set:
         row.outbound_url = str(req.outbound_url) if req.outbound_url is not None else None
     auth_type = req.outbound_auth_type if "outbound_auth_type" in req.model_fields_set else row.outbound_auth_type
     token = row.outbound_token
-    if "outbound_token" in req.model_fields_set:
-        token = req.outbound_token.get_secret_value() if req.outbound_token is not None else None
-        if token is not None and (
-            not 1 <= len(token) <= 4096 or any(not 33 <= ord(char) <= 126 for char in token)
-        ):
-            raise HTTPException(422, "Токен должен содержать от 1 до 4096 печатных ASCII-символов без пробелов.")
-    if auth_type == "none":
-        if req.outbound_token is not None:
-            raise HTTPException(422, "Выберите тип авторизации для токена.")
+    if "outbound_token" in req.model_fields_set or auth_type != row.outbound_auth_type:
+        token = validate_outbound_credentials(auth_type, req.outbound_token)
+    elif auth_type == "none":
         token = None
     elif token is None:
         raise HTTPException(422, "Укажите токен для выбранного типа авторизации.")
     row.outbound_auth_type = auth_type
     row.outbound_token = token
+    if "a2a_source" in req.model_fields_set:
+        row.a2a_source = req.a2a_source
 
 
 def validate_a2a_connection(row: NotificationIntegration, *, validate_path: bool = False):
@@ -1999,8 +2016,6 @@ def validate_a2a_connection(row: NotificationIntegration, *, validate_path: bool
             raise HTTPException(422, str(exc)) from exc
         if validate_path and endpoint.rstrip("/") != row.outbound_url.rstrip("/"):
             raise HTTPException(422, f"Укажите полный адрес приёма поручений A2A, например {endpoint}.")
-        if row.outbound_auth_type != "bearer" or not row.outbound_token:
-            raise HTTPException(422, "Для подключения A2A укажите Bearer-токен.")
 
 
 async def save_system_connection(session, row: NotificationIntegration, req: NotificationIntegrationRequest):
@@ -2014,6 +2029,10 @@ async def save_system_connection(session, row: NotificationIntegration, req: Not
         row.protocol = req.protocol
     if (row.slug is None) != (row.protocol is None):
         raise HTTPException(422, "Укажите слаг и тип подключения внешней системы.")
+    if row.protocol == "a2a" and previous_protocol != "a2a" and (
+        row.outbound_auth_type == "none" and "outbound_auth_type" not in req.model_fields_set
+    ):
+        raise HTTPException(422, "Выберите тип авторизации для подключения A2A.")
     update_outbound_settings(row, req)
     validate_a2a_connection(
         row, validate_path="outbound_url" in req.model_fields_set or previous_protocol != row.protocol,
@@ -2060,12 +2079,7 @@ async def update_notification_integration(integration_id: NotificationPathId, re
 
 @app.patch(_INTEGRATIONS_URL + "/{integration_id}/access-token", dependencies=[Depends(authorized)], status_code=204)
 async def set_integration_access(integration_id: NotificationPathId, req: IntegrationAccessRequest):
-    token = req.outbound_token.get_secret_value() if req.outbound_token is not None else None
-    if req.outbound_auth_type == "none":
-        if token is not None:
-            raise HTTPException(422, "Токен не нужен для авторизации без токена.")
-    elif token is None or not 1 <= len(token) <= 4096 or any(not 33 <= ord(char) <= 126 for char in token):
-        raise HTTPException(422, "Укажите токен из 1–4096 печатных ASCII-символов без пробелов.")
+    token = validate_outbound_credentials(req.outbound_auth_type, req.outbound_token)
     async with Session.begin() as session:
         row = await session.get(NotificationIntegration, integration_id, with_for_update=True)
         if row is None:

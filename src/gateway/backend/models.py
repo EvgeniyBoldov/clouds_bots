@@ -126,6 +126,7 @@ class NotificationIntegration(Base):
     outbound_url: Mapped[str | None] = mapped_column(String(2048))
     outbound_auth_type: Mapped[str] = mapped_column(String(16), default="none", server_default="none")
     outbound_token: Mapped[str | None] = mapped_column(Text)
+    a2a_source: Mapped[str | None] = mapped_column(String(97))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -142,6 +143,7 @@ class ExternalA2AAgent(Base):
     # Legacy agents kept their own route; new ones inherit the system's connection.
     endpoint: Mapped[str | None] = mapped_column(String(2048))
     token: Mapped[str | None] = mapped_column(Text)
+    a2a_source: Mapped[str | None] = mapped_column(String(97))
     __table_args__ = (
         UniqueConstraint("integration_id", "endpoint", name="uq_external_a2a_agent_route"),
         Index("uq_external_a2a_agent_slug", "integration_id", "slug", unique=True),
