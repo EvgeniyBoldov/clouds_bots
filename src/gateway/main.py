@@ -37,8 +37,14 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from .backend import agents, assignments
 from .backend.bot import account_provider, bot
-from .backend.botx_client import BotXClient, BotXClientError, BotXConnectionError, BotXHTTPError
-from .backend.chats import personal_chat_for_user, reconcile_bot_chats_periodically
+from .backend.botx_client import (
+    BotXClient,
+    BotXClientError,
+    BotXConnectionError,
+    BotXHTTPError,
+    BotXTimeoutError,
+)
+from .backend.chats import personal_chat_for_user, reconcile_bot_chats_periodically, record_chat
 from .backend.config import settings
 from .backend.integrations import (
     EXTERNAL_SLUG_PATTERN,
@@ -93,8 +99,9 @@ Session = async_sessionmaker(engine, expire_on_commit=False)
 async def startup():
     if not settings.botx_verify_tls:
         logger.warning(
-            "BotX TLS certificate verification is disabled; "
-            "set GATEWAY_BOTX_VERIFY_TLS=true when CTS presents a trusted certificate"
+            "BotX/external-system TLS certificate verification is disabled; "
+            "set GATEWAY_BOTX_VERIFY_TLS=true when CTS and external systems "
+            "present trusted certificates"
         )
     async with Session() as session:
         for item in json.loads(settings.bot_accounts_json):
@@ -324,7 +331,10 @@ async def dispatch_queued_message(
                   "sender_name": payload.get("sender_name"),
                   "sender_timezone": payload.get("sender_timezone"),
                   "sender_ad_login": payload.get("sender_ad_login"),
-                  "sender_ad_domain": payload.get("sender_ad_domain")},
+                  "sender_ad_domain": payload.get("sender_ad_domain"),
+                  # Сохранённые данные чата: для созданных через API чатов —
+                  # полный запрос создания (create_request/create_members).
+                  "chat_settings": payload.get("chat_settings")},
         internal_bot_id=str(bot_record.id),
     )
     return await dispatch_internal_bot_message(bot_record, request)
@@ -359,7 +369,11 @@ async def job_worker(bot_client):
 
 async def recover_jobs_and_work(bot_client):
     async with Session.begin() as session:
-        await session.execute(text("UPDATE jobs SET status='pending' WHERE status='processing'"))
+        # Jobs that were mid-flight restart immediately: their retry delay
+        # belonged to the previous process.
+        await session.execute(text(
+            "UPDATE jobs SET status='pending', retry_at=NULL WHERE status='processing'"
+        ))
     async with asyncio.TaskGroup() as workers:
         workers.create_task(process_jobs(bot_client))
         workers.create_task(assignments.poll_portal_runs(Session, bot_client))
@@ -375,11 +389,56 @@ async def deliver_notification(
         await client.send_notification(chat_id, text)
 
 
+async def process_create_chat_job(session_factory, payload: dict) -> tuple[uuid.UUID, list[dict]]:
+    """Создать чат по заданию: резолвит почты, создаёт чат, назначает админов.
+
+    Возвращает (chat_id, участники). Весь исходный JSON сохраняется в карточке
+    чата (``settings``), откуда бот читает данные в будущих сообщениях.
+    """
+    request = payload["request"]
+    bot_id = uuid.UUID(payload["bot_id"])
+    async with session_factory() as session:
+        bot = await session.get(Bot, bot_id)
+        if not bot or not bot.enabled or not bot.cts_url or not bot.secret_key:
+            raise ValueError("Chat-creation BotX is unavailable")
+    members: list[dict] = []
+    async with BotXClient(bot_id=bot_id, cts_url=bot.cts_url, secret_key=bot.secret_key) as client:
+        for user in request["users"]:
+            resolved = await client.find_user_by_email(user["mail"])
+            if resolved is None:
+                raise ValueError(f"User {user['mail']} was not found on this eXpress server")
+            members.append({"mail": user["mail"], "user_huid": str(botx_user_huid(resolved)), "role": user["role"]})
+        chat_id = await client.create_chat(
+            request["chat_name"], "group_chat", [uuid.UUID(member["user_huid"]) for member in members],
+        )
+        admins = [uuid.UUID(member["user_huid"]) for member in members if member["role"] == "admin"]
+        if admins:
+            await client.add_chat_admins(chat_id, admins)
+    async with session_factory.begin() as session:
+        chat = await record_chat(session, bot_id, chat_id, "group")
+        chat.settings = {
+            **chat.settings,
+            "create_request": request,
+            "create_members": members,
+        }
+    return chat_id, members
+
+
+def _botx_unavailable(exc: Exception) -> bool:
+    """Доступность CTS: таймауты, обрывы связи и серверные ошибки — лечится повтором."""
+    if isinstance(exc, (BotXConnectionError, BotXTimeoutError, TimeoutError)):
+        return True
+    return isinstance(exc, BotXHTTPError) and exc.status_code >= 500
+
+
 async def process_jobs(bot_client):
     while True:
         async with Session() as session:
             async with session.begin():
-                job = await session.scalar(select(Job).where(Job.status == "pending").order_by(Job.id).with_for_update(skip_locked=True).limit(1))
+                job = await session.scalar(select(Job).where(
+                    Job.status == "pending",
+                    or_(Job.retry_at.is_(None), Job.retry_at <= datetime.now(UTC)),
+                ).order_by(Job.id).with_for_update(skip_locked=True).limit(1))
                 if job:
                     job.status = "processing"
                     job.attempts += 1
@@ -390,10 +449,13 @@ async def process_jobs(bot_client):
                 continue
 
             delivered_message_id = None
+            created_chat_id = None
+            created_members = None
             kind = payload.get("kind")
             user_huid = payload.get("user_huid") if kind == "notification" else None
             reply_to_log = None
             test_reply = None
+            retry_at = None
             try:
                 if kind == "test_message":
                     async with session.begin():
@@ -406,6 +468,9 @@ async def process_jobs(bot_client):
                     output = ""
                 elif kind == "assignment_event":
                     delivered_message_id = await assignments.deliver_assignment_event(Session, bot_client, payload)
+                    output = ""
+                elif kind == "create_chat":
+                    created_chat_id, created_members = await process_create_chat_job(Session, payload)
                     output = ""
                 elif kind in {"summary", "message"}:
                     async with session.begin():
@@ -445,8 +510,21 @@ async def process_jobs(bot_client):
                             timeout=20,
                         )
             except Exception as exc:  # noqa: BLE001 - any failure must be recorded, not crash the loop
-                status = "pending" if attempts < 3 else "failed"
-                delivery_error = "timeout" if isinstance(exc, TimeoutError) else "send_failed"
+                if _botx_unavailable(exc):
+                    # Доступность BotX: повторяем с нарастающей паузой, пока CTS
+                    # не ответит; задание не теряется.
+                    status = "pending"
+                    delivery_error = "botx_unavailable"
+                    retry_at = datetime.now(UTC) + timedelta(
+                        seconds=min(15 * 2 ** max(attempts - 1, 0), 300),
+                    )
+                elif isinstance(exc, BotXHTTPError) and exc.status_code in {401, 403}:
+                    # Авторизация отклонена CTS: повторы бессмысленны.
+                    status = "failed"
+                    delivery_error = "botx_unauthorized" if exc.status_code == 401 else "botx_forbidden"
+                else:
+                    status = "pending" if attempts < 3 else "failed"
+                    delivery_error = "timeout" if isinstance(exc, TimeoutError) else "send_failed"
                 if user_huid and isinstance(exc, BotXHTTPError) and exc.status_code == 404:
                     delivery_error = "chat_not_found"
                 logger.warning(
@@ -478,7 +556,18 @@ async def process_jobs(bot_client):
                             Chat.user_huid == uuid.UUID(user_huid),
                         ).values(available=False))
                     record.status = status
-                    if kind in {"notification", "assignment_event"}:
+                    record.retry_at = retry_at
+                    if kind == "create_chat":
+                        if created_chat_id is not None:
+                            record.chat_id = created_chat_id
+                        record.payload = {
+                            **payload,
+                            **({"chat_id": str(created_chat_id), "members": created_members}
+                               if created_chat_id is not None else {}),
+                            **({"delivery_error": delivery_error} if delivery_error else {}),
+                            **({"delivered_at": datetime.now(UTC).isoformat()} if status == "completed" else {}),
+                        }
+                    elif kind in {"notification", "assignment_event"}:
                         record.payload = {
                             **payload, "delivery_error": delivery_error,
                             **({"delivered_at": datetime.now(UTC).isoformat()} if status == "completed" else {}),
@@ -1913,8 +2002,9 @@ def validate_a2a_connection(row: NotificationIntegration):
 async def save_system_connection(session, row: NotificationIntegration, req: NotificationIntegrationRequest):
     previous_protocol = row.protocol
     if req.slug is not None:
-        if row.slug is not None and req.slug != row.slug:
-            raise HTTPException(409, "Слаг внешней системы уже используется как постоянный идентификатор.")
+        # The slug binds bot commands to the system (external_system="slug"),
+        # so changes take effect for the next dispatch. Uniqueness is enforced
+        # by the unique index and reported as a 409 below.
         row.slug = req.slug
     if req.protocol is not None:
         row.protocol = req.protocol
@@ -2095,7 +2185,7 @@ async def _delivery_logs(session, before_id, scope):
         select(Job, NotificationToken.prefix, Bot.name)
         .outerjoin(NotificationToken, Job.notification_token_id == NotificationToken.id)
         .join(Bot, Job.bot_id == Bot.id)
-        .where(scope, or_(Job.payload["kind"].as_string().in_(("notification", "assignment_event")),
+        .where(scope, or_(Job.payload["kind"].as_string().in_(("notification", "assignment_event", "create_chat")),
                           Job.payload["bot_reply"].as_boolean().is_(True)))
         .order_by(Job.id.desc()).limit(51)
     )
@@ -2370,7 +2460,7 @@ async def notification_status(
 ):
     async with Session() as session:
         job = await session.get(Job, job_id)
-        if not job or job.payload.get("kind") != "notification":
+        if not job or job.payload.get("kind") not in {"notification", "create_chat"}:
             raise HTTPException(404, "Notification not found")
         if token:
             owner = await session.get(NotificationToken, job.notification_token_id) if job.notification_token_id else None
@@ -2382,7 +2472,15 @@ async def notification_status(
                 )
             ):
                 raise HTTPException(404, "Notification not found")
-        return {"job_id": job.id, "status": job.status, "attempts": job.attempts}
+        result = {"job_id": job.id, "status": job.status, "attempts": job.attempts}
+        if job.payload.get("kind") == "create_chat":
+            # Создание чата: результат появляется после отработки задания.
+            result.update({
+                "chat_id": job.payload.get("chat_id"),
+                "members": job.payload.get("members"),
+                "delivery_error": job.payload.get("delivery_error"),
+            })
+        return result
 
 
 async def authorize_run(session, token: NotificationToken, run_id: uuid.UUID) -> KopatychRun:
@@ -2454,6 +2552,81 @@ async def send_chat_message(
     return await enqueue_message(SendMessageRequest(
         text=req.text, bot_id=req.bot_id, chat_id=chat_id,
     ), token)
+
+
+class ChatMemberRequest(BaseModel):
+    mail: str = Field(min_length=3, max_length=320)
+    role: Literal["admin", "user"] = "user"
+
+    @field_validator("mail")
+    @classmethod
+    def validate_mail(cls, value: str) -> str:
+        value = value.strip().casefold()
+        if "@" not in value or any(char.isspace() for char in value):
+            raise ValueError("Email address is invalid")
+        return value
+
+
+class CreateChatRequest(BaseModel):
+    chat_name: str = Field(min_length=1, max_length=200)
+    # Accepted for compatibility; must match the token's BotX route when given.
+    bot_id: uuid.UUID | None = None
+    users: list[ChatMemberRequest] = Field(min_length=1, max_length=100)
+
+    @field_validator("chat_name")
+    @classmethod
+    def validate_chat_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value or "\x00" in value:
+            raise ValueError("Chat name is required")
+        return value
+
+    @model_validator(mode="after")
+    def validate_members(self) -> "CreateChatRequest":
+        mails = [user.mail for user in self.users]
+        if len(set(mails)) != len(mails):
+            raise ValueError("Duplicate emails in the member list")
+        return self
+
+
+@app.post("/api/v1/chats", status_code=202, summary="Queue a group chat creation on the bot's BotX")
+async def create_group_chat(
+    req: CreateChatRequest,
+    token: NotificationToken = Depends(authorized_notification),  # noqa: B008
+):
+    """Поставить в очередь создание группового чата от имени внутреннего бота.
+
+    Обработка возможна только по ключу внешней системы, привязанному к
+    маршруту BotX с внутренним ботом: бот определяется ключом. Весь JSON
+    запроса сохраняется в задании, а после создания — в карточке чата, откуда
+    бот может читать данные (``metadata["chat_settings"]`` во входящих
+    сообщениях). Недоступность BotX не теряет задание: воркер повторяет
+    создание с нарастающей паузой, пока CTS не ответит.
+    """
+    if token is None:
+        raise HTTPException(401, "Integration token required")
+    if token.bot_id is None:
+        raise HTTPException(422, "A route-scoped token is required: it selects the BotX of the internal bot")
+    if req.bot_id is not None and req.bot_id != token.bot_id:
+        raise HTTPException(403, "bot_id does not match the token's BotX route")
+    bot_id = token.bot_id
+    async with Session.begin() as session:
+        if not await allows_notification(session, token, bot_id, None, user_targeted=True):
+            raise HTTPException(403, "System is not authorized to act on this BotX")
+        record = await session.get(Bot, bot_id)
+        if not record or not record.enabled or not record.cts_url or not record.secret_key:
+            raise HTTPException(404, "Bot not found or not connected")
+        internal = await session.scalar(select(InternalBot).where(InternalBot.botx_id == bot_id))
+        if internal is None:
+            raise HTTPException(409, "This BotX connection has no internal bot; chat creation requires one")
+        job = Job(
+            bot_id=bot_id, chat_id=uuid.uuid4(),
+            payload={"kind": "create_chat", "bot_id": str(bot_id), "request": req.model_dump(mode="json")},
+            notification_token_id=token.id,
+        )
+        session.add(job)
+        await session.flush()
+    return {"job_id": job.id, "status": "pending"}
 
 
 class UserLookupRequest(BaseModel):

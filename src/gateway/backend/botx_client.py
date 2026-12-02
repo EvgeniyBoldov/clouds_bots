@@ -252,6 +252,20 @@ class BotXClient:
         except (TypeError, ValueError) as exc:
             raise BotXResponseError("BotX chats/create result is missing a usable chat_id") from exc
 
+    async def add_chat_admins(self, chat_id: uuid.UUID, user_huids: list[uuid.UUID]) -> None:
+        """POST /api/v3/botx/chats/add_admin — appoint chat administrators."""
+        self._result(
+            await self._request(
+                "POST",
+                "api/v3/botx/chats/add_admin",
+                json_body={
+                    "group_chat_id": str(chat_id),
+                    "user_huids": [str(huid) for huid in user_huids],
+                },
+            ),
+            "chats/add_admin",
+        )
+
     async def send_notification(
         self, chat_id: uuid.UUID, text: str, *, mention_huid: uuid.UUID | None = None,
     ) -> dict:

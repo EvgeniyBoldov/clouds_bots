@@ -14,7 +14,7 @@ from sqlalchemy.ext.compiler import compiles
 from gateway import main
 from gateway.backend import chats
 from gateway.backend.bot import incoming_message
-from gateway.backend.botx_client import BotXConnectionError
+from gateway.backend.botx_client import BotXConnectionError, BotXHTTPError
 from gateway.backend.models import (
     Base,
     Bot,
@@ -142,6 +142,7 @@ async def test_notifications_are_queued_and_forwarded_after_incoming_jobs(monkey
 class FakeBotXClient:
     users: ClassVar[dict] = {}
     created: ClassVar[list] = []
+    admins: ClassVar[list] = []
     failure: ClassVar[Exception | None] = None
     personal: ClassVar[dict] = {}
 
@@ -165,6 +166,11 @@ class FakeBotXClient:
         chat_id = uuid4()
         FakeBotXClient.created.append((name, chat_type, tuple(members), chat_id))
         return chat_id
+
+    async def add_chat_admins(self, chat_id, user_huids):
+        if FakeBotXClient.failure:
+            raise FakeBotXClient.failure
+        FakeBotXClient.admins.append((chat_id, tuple(user_huids)))
 
     async def find_personal_chat(self, user_huid):
         return self.personal.get(user_huid)
@@ -663,4 +669,260 @@ async def test_run_notifications_go_to_the_author_personal_chat(monkeypatch, tmp
     finally:
         FakeBotXClient.users, FakeBotXClient.created, FakeBotXClient.failure = {}, [], None
         FakeBotXClient.personal = {}
+        await engine.dispose()
+
+
+async def test_group_chat_creation_contract(monkeypatch, tmp_path):
+    """POST /api/v1/chats: только токен маршрута с внутренним ботом, асинхронно."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'chats-create.db'}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(main, "Session", sessions)
+    monkeypatch.setattr(main.settings, "admin_token", "admin-secret")
+    monkeypatch.setattr(main.settings, "worker_poll_seconds", 0.01)
+    monkeypatch.setattr(main, "BotXClient", FakeBotXClient)
+    monkeypatch.setattr(chats, "BotXClient", FakeBotXClient)
+
+    bot_id, handlerless_id, admin_huid, member_huid = uuid4(), uuid4(), uuid4(), uuid4()
+    FakeBotXClient.users = {
+        "admin@example.org": {"user_huid": str(admin_huid)},
+        "member@example.org": {"user_huid": str(member_huid)},
+    }
+    secret, system_secret = "ntf_chat-route-secret", "ntf_chat-system-secret"
+    admin = {"X-Admin-Token": "admin-secret"}
+
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with sessions.begin() as session:
+            session.add_all([
+                Bot(id=bot_id, name="Chat bot", cts_url="https://cts.test", secret_key="secret"),
+                Bot(id=handlerless_id, name="Send-only", cts_url="https://cts.test", secret_key="secret"),
+                NotificationIntegration(name="Ops", description="Chat creation"),
+                NotificationIntegration(name="Other", description="No handler bot"),
+            ])
+            await session.flush()
+            system, other = (await session.scalars(
+                select(NotificationIntegration).order_by(NotificationIntegration.id)
+            )).all()
+            session.add_all([
+                InternalBot(botx_id=bot_id, name="Chat bot"),
+                # Маршрут на BotX без внутреннего бота: создание чата невозможно.
+                NotificationRoute(integration_id=other.id, bot_id=handlerless_id, chat_ids=[]),
+                NotificationRoute(integration_id=system.id, bot_id=bot_id, chat_ids=[]),
+                NotificationToken(
+                    integration_id=system.id, digest=main.notification_token_digest(system_secret),
+                    prefix="ntf_chat-system",
+                ),
+                NotificationToken(
+                    integration_id=system.id, bot_id=bot_id,
+                    digest=main.notification_token_digest(secret), prefix="ntf_chat",
+                ),
+                NotificationToken(
+                    integration_id=other.id, bot_id=handlerless_id,
+                    digest=main.notification_token_digest("ntf_handlerless-secret"),
+                    prefix="ntf_handlerless",
+                ),
+            ])
+
+        scoped = {"X-API-Key": secret}
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Только ключ внешней системы: админ и окружение не подходят.
+            assert (await client.post("/api/v1/chats", headers=admin, json={
+                "chat_name": "Ops", "users": [{"mail": "member@example.org"}],
+            })).status_code == 401
+            # Системный ключ не привязан к маршруту и не определяет BotX.
+            assert (await client.post("/api/v1/chats", headers={"X-API-Key": system_secret}, json={
+                "chat_name": "Ops", "bot_id": str(bot_id), "users": [{"mail": "member@example.org"}],
+            })).status_code == 422
+            # Явный bot_id должен совпадать с маршрутом ключа.
+            assert (await client.post("/api/v1/chats", headers=scoped, json={
+                "chat_name": "Ops", "bot_id": str(uuid4()), "users": [{"mail": "member@example.org"}],
+            })).status_code == 403
+            # У BotX нет внутреннего бота — обрабатывать запрос некому.
+            assert (await client.post("/api/v1/chats", headers={"X-API-Key": "ntf_handlerless-secret"}, json={
+                "chat_name": "Ops", "users": [{"mail": "member@example.org"}],
+            })).status_code == 409
+            # Валидация тела.
+            assert (await client.post("/api/v1/chats", headers=scoped, json={
+                "chat_name": "Ops", "users": [],
+            })).status_code == 422
+            assert (await client.post("/api/v1/chats", headers=scoped, json={
+                "chat_name": "Ops", "users": [{"mail": "member@example.org", "role": "boss"}],
+            })).status_code == 422
+            assert (await client.post("/api/v1/chats", headers=scoped, json={
+                "chat_name": "Ops", "users": [
+                    {"mail": "member@example.org"},
+                    {"mail": "member@example.org", "role": "admin"},
+                ],
+            })).status_code == 422
+            assert FakeBotXClient.created == []
+
+            accepted = await client.post("/api/v1/chats", headers=scoped, json={
+                "chat_name": "Ops канал",
+                "users": [
+                    {"mail": "admin@example.org", "role": "admin"},
+                    {"mail": "member@example.org", "role": "user"},
+                ],
+            })
+            assert accepted.status_code == 202, accepted.text
+            job_id = accepted.json()["job_id"]
+            assert accepted.json()["status"] == "pending"
+
+        send = AsyncMock()
+        worker = asyncio.create_task(main.process_jobs(SimpleNamespace(send_message=send)))
+        try:
+            async with asyncio.timeout(5):
+                while True:
+                    async with sessions() as session:
+                        job = await session.get(Job, job_id)
+                        if job.status == "completed":
+                            break
+                    await asyncio.sleep(0.01)
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+
+        chat_id = FakeBotXClient.created[0][3]
+        assert FakeBotXClient.created == [
+            ("Ops канал", "group_chat", (admin_huid, member_huid), chat_id),
+        ]
+        assert FakeBotXClient.admins == [(chat_id, (admin_huid,))]
+        async with sessions() as session:
+            chat = await session.scalar(select(Chat).where(Chat.bot_id == bot_id, Chat.chat_id == chat_id))
+            assert chat.chat_type == "group" and chat.available
+            # Весь JSON запроса сохранён в карточке чата для будущего чтения ботом.
+            assert chat.settings["create_request"] == {
+                "chat_name": "Ops канал",
+                "bot_id": None,
+                "users": [
+                    {"mail": "admin@example.org", "role": "admin"},
+                    {"mail": "member@example.org", "role": "user"},
+                ],
+            }
+            assert chat.settings["create_members"] == [
+                {"mail": "admin@example.org", "user_huid": str(admin_huid), "role": "admin"},
+                {"mail": "member@example.org", "user_huid": str(member_huid), "role": "user"},
+            ]
+            job = await session.get(Job, job_id)
+            assert job.chat_id == chat_id
+            assert job.payload["chat_id"] == str(chat_id)
+            assert job.payload["members"] == chat.settings["create_members"]
+
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            status = await client.get(f"/api/v1/messages/{job_id}", headers=scoped)
+            assert status.status_code == 200
+            assert status.json()["status"] == "completed"
+            assert status.json()["chat_id"] == str(chat_id)
+            # Чужой ключ своей системы не видит задание.
+            assert (await client.get(f"/api/v1/messages/{job_id}", headers={
+                "X-API-Key": "ntf_handlerless-secret",
+            })).status_code == 404
+    finally:
+        FakeBotXClient.users, FakeBotXClient.created, FakeBotXClient.failure = {}, [], None
+        FakeBotXClient.admins, FakeBotXClient.personal = [], {}
+        await engine.dispose()
+
+
+async def test_chat_creation_retries_while_botx_is_unavailable(monkeypatch, tmp_path):
+    """Недоступность BotX — повтор с паузой; авторизация — сразу failed."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'chats-retry.db'}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(main, "Session", sessions)
+    monkeypatch.setattr(main.settings, "worker_poll_seconds", 0.01)
+    monkeypatch.setattr(main, "BotXClient", FakeBotXClient)
+    monkeypatch.setattr(chats, "BotXClient", FakeBotXClient)
+
+    bot_id, user_huid = uuid4(), uuid4()
+    FakeBotXClient.users = {"user@example.org": {"user_huid": str(user_huid)}}
+    secret = "ntf_retry-route-secret"
+
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with sessions.begin() as session:
+            session.add_all([
+                Bot(id=bot_id, name="Chat bot", cts_url="https://cts.test", secret_key="secret"),
+                NotificationIntegration(name="Ops", description=""),
+            ])
+            await session.flush()
+            system = await session.scalar(select(NotificationIntegration))
+            session.add_all([
+                InternalBot(botx_id=bot_id, name="Chat bot"),
+                NotificationRoute(integration_id=system.id, bot_id=bot_id, chat_ids=[]),
+                NotificationToken(
+                    integration_id=system.id, bot_id=bot_id,
+                    digest=main.notification_token_digest(secret), prefix="ntf_retry",
+                ),
+            ])
+
+        headers = {"X-API-Key": secret}
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            accepted = await client.post("/api/v1/chats", headers=headers, json={
+                "chat_name": "Ops", "users": [{"mail": "user@example.org", "role": "admin"}],
+            })
+            assert accepted.status_code == 202
+            job_id = accepted.json()["job_id"]
+
+        send = AsyncMock()
+        FakeBotXClient.failure = BotXConnectionError("CTS is down")
+        worker = asyncio.create_task(main.process_jobs(SimpleNamespace(send_message=send)))
+        try:
+            # Пока CTS недоступен, задание остаётся в очереди с паузой повтора.
+            async with asyncio.timeout(5):
+                while True:
+                    async with sessions() as session:
+                        job = await session.get(Job, job_id)
+                        if job.attempts >= 1 and job.status == "pending":
+                            break
+                    await asyncio.sleep(0.01)
+            async with sessions() as session:
+                job = await session.get(Job, job_id)
+                assert job.retry_at is not None
+                assert job.payload["delivery_error"] == "botx_unavailable"
+                assert FakeBotXClient.created == []
+
+            # CTS снова доступен: форсируем немедленный повтор — задание доходит.
+            FakeBotXClient.failure = None
+            async with sessions.begin() as session:
+                job = await session.get(Job, job_id)
+                job.retry_at = None
+            async with asyncio.timeout(5):
+                while True:
+                    async with sessions() as session:
+                        job = await session.get(Job, job_id)
+                        if job.status == "completed":
+                            break
+                    await asyncio.sleep(0.01)
+            assert len(FakeBotXClient.created) == 1
+
+            # Отказ авторизации не ретраится: задание сразу failed.
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                rejected = await client.post("/api/v1/chats", headers=headers, json={
+                    "chat_name": "Second", "users": [{"mail": "user@example.org"}],
+                })
+                assert rejected.status_code == 202
+                second_id = rejected.json()["job_id"]
+            FakeBotXClient.failure = BotXHTTPError("POST", "https://cts.test/api/v3/botx/chats/create", 401, "{}")
+            async with asyncio.timeout(5):
+                while True:
+                    async with sessions() as session:
+                        job = await session.get(Job, second_id)
+                        if job.status == "failed":
+                            break
+                    await asyncio.sleep(0.01)
+            async with sessions() as session:
+                job = await session.get(Job, second_id)
+                assert job.attempts == 1  # повтора не было
+                assert job.payload["delivery_error"] == "botx_unauthorized"
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+    finally:
+        FakeBotXClient.users, FakeBotXClient.created, FakeBotXClient.failure = {}, [], None
+        FakeBotXClient.admins, FakeBotXClient.personal = [], {}
         await engine.dispose()

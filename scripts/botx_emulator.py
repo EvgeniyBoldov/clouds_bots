@@ -29,6 +29,8 @@ BOT_ID = UUID("c0b07000-0000-4000-8000-000000000001")
 USER_HUID = UUID("c0b07000-0000-4000-8000-000000000002")
 CHAT_ID = UUID("c0b07000-0000-4000-8000-000000000003")
 GROUP_CHAT_ID = UUID("c0b07000-0000-4000-8000-000000000004")
+# The directory email of the emulated test user; unknown emails answer 404.
+USER_EMAIL = "user@example.org"
 KEY_FILE = Path("/var/lib/botx-emulator/signing-key")
 
 
@@ -73,7 +75,8 @@ def chat_record(chat_id: UUID, chat_type: str, members: list[str], name: str) ->
     now = datetime.now(UTC).isoformat()
     return {
         "group_chat_id": str(chat_id), "chat_type": chat_type, "name": name,
-        "members": members, "inserted_at": now, "updated_at": now, "shared_history": False,
+        "members": members, "admins": [], "inserted_at": now, "updated_at": now,
+        "shared_history": False,
     }
 
 
@@ -189,6 +192,29 @@ async def create_chat(request: Request, body: dict):
         chat_id, body.get("chat_type", "group_chat"), body.get("members", []), body.get("name", "Emulated chat"),
     )
     return cts_response(request, {"chat_id": str(chat_id)}, body=body)
+
+
+@app.post("/api/v3/botx/chats/add_admin")
+async def add_admin(request: Request, body: dict):
+    bot_id = request_bot(request)
+    chat = chats.get((bot_id, UUID(str(body.get("group_chat_id", "")))))
+    if chat is None or chat["chat_type"] == "chat":
+        return cts_response(request, {"reason": "chat_not_found"}, body=body, status=404)
+    admins = chat["admins"]
+    for huid in body.get("user_huids", []):
+        if str(huid) in chat["members"] and str(huid) not in admins:
+            admins.append(str(huid))
+    return cts_response(request, None, body=body)
+
+
+@app.get("/api/v3/botx/users/by_email")
+async def user_by_email(request: Request, email: str):
+    if email.strip().casefold() != USER_EMAIL:
+        return cts_response(request, None, status=404)
+    return cts_response(request, {
+        "user_huid": str(USER_HUID), "name": "Тестовый пользователь",
+        "public_name": "Тестовый", "email": USER_EMAIL,
+    })
 
 
 @app.post("/api/v4/botx/notifications/direct")

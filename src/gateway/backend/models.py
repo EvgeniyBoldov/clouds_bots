@@ -183,6 +183,8 @@ class Job(Base):
     payload: Mapped[dict] = mapped_column(JSONB)
     status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
+    # Delayed retry: set when BotX was unavailable, cleared once the time comes.
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     notification_token_id: Mapped[int | None] = mapped_column(ForeignKey("notification_tokens.id", ondelete="SET NULL"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     __table_args__ = (Index("ix_jobs_notification_token_id_id", "notification_token_id", "id"),)

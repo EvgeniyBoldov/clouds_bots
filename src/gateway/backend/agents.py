@@ -250,7 +250,9 @@ class A2AClient:
 
     async def submit(self, payload: dict) -> str:
         """POST the task; returns the accepted task_id. Transport errors propagate for retries."""
-        async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+        async with httpx.AsyncClient(
+            timeout=15, follow_redirects=False, verify=settings.botx_verify_tls
+        ) as client:
             response = await client.post(self.url, json=payload, headers=self.headers)
         if response.status_code == 202:
             try:
@@ -271,7 +273,9 @@ class A2AClient:
 
     async def poll(self, task_id: str, conversation_id: str) -> A2AResult | None:
         url = f"{self.url.rstrip('/')}/{quote(task_id, safe='')}"
-        async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+        async with httpx.AsyncClient(
+            timeout=15, follow_redirects=False, verify=settings.botx_verify_tls
+        ) as client:
             response = await client.get(url, headers=self.headers | {"Cache-Control": "no-cache"})
         if response.status_code in {401, 403, 404, 405, 410, 422}:
             raise TaskSubmissionRejected(_error_code(response) or "a2a_poll_rejected",

@@ -176,6 +176,9 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
                     "message_id": message_id, "sender_id": user_id,
                     "sender_name": sender_name, "sender_timezone": sender_timezone,
                     "command": command,
+                    # Данные чата (например, запрос создания чата) — бот читает
+                    # их из metadata["chat_settings"] будущих сообщений.
+                    "chat_settings": chat.settings,
                     **({"sender_ad_login": getattr(message.sender, "ad_login", None),
                         "sender_ad_domain": getattr(message.sender, "ad_domain", None)}
                         if not command or (template_class and template_class.needs_sender_identity) else {}),

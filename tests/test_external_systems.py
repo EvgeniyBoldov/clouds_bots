@@ -311,7 +311,10 @@ async def test_inherited_rest_command_resolves_its_slug_on_every_dispatch(gatewa
     assert requests[-1].headers["Authorization"] == "Bearer first-secret"
 
     second = first | {"outbound_url": "https://new.example.org/api", "outbound_token": "rotated-secret"}
-    assert (await client.put(system_url, json=second | {"slug": "renamed"})).status_code == 409
+    # Слаг можно сменить при редактировании; команды, привязанные к старому
+    # слагу, перестают находить систему, пока слаг не вернут.
+    assert (await client.put(system_url, json=second | {"slug": "renamed"})).status_code == 200
+    assert "не настроена" in await dispatch()
     assert (await client.put(system_url, json=second)).status_code == 200
     assert await dispatch() == "ok"
     assert str(requests[-1].url) == "https://new.example.org/api/status/?check=detail"
@@ -324,3 +327,52 @@ async def test_rest_connector_rejects_paths_outside_the_configured_api(path):
     connector = RestConnector(integrations.ExternalSystem(1, "REST", "https://server.test/api", "none", None))
     with pytest.raises(ValueError, match="relative REST path"):
         await connector.request("GET", path)
+
+
+async def test_integration_slug_can_be_renamed_on_edit(gateway_client):
+    """Слаг системы меняется при редактировании; занятый слаг отклоняется."""
+    client, _sessions = gateway_client
+    payload = {"name": "Ops", "description": "Alerts", "slug": "ops-old", "protocol": "rest"}
+    created = (await client.post("/api/v1/admin/notification-integrations", json=payload)).raise_for_status()
+    system_id = created.json()["id"]
+
+    renamed = (await client.put(
+        f"/api/v1/admin/notification-integrations/{system_id}", json=payload | {"slug": "ops-new"},
+    )).raise_for_status()
+    assert renamed.status_code == 200
+    listed = (await client.get("/api/v1/admin/notification-integrations")).raise_for_status().json()
+    system = next(item for item in listed if item["id"] == system_id)
+    assert system["slug"] == "ops-new"
+
+    other = {"name": "Second", "description": "Another", "slug": "taken", "protocol": "rest"}
+    assert (await client.post("/api/v1/admin/notification-integrations", json=other)).status_code == 201
+    conflict = await client.put(
+        f"/api/v1/admin/notification-integrations/{system_id}", json=payload | {"slug": "taken"},
+    )
+    assert conflict.status_code == 409
+
+
+async def test_one_external_system_holds_several_a2a_agents(gateway_client):
+    """У одной системы A2A может быть несколько исполнителей с уникальными слагами."""
+    client, _sessions = gateway_client
+    system = {"name": "Почемучка", "description": "Поручения", "slug": "pochemuchka",
+              "protocol": "a2a", "outbound_url": "https://portal.test/api/v1/a2a/tasks",
+              "outbound_auth_type": "bearer", "outbound_token": "portal-secret"}
+    created = (await client.post("/api/v1/admin/notification-integrations", json=system)).raise_for_status()
+    system_id = created.json()["id"]
+    agents_url = f"/api/v1/admin/notification-integrations/{system_id}/a2a-agents"
+
+    for slug, name in (("knowledge", "Знания"), ("reports", "Отчёты")):
+        response = await client.post(agents_url, json={
+            "name": name, "description": "Исполнитель поручений", "slug": slug,
+        })
+        assert response.status_code == 201, response.text
+
+    duplicate = await client.post(agents_url, json={
+        "name": "Ещё", "description": "Совпадающий слаг", "slug": "knowledge",
+    })
+    assert duplicate.status_code == 409
+
+    listed = (await client.get("/api/v1/admin/notification-integrations")).raise_for_status().json()
+    row = next(item for item in listed if item["id"] == system_id)
+    assert sorted(target["slug"] for target in row["a2a_agents"]) == ["knowledge", "reports"]

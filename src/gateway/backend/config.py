@@ -15,8 +15,10 @@ class Settings(BaseSettings):
     worker_poll_seconds: float = 1.0
     chat_reconcile_seconds: float = Field(default=300.0, gt=0)
     handler_configs_json: str = "{}"
-    # CTS endpoints frequently use internal CAs that are absent from the container
-    # trust store. Keep the historical behaviour but make the trade-off explicit.
+    # CTS BotX endpoints and external systems (REST connectors, A2A executors)
+    # frequently use internal CAs that are absent from the container trust store.
+    # Keep the historical behaviour but make the trade-off explicit; LLM
+    # connections have their own GATEWAY_AGENT_LLM_VERIFY_TLS switch.
     botx_verify_tls: bool = False
     kopatych_user_tokens: dict[str, SecretStr] = {}
     kopatych_connector_id: str = "express"

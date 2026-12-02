@@ -900,13 +900,9 @@
 
   function renderExternalA2ATargets(integration) {
     const list = integrationText('div', '', 'data-list');
-    const add = integrationButton('Добавить агента A2A');
-    add.setAttribute('aria-haspopup', 'dialog');
-    add.addEventListener('click', () => openA2ATargetDialog(integration));
     const targets = integration.a2a_agents;
     if (!targets.length) {
       list.append(integrationText('p', 'Добавьте исполнителей — адрес и Bearer-токен наследуются от этой системы.', 'muted'));
-      list.append(add);
     }
     for (const target of targets) {
       const row = integrationText('div', '', 'data-row');
@@ -928,6 +924,10 @@
       row.append(main, edit, remove);
       list.append(row);
     }
+    const add = integrationButton('Добавить агента A2A');
+    add.setAttribute('aria-haspopup', 'dialog');
+    add.addEventListener('click', () => openA2ATargetDialog(integration));
+    list.append(add);
     const details = recordDetails(`Внешние агенты A2A · ${targets.length}`, list);
     details.id = `system-a2a-${integration.id}`;
     details.open = Boolean(document.getElementById(details.id)?.open);
@@ -1085,7 +1085,6 @@
         form.elements.description.value = record?.description || '';
         form.elements.outbound_url.value = record?.outbound_url || '';
         form.elements.slug.value = record?.slug || '';
-        form.elements.slug.readOnly = Boolean(record?.slug);
         const protocol = form.elements.protocol;
         protocol.options[0].disabled = !record || Boolean(record.protocol);
         protocol.value = record ? record.protocol || '' : 'rest';
@@ -1130,7 +1129,7 @@
           '  -H "Content-Type: application/json"',
           `  --data '${JSON.stringify(data)}'`,
         ].join(' \\' + '\n');
-        const note = '# получатель — chat_id, user_huid или email; для юзера личный чат создаётся автоматически';
+        const note = '# адресат — ровно один: chat_id, user_huid, email или run_id; доставка — в личный чат с ботом';
         example.textContent = note + '\n' + command;
       }
 

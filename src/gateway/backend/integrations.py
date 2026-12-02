@@ -3,6 +3,8 @@ from typing import Literal, Protocol
 
 import httpx
 
+from .config import settings
+
 ExternalAuthType = Literal["none", "bearer", "api_key", "token", "basic"]
 ExternalProtocol = Literal["rest", "a2a"]
 EXTERNAL_SLUG_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
@@ -50,7 +52,11 @@ class ExternalSystem:
         url = httpx.URL(self.url)
         if params is not None:
             url = url.copy_merge_params(params)
-        async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
+        # External systems often sit behind the same internal CA as CTS, so the
+        # transport inherits the shared TLS verification switch.
+        async with httpx.AsyncClient(
+            timeout=10, follow_redirects=False, verify=settings.botx_verify_tls
+        ) as client:
             response = await client.request(method, url, headers=headers, json=json)
             return response.raise_for_status()
 

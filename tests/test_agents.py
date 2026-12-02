@@ -1822,3 +1822,38 @@ async def test_name_is_fetched_from_cts_when_the_callback_had_none(world, monkey
     async with world.sessions() as session:
         events = await fetch(session, AgentEvent)
         assert [e.payload["sender_name"] for e in events] == ["Иванов Иван", "Пётр", "Пётр"]
+
+
+async def test_a2a_transport_inherits_tls_verification(monkeypatch):
+    """Клиент A2A наследует GATEWAY_BOTX_VERIFY_TLS и для submit, и для poll."""
+    seen = {}
+
+    class CapturingClient:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, _url, json=None, headers=None):
+            return httpx.Response(202, json={"task_id": json["task_id"]}, request=httpx.Request("POST", _url))
+
+        async def get(self, _url, headers=None):
+            return httpx.Response(200, json={
+                "task_id": "task-1", "conversation_id": "conv-1", "status": "queued",
+            }, request=httpx.Request("GET", _url))
+
+    monkeypatch.setattr(httpx, "AsyncClient", CapturingClient)
+    from gateway.backend.integrations import ExternalSystem
+
+    system = ExternalSystem(1, "Portal", "https://portal.test/api/v1/a2a/tasks", "bearer", "secret")
+    client = agents.A2AClient(system)
+    for verify in (False, True):
+        monkeypatch.setattr(agents.settings, "botx_verify_tls", verify)
+        assert await client.submit({"task_id": "task-1"}) == "task-1"
+        assert seen["verify"] is verify
+        assert await client.poll("task-1", "conv-1") is None
+        assert seen["verify"] is verify
