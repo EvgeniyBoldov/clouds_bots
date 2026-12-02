@@ -4,16 +4,16 @@ from uuid import UUID
 import pytest
 from fastapi import HTTPException
 
-from gateway.integrations import HandlerRequest, HandlerResult
-from gateway.kopatych import KopatychBot
-from gateway.templates import (
+from gateway.backend.integrations import HandlerRequest, HandlerResult
+from gateway.bots.base import (
     BaseBot,
-    EchoBot,
     command,
     get_template,
     register_template,
     template_catalog,
 )
+from gateway.bots.echo import EchoBot
+from gateway.bots.kopatych import KopatychBot
 
 
 def request(text: str, command_name: str | None = None) -> HandlerRequest:
@@ -32,7 +32,8 @@ def test_echo_template_catalog_and_commands():
     entry = get_template("echo")
     assert entry is not None
     assert {item.name for item in entry.bot_class.command_catalog()} == {"/help", "/ping"}
-    assert {item["id"] for item in template_catalog()} == {"agent", "echo", "kopatych"}
+    # "agent" is no longer a template: bots get a command backend plus an agent brain.
+    assert {item["id"] for item in template_catalog()} == {"echo", "example", "kopatych"}
     assert get_template("kopatych").bot_class is KopatychBot
 
     assert asyncio.run(EchoBot().dispatch(request("/ping", "/ping"))).text == "pong"
@@ -87,11 +88,14 @@ def test_registered_template_is_explicit_and_catalog_visible():
             "id": "unit-test-template",
             "name": "Unit Test",
             "description": "test",
-            "commands": [{"name": "/run", "description": "Run test"}],
+            "commands": [
+                {"name": "/run", "description": "Run test"},
+                {"name": "/summary", "description": "Составить сводку группового чата"},
+            ],
         }
         assert asyncio.run(UnitTemplate().dispatch(request("/run", "/run"))).text == "ok"
     finally:
-        from gateway.templates import TEMPLATE_REGISTRY
+        from gateway.bots.base import TEMPLATE_REGISTRY
         del TEMPLATE_REGISTRY["unit-test-template"]
 
 
@@ -143,7 +147,7 @@ def test_worker_dispatch_uses_selected_template_and_explicit_summary_compatibili
         )) == "template summary"
         assert calls == ["legacy"]
     finally:
-        from gateway.templates import TEMPLATE_REGISTRY
+        from gateway.bots.base import TEMPLATE_REGISTRY
         del TEMPLATE_REGISTRY["unit-summary-template"]
 
     record.template_id = "removed-template"

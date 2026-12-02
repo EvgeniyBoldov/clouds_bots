@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
 from gateway import main
-from gateway.models import Base, Job
+from gateway.backend.models import Base, Job
 
 
 @compiles(JSONB, "sqlite")

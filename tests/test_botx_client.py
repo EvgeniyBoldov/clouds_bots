@@ -7,7 +7,7 @@ import httpx
 import jwt
 import pytest
 
-from gateway.botx_client import (
+from gateway.backend.botx_client import (
     BotXClient,
     BotXClientError,
     BotXConnectionError,

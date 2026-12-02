@@ -3,7 +3,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import UUID
 
-from gateway.models import NotificationIntegration
+from gateway.backend.models import NotificationIntegration
 
 revision = "0004_notification_integrations"
 down_revision = "0003_bot_templates"

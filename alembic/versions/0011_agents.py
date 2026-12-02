@@ -8,7 +8,7 @@ reference it.
 """
 from alembic import op
 
-from gateway.models import (
+from gateway.backend.models import (
     Agent,
     AgentAction,
     AgentConversation,

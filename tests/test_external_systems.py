@@ -9,9 +9,10 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
-from gateway import integrations, main, templates
-from gateway.connectors import RestConnector
-from gateway.models import (
+from gateway import main
+from gateway.backend import integrations
+from gateway.backend.connectors import RestConnector
+from gateway.backend.models import (
     Base,
     Bot,
     Chat,
@@ -22,7 +23,8 @@ from gateway.models import (
     NotificationToken,
     UserGrant,
 )
-from gateway.templates import BaseBot, command, register_template
+from gateway.bots import base
+from gateway.bots.base import BaseBot, command, register_template
 
 
 @compiles(JSONB, "sqlite")
@@ -159,7 +161,7 @@ async def test_template_requests_use_only_the_linked_external_system(gateway_cli
         return httpx.AsyncClient(**kwargs, transport=httpx.MockTransport(external_api))
 
     monkeypatch.setattr(integrations, "httpx", SimpleNamespace(URL=httpx.URL, AsyncClient=external_client))
-    monkeypatch.setattr(templates, "TEMPLATE_REGISTRY", templates.TEMPLATE_REGISTRY.copy())
+    monkeypatch.setattr(base, "TEMPLATE_REGISTRY", base.TEMPLATE_REGISTRY.copy())
 
     @register_template("test-external", name="Test external system")
     class StatusBot(BaseBot):
@@ -253,7 +255,7 @@ async def test_inherited_rest_command_resolves_its_slug_on_every_dispatch(gatewa
         return httpx.AsyncClient(**kwargs, transport=httpx.MockTransport(external_api))
 
     monkeypatch.setattr(integrations, "httpx", SimpleNamespace(URL=httpx.URL, AsyncClient=external_client))
-    monkeypatch.setattr(templates, "TEMPLATE_REGISTRY", templates.TEMPLATE_REGISTRY.copy())
+    monkeypatch.setattr(base, "TEMPLATE_REGISTRY", base.TEMPLATE_REGISTRY.copy())
 
     class StatusConnector(RestConnector):
         async def get_status(self):
@@ -274,9 +276,10 @@ async def test_inherited_rest_command_resolves_its_slug_on_every_dispatch(gatewa
     bot_id = UUID(created_bot.raise_for_status().json()["id"])
     catalog = (await client.get("/api/v1/admin/bot-templates")).raise_for_status().json()
     template = next(item for item in catalog if item["id"] == "test-status-api")
-    assert template["commands"] == [{
-        "name": "/status", "description": "Check status", "external_system": "status-api", "protocol": "rest",
-    }]
+    assert template["commands"] == [
+        {"name": "/status", "description": "Check status", "external_system": "status-api", "protocol": "rest"},
+        {"name": "/summary", "description": "Составить сводку группового чата"},
+    ]
     async with sessions() as session:
         bot = await session.get(InternalBot, bot_id)
 

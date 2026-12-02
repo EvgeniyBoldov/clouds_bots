@@ -35,12 +35,12 @@ from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from . import agents, kopatych
-from .bot import account_provider, bot
-from .botx_client import BotXClient, BotXClientError, BotXConnectionError, BotXHTTPError
-from .chats import personal_chat_for_user, reconcile_bot_chats_periodically
-from .config import settings
-from .integrations import (
+from .backend import agents, assignments
+from .backend.bot import account_provider, bot
+from .backend.botx_client import BotXClient, BotXClientError, BotXConnectionError, BotXHTTPError
+from .backend.chats import personal_chat_for_user, reconcile_bot_chats_periodically
+from .backend.config import settings
+from .backend.integrations import (
     EXTERNAL_SLUG_PATTERN,
     EchoHandler,
     ExternalAuthType,
@@ -49,7 +49,7 @@ from .integrations import (
     HandlerRequest,
     HttpHandler,
 )
-from .models import (
+from .backend.models import (
     Agent,
     AgentA2ATarget,
     AgentAction,
@@ -71,8 +71,11 @@ from .models import (
     NotificationToken,
     UserGrant,
 )
-from .templates import command_backend_id, get_template, message_command, template_catalog
-from .test_chat import save_reply
+from .backend.test_chat import save_reply
+
+# Импорт gateway.bots запускает gateway.bots.__init__ и регистрирует все шаблоны
+# ботов из src/gateway/bots/ (echo, example, kopatych).
+from .bots.base import BaseBot, command_backend_id, get_template, message_command, template_catalog
 
 _level = getattr(logging, str(settings.log_level).upper(), logging.INFO)
 if not isinstance(_level, int):
@@ -280,7 +283,12 @@ async def dispatch_internal_bot_message(bot_record: InternalBot, request: Handle
         request.metadata.get("is_mentioned") or request.metadata.get("is_reply_to_bot")
     ):
         return ""
-    return await agents.AgentBot().on_message(request) or ""
+    # Обычный текст обрабатывает шаблон бота: BaseBot.on_message направляет его
+    # назначенному агенту, подклассы могут определить своё поведение.
+    backend = get_template(bot_record.template_id)
+    handler_class = backend.bot_class if backend else BaseBot
+    result = await handler_class().dispatch(request)
+    return result.text or ""
 
 
 def system_connection(system: NotificationIntegration | None) -> ExternalSystem | None:
@@ -354,21 +362,17 @@ async def recover_jobs_and_work(bot_client):
         await session.execute(text("UPDATE jobs SET status='pending' WHERE status='processing'"))
     async with asyncio.TaskGroup() as workers:
         workers.create_task(process_jobs(bot_client))
-        workers.create_task(kopatych.poll_portal_runs(Session, bot_client))
+        workers.create_task(assignments.poll_portal_runs(Session, bot_client))
         workers.create_task(reconcile_bot_chats_periodically(Session))
         workers.create_task(agents.run_agent_worker(Session, bot_client))
 
 
 async def deliver_notification(
     bot_id: uuid.UUID, chat_id: uuid.UUID, text: str, cts_url: str, secret_key: str,
-    *, mention_huid: uuid.UUID | None = None,
 ) -> None:
     """Send a notification straight to CTS through the gateway's own BotX client."""
     async with BotXClient(bot_id=bot_id, cts_url=cts_url, secret_key=secret_key) as client:
-        if mention_huid is None:
-            await client.send_notification(chat_id, text)
-        else:
-            await client.send_notification(chat_id, text, mention_huid=mention_huid)
+        await client.send_notification(chat_id, text)
 
 
 async def process_jobs(bot_client):
@@ -401,7 +405,7 @@ async def process_jobs(bot_client):
                         test_reply = await dispatch_queued_message(internal_bot, bot_id, chat_id, payload)
                     output = ""
                 elif kind == "assignment_event":
-                    delivered_message_id = await kopatych.deliver_assignment_event(Session, bot_client, payload)
+                    delivered_message_id = await assignments.deliver_assignment_event(Session, bot_client, payload)
                     output = ""
                 elif kind in {"summary", "message"}:
                     async with session.begin():
@@ -428,11 +432,9 @@ async def process_jobs(bot_client):
                             if user_huid:
                                 chat_id = await personal_chat_for_user(session, bot_record, uuid.UUID(user_huid))
                                 job.chat_id = chat_id
-                        mention = payload.get("mention_huid")
                         await asyncio.wait_for(
                             deliver_notification(
                                 bot_id, chat_id, output, bot_record.cts_url, bot_record.secret_key,
-                                **({"mention_huid": uuid.UUID(mention)} if mention else {}),
                             ),
                             timeout=30,
                         )
@@ -467,9 +469,9 @@ async def process_jobs(bot_client):
                         if test_reply:
                             await save_reply(session, chat_id, test_reply, delivery_key=f"job:{job_id}")
                     if delivered_message_id is not None:
-                        await kopatych.record_assignment_delivery(session, payload, delivered_message_id)
+                        await assignments.record_assignment_delivery(session, payload, delivered_message_id)
                     if kind == "message" and status == "failed":
-                        await kopatych.mark_admission_failed(session, bot_id, payload.get("message_id"))
+                        await assignments.mark_admission_failed(session, bot_id, payload.get("message_id"))
                     if delivery_error == "chat_not_found":
                         await session.execute(update(Chat).where(
                             Chat.bot_id == bot_id, Chat.chat_id == chat_id,
@@ -497,7 +499,7 @@ async def process_jobs(bot_client):
 
 ADMIN_SESSION_COOKIE = "gateway_admin_session"
 ADMIN_SESSION_TTL = 12 * 60 * 60
-ADMIN_STATIC_DIR = Path(__file__).parent
+ADMIN_STATIC_DIR = Path(__file__).parent / "frontend"
 
 
 def _constant_time_equal(left: str, right: str) -> bool:
@@ -2147,7 +2149,7 @@ async def integration_token(session, secret: str, purpose: str) -> NotificationT
 
 @app.post("/api/v1/integrations/assignments/events", status_code=202)
 async def assignment_event(
-    event: kopatych.AssignmentCallback,
+    event: assignments.AssignmentCallback,
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     authorization: str | None = Header(default=None, include_in_schema=False),
     x_assignment_connector: str | None = Header(default=None),
@@ -2163,7 +2165,7 @@ async def assignment_event(
         token = await integration_token(session, x_api_key, "assignment_events")
         if token is None:
             raise HTTPException(401, "Invalid assignment event credentials")
-        await kopatych.enqueue_assignment_event(session, token.integration_id, event)
+        await assignments.enqueue_assignment_event(session, token.integration_id, event)
     return {"status": "accepted"}
 
 
@@ -2210,15 +2212,12 @@ class SendMessageRequest(MessageContent):
     chat_id: uuid.UUID | None = None
     user_huid: uuid.UUID | None = None
     email: str | None = None
-    direct: bool = False
 
     @model_validator(mode="after")
     def validate_recipient(self) -> "SendMessageRequest":
         targets = (self.chat_id, self.run_id, self.user_huid, self.email)
         if sum(target is not None for target in targets) != 1:
             raise ValueError("Specify exactly one of chat_id, run_id, user_huid or email")
-        if self.direct and self.run_id is None:
-            raise ValueError("direct requires run_id")
         if self.email is not None and (
             "@" not in self.email or any(char.isspace() for char in self.email)
         ):
@@ -2256,10 +2255,14 @@ async def send_message(
 
 
 async def enqueue_message(req: SendMessageRequest, token: NotificationToken | None):
+    """Поставить уведомление в очередь. Доставка — только в личный чат с ботом.
+
+    Адресат всегда пользователь: `chat_id` должен быть известным шлюзу личным
+    чатом этого бота, `run_id` адресует автора поручения, `user_huid`/`email` —
+    конкретного пользователя.
+    """
     async with Session.begin() as session:
         recipient_huid = req.user_huid
-        target_chat_id = req.chat_id
-        mention_huid = None
         if req.run_id is not None:
             if token is None:
                 raise HTTPException(401, "Integration token required")
@@ -2267,33 +2270,31 @@ async def enqueue_message(req: SendMessageRequest, token: NotificationToken | No
             if req.bot_id is not None and req.bot_id != run.bot_id:
                 raise HTTPException(403, "bot_id does not match the assignment's bot")
             bot_id = run.bot_id
-            target_chat_id = run.chat_id
-            chat_type = await session.scalar(select(Chat.chat_type).where(
-                Chat.bot_id == bot_id, Chat.chat_id == run.chat_id,
-            ))
-            if chat_type is None and not req.direct:
-                raise HTTPException(404, "Assignment source chat not found")
-            if chat_type != "personal":
-                try:
-                    author_huid = uuid.UUID(run.sender_id)
-                except ValueError as exc:
-                    raise HTTPException(409, "Assignment has no valid author HUID") from exc
-                if req.direct:
-                    recipient_huid = author_huid
-                else:
-                    mention_huid = author_huid
+            # Уведомление по поручению уходит его автору в личный чат с ботом.
+            try:
+                recipient_huid = uuid.UUID(run.sender_id)
+            except ValueError as exc:
+                raise HTTPException(409, "Assignment has no valid author HUID") from exc
         else:
             bot_id = req.bot_id or (token.bot_id if token else None)
         user_targeted = req.email is not None or recipient_huid is not None
         if bot_id is None:
             raise HTTPException(422, "bot_id is required unless the token is scoped to a BotX route")
         if token and not await allows_notification(
-            session, token, bot_id, target_chat_id, user_targeted=user_targeted,
+            session, token, bot_id, req.chat_id, user_targeted=user_targeted,
         ):
             raise HTTPException(403, "System is not authorized to send to this BotX and chat")
         record = await session.get(Bot, bot_id)
         if not record or not record.enabled or not record.cts_url or not record.secret_key:
             raise HTTPException(404, "Bot not found or not connected")
+        if req.chat_id is not None:
+            chat_type = await session.scalar(select(Chat.chat_type).where(
+                Chat.bot_id == bot_id, Chat.chat_id == req.chat_id,
+            ))
+            if chat_type is None:
+                raise HTTPException(404, "Chat is not known to this bot")
+            if chat_type != "personal":
+                raise HTTPException(422, "Notifications are delivered only to personal chats with the bot")
         if req.email is not None:
             try:
                 resolved = await resolve_botx_user_by_email(record, req.email)
@@ -2307,13 +2308,13 @@ async def enqueue_message(req: SendMessageRequest, token: NotificationToken | No
                 target_chat_id = await personal_chat_for_user(session, record, recipient_huid)
             except BotXClientError as exc:
                 raise HTTPException(502, "Could not resolve a personal chat with this user on CTS") from exc
+        else:
+            target_chat_id = req.chat_id
         payload = {"text": req.text, "kind": "notification"}
         if req.run_id is not None:
             payload["run_id"] = str(req.run_id)
         if recipient_huid is not None:
             payload["user_huid"] = str(recipient_huid)
-        if mention_huid is not None:
-            payload["mention_huid"] = str(mention_huid)
         job = Job(
             bot_id=bot_id,
             chat_id=target_chat_id,
@@ -2330,9 +2331,35 @@ async def enqueue_message(req: SendMessageRequest, token: NotificationToken | No
     response = {"job_id": job.id, "status": job.status}
     if recipient_huid is not None:
         response["user_huid"] = str(recipient_huid)
-    if recipient_huid is not None or req.run_id is not None:
         response["chat_id"] = str(target_chat_id)
     return response
+
+
+class BotXNotifyRequest(MessageContent):
+    """Сообщение из модалки «Отправить сообщение» на карточке BotX в админке."""
+
+    email: str = Field(min_length=3, max_length=320)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        value = value.strip()
+        if "@" not in value or any(char.isspace() for char in value):
+            raise ValueError("Email address is invalid")
+        return value
+
+
+@app.post("/api/v1/admin/botx/{bot_id}/notify", dependencies=[Depends(authorized)], status_code=202)
+async def send_botx_message(bot_id: uuid.UUID, req: BotXNotifyRequest):
+    """Отправить личное сообщение пользователю через это подключение BotX.
+
+    Идёт общим путём уведомлений: пользователь ищется по почте в каталоге
+    eXpress, сообщение ставится в очередь в его личный чат с этим ботом.
+    Токен внешней системы не нужен — права проверяет админ-авторизация.
+    """
+    return await enqueue_message(
+        SendMessageRequest(text=req.text, bot_id=bot_id, email=req.email), None,
+    )
 
 
 @app.get("/api/v1/messages/{job_id}")

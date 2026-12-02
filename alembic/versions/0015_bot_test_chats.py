@@ -2,7 +2,7 @@
 
 from alembic import op
 
-from gateway.models import BotTestChat
+from gateway.backend.models import BotTestChat
 
 revision = "0015_bot_test_chats"
 down_revision = "0014_external_system_protocol"

@@ -2,8 +2,8 @@ import asyncio
 from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import async_engine_from_config
-from gateway.models import Base
-from gateway.config import settings
+from gateway.backend.models import Base
+from gateway.backend.config import settings
 
 config = context.config
 config.set_main_option("sqlalchemy.url", settings.database_url)

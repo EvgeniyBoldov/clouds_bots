@@ -1,6 +1,6 @@
 import pytest
 
-from gateway.integrations import EchoHandler, HandlerRequest
+from gateway.backend.integrations import EchoHandler, HandlerRequest
 
 
 @pytest.mark.asyncio

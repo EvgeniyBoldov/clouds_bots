@@ -28,11 +28,11 @@ test_app:
       from importlib.util import find_spec
       from pathlib import Path
 
-      import gateway.main
+      import gateway.frontend
 
-      package_dir = Path(gateway.main.__file__).parent
+      frontend_dir = Path(gateway.frontend.__file__).parent
       for asset in ("admin.html", "admin.js", "admin.css"):
-          assert (package_dir / asset).is_file(), asset
+          assert (frontend_dir / asset).is_file(), asset
       assert find_spec("gateway.botx_emulator") is None
       PY
   rules:

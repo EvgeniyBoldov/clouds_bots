@@ -4,7 +4,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB
 
-from gateway.models import AgentA2ATarget, Base, ExternalA2AAgent
+from gateway.backend.models import AgentA2ATarget, Base, ExternalA2AAgent
 
 revision = "0012_external_a2a_agents"
 down_revision = "0011_agents"

@@ -214,10 +214,18 @@
       key.setAttribute('aria-haspopup', 'dialog');
       key.setAttribute('aria-controls', 'botx-key-dialog');
       key.addEventListener('click', () => openBotxKeyDialog(bot));
+      const notify = integrationButton('Отправить сообщение');
+      notify.id = `notify-botx-${bot.bot_id}`;
+      notify.setAttribute('aria-haspopup', 'dialog');
+      notify.setAttribute('aria-controls', 'botx-notify-dialog');
+      notify.setAttribute('aria-label', `Отправить сообщение через «${bot.name}»`);
+      notify.disabled = !bot.notification_ready;
+      if (!bot.notification_ready) notify.title = 'Сначала сохраните учётные данные BotX.';
+      notify.addEventListener('click', () => openBotxNotifyDialog(bot));
       const removeBotx = integrationButton('Удалить', 'remove-button');
       removeBotx.addEventListener('click', () => deleteRecord(removeBotx, `Удалить подключение BotX «${bot.name}»? Чаты, маршруты и ключи этих маршрутов будут удалены. Внутренний бот будет отвязан от подключения.`, `/api/v1/admin/botx/${bot.bot_id}`));
       row.append(
-        recordHeading('botx', bot, key, check, removeBotx),
+        recordHeading('botx', bot, key, notify, check, removeBotx),
         recordBody([
           ['Статус', state],
           ['Bot ID', integrationText('span', bot.bot_id, 'mono')],
@@ -1922,6 +1930,26 @@
       body: JSON.stringify({ secret_key: secretKey }),
     });
     return { message: 'Ключ BotX сохранён.', focusId: `set-botx-key-${botId}` };
+  }, loadTopology);
+
+
+  const botxNotifyDialog = document.getElementById('botx-notify-dialog');
+  let notifyBot;
+  function openBotxNotifyDialog(bot) {
+    notifyBot = bot;
+    document.getElementById('botx-notify-heading').textContent = `Отправить сообщение · ${bot.name}`;
+    botxNotifyDialog.showModal();
+  }
+  bindFormDialog(botxNotifyDialog, async form => {
+    const fields = new FormData(form);
+    const result = await api(`/api/v1/admin/botx/${notifyBot.bot_id}/notify`, {
+      method: 'POST',
+      body: JSON.stringify({ email: (fields.get('email') || '').trim(), text: fields.get('text') }),
+    });
+    return {
+      message: `Сообщение для ${fields.get('email')} поставлено в очередь (задача ${result.job_id}).`,
+      focusId: `notify-botx-${notifyBot.bot_id}`,
+    };
   }, loadTopology);
 
 

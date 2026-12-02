@@ -11,9 +11,11 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
-from gateway import kopatych, main
-from gateway.kopatych import _poll_run
-from gateway.models import (
+from gateway import main
+from gateway.backend import assignments
+from gateway.backend.assignments import _poll_run
+from gateway.backend.integrations import HandlerRequest
+from gateway.backend.models import (
     AssignmentEvent,
     Base,
     Bot,
@@ -27,6 +29,28 @@ from gateway.models import (
 @compiles(JSONB, "sqlite")
 def sqlite_jsonb(_type, _compiler, **_kw):
     return "JSON"
+
+
+async def kopatych_request(internal: InternalBot, bot_id, chat_id, payload: dict) -> HandlerRequest:
+    """Собрать запрос Копатыча с привязанной внешней системой.
+
+    Обычный текст больше не доходит до шаблонов из маршрутизации сообщений:
+    им владеет агент из ``BaseBot.on_message``, а бот без агента отвечает, что
+    принимает только команды. Механика поручений вынесена из бота в
+    ``gateway.backend.assignments``, поэтому тесты вызывают её напрямую.
+    """
+    async with main.Session() as session:
+        system = await session.get(NotificationIntegration, internal.external_system_id)
+    return HandlerRequest(
+        bot_id=str(bot_id), chat_id=str(chat_id),
+        chat_type="group" if payload.get("is_group") else "personal",
+        user_id=payload["sender_id"], message_id=payload["message_id"], text=payload["text"],
+        metadata={"is_mentioned": payload.get("is_mentioned", False),
+                  "is_reply_to_bot": payload.get("is_reply_to_bot", False),
+                  "reply": payload.get("reply")},
+        internal_bot_id=str(internal.id),
+        external_system=main.system_connection(system),
+    )
 
 
 @pytest.mark.asyncio
@@ -45,7 +69,7 @@ async def test_kopatych_round_trip_and_ack_recovery(monkeypatch, tmp_path):
         assert request.user_id == str(sender)
         return "ldap-user@example.invalid"
 
-    monkeypatch.setattr(kopatych, "_resolve_sender_mail", lookup_mail)
+    monkeypatch.setattr(assignments, "_resolve_sender_mail", lookup_mail)
     async with sessions.begin() as session:
         system = NotificationIntegration(
             name="Portal", description="", outbound_url="https://portal.test/api/v1/integrations/durable-runs",
@@ -96,7 +120,7 @@ async def test_kopatych_round_trip_and_ack_recovery(monkeypatch, tmp_path):
             return httpx.Response(200, json={
                 "items": events[cursor:phase], "run_id": str(portal_run),
                 "user": {"clouds": str(sender)},
-                "reply_to": kopatych._destination(bot_id, chat_id, incoming),
+                "reply_to": assignments._destination(bot_id, chat_id, incoming),
             })
         if path.endswith("/ack"):
             if break_ack:
@@ -138,11 +162,11 @@ async def test_kopatych_round_trip_and_ack_recovery(monkeypatch, tmp_path):
         }
 
     try:
-        assert await main.dispatch_queued_message(internal, bot_id, chat_id, payload()) == ""
+        assert await assignments.admit_assignment(await kopatych_request(internal, bot_id, chat_id, payload())) is None
         assert not requests
         specific = payload(mention=True)
-        assert await main.dispatch_queued_message(internal, bot_id, chat_id, specific) == ""
-        assert await main.dispatch_queued_message(internal, bot_id, chat_id, specific) == ""
+        assert await assignments.admit_assignment(await kopatych_request(internal, bot_id, chat_id, specific)) is None
+        assert await assignments.admit_assignment(await kopatych_request(internal, bot_id, chat_id, specific)) is None
         assert sum(path == base for _, path, _ in requests) == 2
         async with sessions() as session:
             run = await session.scalar(select(KopatychRun))
@@ -157,14 +181,14 @@ async def test_kopatych_round_trip_and_ack_recovery(monkeypatch, tmp_path):
         assert len(client.sent) == 2
         assert "да" in client.sent[-1][1]
         question = client.sent[-1][0]
-        wrong = await main.dispatch_queued_message(internal, bot_id, chat_id, payload(
+        wrong = await assignments.answer_assignment(await kopatych_request(internal, bot_id, chat_id, payload(
             "нет", message_id=uuid4(), user=uuid4(), reply=question,
-        ))
+        )))
         assert "не найдено" in wrong
         assert not any(path.endswith("/responses") for _, path, _ in requests)
-        await main.dispatch_queued_message(internal, bot_id, chat_id, payload(
+        await assignments.answer_assignment(await kopatych_request(internal, bot_id, chat_id, payload(
             "нет", message_id=uuid4(), reply=question,
-        ))
+        )))
         assert sum(path.endswith("/responses") for _, path, _ in requests) == 1
         for phase in (3, 4, 5):
             await _poll_run(sessions, client, request_id)
@@ -207,11 +231,11 @@ async def test_assignment_callback_routes_only_through_the_durable_binding(monke
             assert local.status == "pending" and local.chat_id == chat_id and local.sender_id == str(sender)
             assert payload["event_id"] == str(local.request_id)
             assert payload["reply_to"]["data"]["message_id"] == str(incoming)
-        return kopatych.PortalRun(run_id=external_run)
+        return assignments.PortalRun(run_id=external_run)
 
-    monkeypatch.setattr(kopatych.PortalClient, "admit", admit)
+    monkeypatch.setattr(assignments.PortalClient, "admit", admit)
     respond = AsyncMock()
-    monkeypatch.setattr(kopatych.PortalClient, "reply", respond)
+    monkeypatch.setattr(assignments.PortalClient, "reply", respond)
 
     class BotX:
         def __init__(self):
@@ -273,10 +297,10 @@ async def test_assignment_callback_routes_only_through_the_durable_binding(monke
                 "/api/v1/integrations/assignments/events", json=final, headers=legacy_headers | {"X-API-Key": "wrong"},
             )
             assert invalid.status_code == 401
-            await main.dispatch_queued_message(internal, bot_id, chat_id, {
+            await assignments.admit_assignment(await kopatych_request(internal, bot_id, chat_id, {
                 "is_group": True, "is_mentioned": True, "text": "Проверь",
                 "message_id": str(incoming), "sender_id": str(sender),
-            })
+            }))
             assert (await callback(final, notification_secret)).status_code == 401
             assert (await callback(final, unrelated)).json()["detail"]["code"] == "binding_pending"
             assert (await callback(final)).json()["detail"] == {
@@ -294,11 +318,11 @@ async def test_assignment_callback_routes_only_through_the_durable_binding(monke
                             break
                     await asyncio.sleep(0.01)
             response_message_id = str(uuid4())
-            await main.dispatch_queued_message(internal, bot_id, chat_id, {
+            await assignments.answer_assignment(await kopatych_request(internal, bot_id, chat_id, {
                 "is_group": True, "is_reply_to_bot": True, "text": "да",
                 "message_id": response_message_id, "sender_id": str(sender),
                 "reply": {"message_id": str(question_message_id)},
-            })
+            }))
             respond.assert_awaited_once_with(external_run, pause_id, response_message_id, True, str(sender))
             assert (await callback(final)).status_code == 202
             assert (await callback(final)).status_code == 202

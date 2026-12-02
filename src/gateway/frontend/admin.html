@@ -150,6 +150,25 @@
           </div>
         </form>
       </dialog>
+      <dialog id="botx-notify-dialog" class="panel create-dialog" aria-labelledby="botx-notify-heading">
+        <div class="panel-heading"><div><h2 id="botx-notify-heading">Отправить сообщение</h2><p>Личное сообщение через это подключение BotX.</p></div></div>
+        <form id="botx-notify-form" class="bot-form">
+          <div class="form-field">
+            <label class="field-label" for="botx-notify-email">Почта пользователя</label>
+            <input id="botx-notify-email" name="email" type="email" maxlength="320" autocomplete="off" placeholder="user@example.org" required>
+            <p class="field-help">Пользователь ищется в каталоге eXpress по этому адресу.</p>
+          </div>
+          <div class="form-field form-field-wide">
+            <label class="field-label" for="botx-notify-text">Сообщение</label>
+            <textarea id="botx-notify-text" name="text" rows="4" maxlength="4000" required></textarea>
+          </div>
+          <p class="create-error" role="alert" hidden></p>
+          <div class="form-actions modal-actions">
+            <button class="button button-quiet" type="button" data-close-dialog>Отмена</button>
+            <button class="button button-primary" type="submit">Отправить</button>
+          </div>
+        </form>
+      </dialog>
       <dialog id="create-internal-bot" class="panel create-dialog" aria-labelledby="create-internal-bot-heading">
         <div class="panel-heading"><div><h2 id="create-internal-bot-heading">Новый внутренний бот</h2></div></div>
         <form id="internal-bot-form" class="bot-form">

@@ -15,10 +15,11 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
-from gateway import agents, botx_client, main
-from gateway.integrations import HandlerRequest
-from gateway.llm_client import LLMErrorCode, LLMProviderError
-from gateway.models import (
+from gateway import main
+from gateway.backend import agents, botx_client
+from gateway.backend.integrations import HandlerRequest
+from gateway.backend.llm_client import LLMErrorCode, LLMProviderError
+from gateway.backend.models import (
     Agent,
     AgentAction,
     AgentConversation,
@@ -35,6 +36,7 @@ from gateway.models import (
     InternalBot,
     NotificationIntegration,
 )
+from gateway.bots.base import BaseBot
 
 
 @compiles(JSONB, "sqlite")
@@ -1446,7 +1448,7 @@ def request_for(world, text, *, chat_type="personal", internal_id=None, metadata
 
 
 async def test_agent_template_records_events_and_guards_unbound_bots(world):
-    template = agents.AgentBot()
+    template = BaseBot()
     assert "Неизвестная команда" in (await template.dispatch(request_for(world, "/нет-такой-команды"))).text
     assert "Напишите сообщение" in (await template.dispatch(request_for(world, "/help"))).text
     # Group messages reach the agent only when the bot is mentioned or replied to.
@@ -1469,7 +1471,7 @@ async def test_agent_template_records_events_and_guards_unbound_bots(world):
         await session.flush()
         unbound_id = unbound.id
     reply = await template.dispatch(request_for(world, "привет", internal_id=unbound_id))
-    assert reply.text == "К этому боту не подключён агент. Обратитесь к администратору."
+    assert reply.text == "Я принимаю только команды. Обычные сообщения читать не умею."
     async with world.sessions() as session:
         assert len(await fetch(session, AgentEvent)) == 1
 
@@ -1798,7 +1800,7 @@ async def test_name_is_fetched_from_cts_when_the_callback_had_none(world, monkey
             return {"name": "Иванов Иван", "public_name": "Иван"}
 
     monkeypatch.setattr(botx_client, "BotXClient", FakeCTS)
-    template = agents.AgentBot()
+    template = BaseBot()
     assert (await template.on_message(request_for(world, "привет"))) is None
     assert looked == [(UUID(world.user_a), 5.0)]
     async with world.sessions() as session:

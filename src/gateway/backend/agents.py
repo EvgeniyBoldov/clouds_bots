@@ -64,7 +64,6 @@ from .models import (
     InternalBot,
     NotificationIntegration,
 )
-from .templates import BaseBot, command
 from .test_chat import save_reply
 
 logger = logging.getLogger(__name__)
@@ -1440,47 +1439,42 @@ async def run_agent_worker(session_factory, bot_client) -> None:
 # --------------------------------------------------------------------------------------
 
 
-class AgentBot(BaseBot):
-    requires_grant_in_groups = True
-    needs_sender_identity = True
-    legacy_summary = False
+async def handle_agent_text(request: HandlerRequest) -> str | None:
+    """Обычный текст: записать событие диалога для агента, назначенного боту.
 
-    @command("/help", "Показать, как работает агент")
-    async def help(self, request: HandlerRequest) -> str:
-        return ("Напишите сообщение — агент ответит в этом диалоге и при необходимости поручит "
-                "задачу внешнему агенту. Уточнения и отзывы отправляйте новыми сообщениями или ответом "
-                "на сообщение агента.")
+    Вызывается из ``BaseBot.on_message``, поэтому текст обрабатывает любой бот,
+    наследующий базовый класс. Без назначенного агент отвечает, что бот
+    принимает только команды.
+    """
+    from gateway.main import Session
 
-    async def on_message(self, request: HandlerRequest) -> str | None:
-        from .main import Session
-
-        if request.command is not None or request.text.startswith("/"):
-            return "Неизвестная команда. Напишите сообщение без слэша или используйте /help."
-        if request.chat_type == "group" and not (
-            request.metadata.get("is_mentioned") or request.metadata.get("is_reply_to_bot")
-        ):
-            return None
-        text = request.text.strip()
-        if not text or request.internal_bot_id is None:
-            return None
-        async with Session() as session:
-            agent = await session.scalar(select(Agent).where(Agent.internal_bot_id == UUID(request.internal_bot_id)))
-        if agent is None:
-            return "Я принимаю только команды. Обычные сообщения читать не умею."
-        sender_name = request.metadata.get("sender_name")
-        if not sender_name and not request.metadata.get("test_chat") and (huid := _uuid(request.user_id)):
-            sender_name = await lookup_display_name(Session, UUID(request.bot_id), huid)
-        await record_message_event(
-            Session, agent_id=agent.id, internal_bot_id=UUID(request.internal_bot_id),
-            bot_id=UUID(request.bot_id), chat_id=UUID(request.chat_id), chat_type=request.chat_type,
-            user_id=request.user_id, message_id=request.message_id, text=text,
-            sender_name=sender_name, sender_timezone=request.metadata.get("sender_timezone"),
-            reply=request.metadata.get("reply"),
-            identity={"ad_login": request.metadata.get("sender_ad_login"),
-                      "ad_domain": request.metadata.get("sender_ad_domain")},
-            test_chat=request.metadata.get("test_chat", False),
-        )
+    if request.command is not None or request.text.startswith("/"):
+        return "Неизвестная команда. Напишите сообщение без слэша или используйте /help."
+    if request.chat_type == "group" and not (
+        request.metadata.get("is_mentioned") or request.metadata.get("is_reply_to_bot")
+    ):
         return None
+    text = request.text.strip()
+    if not text or request.internal_bot_id is None:
+        return None
+    async with Session() as session:
+        agent = await session.scalar(select(Agent).where(Agent.internal_bot_id == UUID(request.internal_bot_id)))
+    if agent is None:
+        return "Я принимаю только команды. Обычные сообщения читать не умею."
+    sender_name = request.metadata.get("sender_name")
+    if not sender_name and not request.metadata.get("test_chat") and (huid := _uuid(request.user_id)):
+        sender_name = await lookup_display_name(Session, UUID(request.bot_id), huid)
+    await record_message_event(
+        Session, agent_id=agent.id, internal_bot_id=UUID(request.internal_bot_id),
+        bot_id=UUID(request.bot_id), chat_id=UUID(request.chat_id), chat_type=request.chat_type,
+        user_id=request.user_id, message_id=request.message_id, text=text,
+        sender_name=sender_name, sender_timezone=request.metadata.get("sender_timezone"),
+        reply=request.metadata.get("reply"),
+        identity={"ad_login": request.metadata.get("sender_ad_login"),
+                  "ad_domain": request.metadata.get("sender_ad_domain")},
+        test_chat=request.metadata.get("test_chat", False),
+    )
+    return None
 
 
 async def lookup_display_name(session_factory, bot_id: UUID, user_huid: UUID) -> str | None:

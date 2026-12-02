@@ -6,7 +6,7 @@ import ssl
 import httpx
 import pytest
 
-from gateway.llm_client import (
+from gateway.backend.llm_client import (
     LLMErrorCode,
     LLMNotConfiguredError,
     LLMOutputError,

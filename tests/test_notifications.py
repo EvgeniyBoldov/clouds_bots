@@ -11,15 +11,17 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
-from gateway import chats, main
-from gateway.bot import incoming_message
-from gateway.botx_client import BotXConnectionError
-from gateway.models import (
+from gateway import main
+from gateway.backend import chats
+from gateway.backend.bot import incoming_message
+from gateway.backend.botx_client import BotXConnectionError
+from gateway.backend.models import (
     Base,
     Bot,
     Chat,
     InternalBot,
     Job,
+    KopatychRun,
     NotificationIntegration,
     NotificationRoute,
     NotificationToken,
@@ -57,6 +59,12 @@ async def test_notifications_are_queued_and_forwarded_after_incoming_jobs(monkey
             session.add(InternalBot(botx_id=bot_id, name="test handler"))
             incoming = Job(bot_id=bot_id, chat_id=chat_id, payload={"kind": "message"})
             session.add(incoming)
+            await session.flush()
+            # Уведомления доставляются только в известные шлюзу личные чаты.
+            session.add_all([
+                Chat(bot_id=bot_id, chat_id=chat_id, chat_type="personal", user_huid=uuid4()),
+                Chat(bot_id=bot_id, chat_id=uuid4(), chat_type="group"),
+            ])
         monkeypatch.setattr(main, "dispatch_queued_message", AsyncMock(return_value="reply"))
         deliver = AsyncMock(side_effect=[RuntimeError("BotX unavailable"), None] + [
             RuntimeError("BotX unavailable") for _ in range(3)
@@ -73,6 +81,15 @@ async def test_notifications_are_queued_and_forwarded_after_incoming_jobs(monkey
                 "bot_id": str(disabled_id),
             })).status_code == 404
             assert (await client.get(f"{url}/{incoming.id}", headers=headers)).status_code == 404
+            # Уведомления уходят только в личный чат с ботом.
+            assert (await client.post(url, headers=headers, json=payload | {
+                "chat_id": str(uuid4()),
+            })).status_code == 404
+            async with sessions() as session:
+                group_chat = await session.scalar(select(Chat).where(Chat.chat_type == "group"))
+            assert (await client.post(url, headers=headers, json=payload | {
+                "chat_id": str(group_chat.chat_id),
+            })).status_code == 422
 
             response = await client.post(url, headers=headers, json=payload)
             assert response.status_code == 202
@@ -377,6 +394,8 @@ async def test_api_keys_are_scoped_to_their_purpose_and_route(monkeypatch, tmp_p
             await session.flush()
             system = await session.scalar(select(NotificationIntegration))
             session.add(NotificationRoute(integration_id=system.id, bot_id=bot_id, chat_ids=[]))
+            # Уведомления адресуются только известным личным чатам бота.
+            session.add(Chat(bot_id=bot_id, chat_id=chat_id, chat_type="personal", user_huid=uuid4()))
             system_id = system.id
 
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
@@ -415,4 +434,233 @@ async def test_api_keys_are_scoped_to_their_purpose_and_route(monkeypatch, tmp_p
                 json=payload | {"bot_id": str(other_bot_id)},
             )).status_code == 403
     finally:
+        await engine.dispose()
+
+
+async def test_one_system_routes_to_several_bots(monkeypatch, tmp_path):
+    """Одна внешняя система с маршрутами к двум BotX: выбирает бот запрос или токен.
+
+    Оба подключения работают только на отправку (без внутреннего бота) —
+    нотификации роутятся напрямую к выбранному BotX.
+    """
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'routes.db'}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(main, "Session", sessions)
+    monkeypatch.setattr(main, "BotXClient", FakeBotXClient)
+    monkeypatch.setattr(chats, "BotXClient", FakeBotXClient)
+
+    alpha_id, beta_id, user_huid = uuid4(), uuid4(), uuid4()
+    alpha_chat, foreign_chat = uuid4(), uuid4()
+    FakeBotXClient.users = {"user@example.org": {"user_huid": str(user_huid)}}
+    system_secret = "ntf_system-wide-secret"
+    alpha_secret = "ntf_alpha-route-secret"
+
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with sessions.begin() as session:
+            session.add_all([
+                Bot(id=alpha_id, name="Alpha", cts_url="https://cts.test", secret_key="alpha-secret"),
+                Bot(id=beta_id, name="Beta", cts_url="https://cts.test", secret_key="beta-secret"),
+                NotificationIntegration(name="Ops", description=""),
+            ])
+            await session.flush()
+            system = await session.scalar(select(NotificationIntegration))
+            session.add_all([
+                # Alpha допускает только чат из allowlist, Beta — любой чат.
+                NotificationRoute(integration_id=system.id, bot_id=alpha_id, chat_ids=[str(alpha_chat)]),
+                NotificationRoute(integration_id=system.id, bot_id=beta_id, chat_ids=[]),
+                NotificationToken(
+                    integration_id=system.id, digest=main.notification_token_digest(system_secret),
+                    prefix="ntf_system-wide",
+                ),
+                NotificationToken(
+                    integration_id=system.id, bot_id=alpha_id,
+                    digest=main.notification_token_digest(alpha_secret), prefix="ntf_alpha",
+                ),
+                # Уведомления доставляются только в личные чаты: Alpha и Beta
+                # общаются каждый со своим пользователем.
+                Chat(bot_id=alpha_id, chat_id=alpha_chat, chat_type="personal", user_huid=user_huid),
+                Chat(bot_id=beta_id, chat_id=foreign_chat, chat_type="personal", user_huid=uuid4()),
+            ])
+
+        system_key = {"X-API-Key": system_secret}
+        alpha_key = {"X-API-Key": alpha_secret}
+        url = "/api/v1/messages"
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Системный токен без bot_id не знает, какой из двух маршрутов выбрать.
+            assert (await client.post(url, headers=system_key, json={
+                "chat_id": str(alpha_chat), "text": "no bot",
+            })).status_code == 422
+
+            # Явный bot_id выбирает маршрут; allowlist действует только у Alpha.
+            assert (await client.post(url, headers=system_key, json={
+                "bot_id": str(alpha_id), "chat_id": str(alpha_chat), "text": "to allowlisted chat",
+            })).status_code == 202
+            assert (await client.post(url, headers=system_key, json={
+                "bot_id": str(alpha_id), "chat_id": str(foreign_chat), "text": "outside allowlist",
+            })).status_code == 403
+            assert (await client.post(url, headers=system_key, json={
+                "bot_id": str(beta_id), "chat_id": str(foreign_chat), "text": "Beta has no allowlist",
+            })).status_code == 202
+
+            # Токен маршрута Alpha привязан к своему боту и не требует bot_id.
+            assert (await client.post(url, headers=alpha_key, json={
+                "chat_id": str(alpha_chat), "text": "scoped key",
+            })).status_code == 202
+            assert (await client.post(url, headers=alpha_key, json={
+                "bot_id": str(beta_id), "chat_id": str(foreign_chat), "text": "cross-bot",
+            })).status_code == 403
+
+            # Личные уведомления разрешены только через маршрут без allowlist.
+            assert (await client.post(url, headers=system_key, json={
+                "bot_id": str(alpha_id), "email": "user@example.org", "text": "denied personal",
+            })).status_code == 403
+            personal = await client.post(url, headers=system_key, json={
+                "bot_id": str(beta_id), "email": "user@example.org", "text": "allowed personal",
+            })
+            assert personal.status_code == 202, personal.text
+            assert personal.json()["user_huid"] == str(user_huid)
+
+        async with sessions() as session:
+            jobs = (await session.scalars(select(Job).order_by(Job.id))).all()
+            routed = [(job.bot_id, job.chat_id) for job in jobs]
+        assert routed == [
+            (alpha_id, alpha_chat),
+            (beta_id, foreign_chat),
+            (alpha_id, alpha_chat),
+            (beta_id, UUID(personal.json()["chat_id"])),
+        ]
+    finally:
+        FakeBotXClient.users, FakeBotXClient.created, FakeBotXClient.failure = {}, [], None
+        await engine.dispose()
+
+
+async def test_admin_botx_notify_button_sends_personal_message(monkeypatch, tmp_path):
+    """Кнопка «Отправить сообщение» на карточке BotX: модалка с почтой и текстом."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'notify.db'}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(main, "Session", sessions)
+    monkeypatch.setattr(main.settings, "admin_token", "admin-secret")
+    monkeypatch.setattr(main.settings, "notification_token", "")
+    monkeypatch.setattr(main, "BotXClient", FakeBotXClient)
+    monkeypatch.setattr(chats, "BotXClient", FakeBotXClient)
+
+    bot_id, user_huid = uuid4(), uuid4()
+    FakeBotXClient.users = {"user@example.org": {"user_huid": str(user_huid)}}
+    admin = {"X-Admin-Token": "admin-secret"}
+    url = f"/api/v1/admin/botx/{bot_id}/notify"
+
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with sessions.begin() as session:
+            session.add(Bot(id=bot_id, name="Alpha", cts_url="https://cts.test", secret_key="secret"))
+
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            assert (await client.post(url, json={"email": "user@example.org", "text": "hi"})).status_code == 401
+            assert (await client.post(url, headers=admin, json={
+                "email": "user@example.org", "text": " \n",
+            })).status_code == 422
+            assert (await client.post(url, headers=admin, json={
+                "email": "not-an-email", "text": "hi",
+            })).status_code == 422
+            assert (await client.post(f"/api/v1/admin/botx/{uuid4()}/notify", headers=admin, json={
+                "email": "user@example.org", "text": "hi",
+            })).status_code == 404
+            assert (await client.post(url, headers=admin, json={
+                "email": "missing@example.org", "text": "hi",
+            })).status_code == 404
+
+            delivered = await client.post(url, headers=admin, json={
+                "email": "user@example.org", "text": "Deployment complete",
+            })
+            assert delivered.status_code == 202, delivered.text
+            body = delivered.json()
+            assert body["user_huid"] == str(user_huid)
+            assert body["status"] == "pending"
+            assert len(FakeBotXClient.created) == 1
+
+        async with sessions() as session:
+            job = await session.get(Job, body["job_id"])
+            assert job.bot_id == bot_id
+            assert job.chat_id == UUID(body["chat_id"])
+            assert job.payload == {
+                "text": "Deployment complete", "kind": "notification", "user_huid": str(user_huid),
+            }
+            # Отправка от админа не привязана к токену внешней системы.
+            assert job.notification_token_id is None
+    finally:
+        FakeBotXClient.users, FakeBotXClient.created, FakeBotXClient.failure = {}, [], None
+        await engine.dispose()
+
+
+async def test_run_notifications_go_to_the_author_personal_chat(monkeypatch, tmp_path):
+    """run_id адресует автора поручения: уведомление уходит в его личный чат с ботом."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'runs.db'}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(main, "Session", sessions)
+    monkeypatch.setattr(main, "BotXClient", FakeBotXClient)
+    monkeypatch.setattr(chats, "BotXClient", FakeBotXClient)
+
+    bot_id, source_chat, author, personal_chat, external_run = [uuid4() for _ in range(5)]
+    secret = "ntf_run-route-secret"
+    FakeBotXClient.personal = {author: personal_chat}
+
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with sessions.begin() as session:
+            session.add_all([
+                Bot(id=bot_id, name="Kopatych", cts_url="https://cts.test", secret_key="secret"),
+                NotificationIntegration(name="Ops", description=""),
+            ])
+            await session.flush()
+            system = await session.scalar(select(NotificationIntegration))
+            session.add_all([
+                NotificationRoute(integration_id=system.id, bot_id=bot_id, chat_ids=[]),
+                NotificationToken(
+                    integration_id=system.id, bot_id=bot_id,
+                    digest=main.notification_token_digest(secret), prefix="ntf_run-",
+                ),
+                # Исходный чат поручения — групповой; уведомление в него не уходит.
+                Chat(bot_id=bot_id, chat_id=source_chat, chat_type="group"),
+                KopatychRun(
+                    internal_bot_id=uuid4(), bot_id=bot_id, external_system_id=system.id,
+                    portal_url="https://portal.test/api/v1/integrations/assignments",
+                    chat_id=source_chat, sender_id=str(author), source_message_id=uuid4(),
+                    run_id=external_run, status="running", delivery_mode="poll",
+                ),
+            ])
+
+        headers = {"X-API-Key": secret}
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            mismatch = await client.post("/api/v1/messages", headers=headers, json={
+                "run_id": str(external_run), "bot_id": str(uuid4()), "text": "hi",
+            })
+            assert mismatch.status_code == 403
+            delivered = await client.post("/api/v1/messages", headers=headers, json={
+                "run_id": str(external_run), "text": "Поручение выполнено",
+            })
+            assert delivered.status_code == 202, delivered.text
+            body = delivered.json()
+            assert body["user_huid"] == str(author)
+            assert body["chat_id"] == str(personal_chat)
+
+        async with sessions() as session:
+            job = await session.get(Job, body["job_id"])
+            assert job.bot_id == bot_id
+            assert job.chat_id == personal_chat  # не групповой чат поручения
+            assert job.payload == {
+                "text": "Поручение выполнено", "kind": "notification",
+                "run_id": str(external_run), "user_huid": str(author),
+            }
+        # Личный чат переиспользован, новый не создавался.
+        assert FakeBotXClient.created == []
+    finally:
+        FakeBotXClient.users, FakeBotXClient.created, FakeBotXClient.failure = {}, [], None
+        FakeBotXClient.personal = {}
         await engine.dispose()

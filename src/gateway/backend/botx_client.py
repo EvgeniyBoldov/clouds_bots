@@ -10,7 +10,7 @@ behaviour of the proven standalone reference client:
   CTS servers with internal CAs) and a 30 second timeout;
 * CTS base URL always keeps a trailing slash.
 
-Every request, response and failure is logged through the ``gateway.botx_client``
+Every request, response and failure is logged through the ``gateway.backend.botx_client``
 logger so it shows up in the docker console.
 """
 import json

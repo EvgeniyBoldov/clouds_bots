@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from pybotx.models.message.mentions import find_and_replace_embed_mentions
 
-from gateway.identity import (
+from gateway.backend.identity import (
     display_name,
     local_time_facts,
     mention_tag,

@@ -4,10 +4,10 @@
 
 ## 1. Опишите API в коннекторе
 
-Допустим, сервис возвращает `{"status": "ok"}` по адресу `GET https://monitor.example.org/api/v1/status`. Создайте `src/gateway/status_connector.py`.
+Допустим, сервис возвращает `{"status": "ok"}` по адресу `GET https://monitor.example.org/api/v1/status`. Создайте `src/gateway/backend/status_connector.py`.
 
 ```python
-from gateway.connectors import RestConnector
+from gateway.backend.connectors import RestConnector
 
 
 class StatusConnector(RestConnector):
@@ -23,12 +23,13 @@ class StatusConnector(RestConnector):
 
 ## 2. Создайте шаблон бота
 
-Создайте `src/gateway/status_bot.py`.
+Создайте `src/gateway/bots/status_bot.py` рядом с `example.py` — там же прокомментирован образец объявления команд.
 
 ```python
-from gateway.integrations import HandlerRequest
-from gateway.status_connector import StatusConnector
-from gateway.templates import BaseBot, command, register_template
+from gateway.backend.integrations import HandlerRequest
+from gateway.backend.status_connector import StatusConnector
+
+from gateway.bots.base import BaseBot, command, register_template
 
 
 @register_template(
@@ -41,18 +42,20 @@ class ServiceStatusBot(BaseBot):
     async def status(self, request: HandlerRequest) -> str:
         connector = StatusConnector(request.require_external_system())
         return f"Состояние сервиса — {await connector.get_status()}"
+```
 
+Подключите модуль в `src/gateway/bots/__init__.py` рядом с остальными: `from . import echo, example, kopatych, status_bot`. После развёртывания выберите шаблон **Статус сервиса** в разделе **Внутренние боты** и подключите его к BotX.
+
+`BaseBot` разбирает команды, вызывает нужный обработчик и приводит `str`, `HandlerResult` или `None` к `HandlerResult`. Обычный текст `BaseBot.on_message` направляет агенту, назначенному боту (бот без агента отвечает, что принимает только команды); шаблон может переопределить `on_message`. Подклассы наследуют команды и могут переопределять обработчики. Декоратор `@command` добавляет команду в каталог шаблона, а `external_system` объявляет её зависимость. Для команд с A2A можно указать `protocol="a2a"`; по умолчанию ожидается REST.
+
+Команда `/ping` в примере ниже обрабатывается через `on_message` без декоратора и отвечает даже до настройки REST-подключения:
+
+```python
     async def on_message(self, request: HandlerRequest) -> str:
         if self.command_name(request) == "/ping":
             return "pong"
         return "Отправьте /ping для проверки бота или /status для проверки сервиса."
 ```
-
-Импортируйте модуль из `src/gateway/main.py` рядом с другими регистрациями шаблонов, например `from . import status_bot`. После развёртывания выберите шаблон **Статус сервиса** в разделе **Внутренние боты** и подключите его к BotX.
-
-`BaseBot` разбирает команды, вызывает нужный обработчик и приводит `str`, `HandlerResult` или `None` к `HandlerResult`. Он также маршрутизирует обычные сообщения, групповые сообщения, упоминания и ответы. Подклассы наследуют команды и могут переопределять обработчики. Декоратор `@command` добавляет команду в каталог шаблона, а `external_system` объявляет её зависимость. Для команд с A2A можно указать `protocol="a2a"`; по умолчанию ожидается REST.
-
-Локальная команда `/ping` обрабатывается через `on_message` без декоратора. Она отвечает даже до настройки REST-подключения.
 
 ## 3. Настройте подключение и проверьте команду
 

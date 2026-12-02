@@ -17,9 +17,21 @@ The Compose stack binds the admin UI to `127.0.0.1` by default (`GATEWAY_BIND_AD
 
 ## pybotx integration status
 
-`src/gateway/bot.py` uses pybotx's `BotAccountProvider` snapshot so newly registered credentials apply without restarting the process. It persists authorized personal messages, deduplicates events, answers personal chats, and routes group messages to the selected template, with default replies for structured contact mentions, replies to the bot, and slash commands. Group calls are open to all users. Use `allowed_data=all` in eXpress admin.
+`src/gateway/backend/bot.py` uses pybotx's `BotAccountProvider` snapshot so newly registered credentials apply without restarting the process. It persists authorized personal messages, deduplicates events, answers personal chats, and routes group messages to the selected template, with default replies for structured contact mentions, replies to the bot, and slash commands. Group calls are open to all users. Use `allowed_data=all` in eXpress admin.
 
-The main app mounts the documented pybotx routes and runs a PostgreSQL polling worker that sends queued notification messages through the gateway's own BotX client (`src/gateway/botx_client.py`); message and summary replies still go through pybotx's `Bot.send_message`. `gateway.bot` supplies the shared collector and Bot instance.
+The main app mounts the documented pybotx routes and runs a PostgreSQL polling worker that sends queued notification messages through the gateway's own BotX client (`src/gateway/backend/botx_client.py`); message and summary replies still go through pybotx's `Bot.send_message`. `gateway.backend.bot` supplies the shared collector and Bot instance.
+
+## Структура кода
+
+```
+src/gateway/
+├── main.py      — точка входа: FastAPI-приложение, админ-API, воркеры
+├── backend/     — ядро: модели БД, BotX-клиент, агенты, LLM, поручения ML Portal
+├── frontend/    — статика админки (admin.html / admin.css / admin.js)
+└── bots/        — шаблоны ботов: base.py (BaseBot), echo, example, kopatych
+```
+
+Новых ботов кладут в `src/gateway/bots/` рядом с `example.py` и подключают в `src/gateway/bots/__init__.py`; механика ML Portal (поручения Копатыча) живёт в `src/gateway/backend/assignments.py`.
 
 ## Local BotX emulator
 
@@ -42,7 +54,9 @@ docker compose --profile botx-emulator run --rm --user root --no-deps botx-emula
 
 ## Send messages and notifications
 
-In **Внешние системы**, register the sender and add a route through the BotX connection it should use. To issue an API key, press **Выпустить API-ключ**, choose the purpose (**Уведомления и сообщения** or **События поручений**) and optionally limit it to one BotX route; the full key is shown once. The same call over the API is `POST /api/v1/admin/notification-integrations/{id}/tokens` with the admin credentials and JSON `{"bot_id":"<BotX UUID>","purpose":"notification"}` (omit `bot_id` for a system-wide key). Store the API key returned in the `token` field in the sending service. System-wide API keys work with any configured route when the sender supplies `bot_id`.
+The full contract — authorization, routing rules per BotX route, responses and delivery semantics — is documented in [docs/notifications-contract.md](docs/notifications-contract.md). To check a connection manually, press **Отправить сообщение** on the BotX card in the admin page: the dialog asks for the user's email and the text, and the gateway enqueues a personal message through that connection.
+
+In **Внешние системы**, register the sender and add a route through the BotX connection it should use. To issue an API key, press **Выпустить API-ключ**, choose the purpose (**Уведомления и сообщения** or **События поручений**) and limit it to one BotX route — the recommended binding for notification keys; the full key is shown once. The same call over the API is `POST /api/v1/admin/notification-integrations/{id}/tokens` with the admin credentials and JSON `{"bot_id":"<BotX UUID>","purpose":"notification"}` (omit `bot_id` for a legacy system-wide key). Store the API key returned in the `token` field in the sending service. A route-scoped key sends only through its BotX and does not require `bot_id`; a system-wide key works with any configured route when the sender supplies `bot_id`. One system may hold routes to several BotX connections; each route keeps its own chat allowlist.
 
 Existing callers can still use the environment-wide `GATEWAY_NOTIFICATION_TOKEN`, `X-Admin-Token` or an admin session. The environment-wide API key works across connected bots.
 
@@ -64,11 +78,13 @@ curl -X POST "$GATEWAY_URL/api/v1/notifications" \
 
 Routes with a chat allowlist apply to explicit `chat_id` sends. Personal notifications require a route without a chat allowlist. The gateway returns `202 Accepted` with a `job_id` and status `pending`. The worker sends through BotX and checks chat availability every `GATEWAY_CHAT_RECONCILE_SECONDS` seconds. If a personal chat becomes unavailable, the worker resolves the user's current chat on its next delivery attempt.
 
-`POST /api/v1/messages` and `POST /api/v1/notifications` require exactly one destination:
+Notifications are delivered **only to the user's personal chat with the bot** — the BotX notification API used here targets a chat between the bot and one user. `POST /api/v1/messages` and `POST /api/v1/notifications` require exactly one destination:
 
-- `chat_id` sends to an explicit chat. For a known chat, `POST /api/v1/chats/{chat_id}/messages` takes `text` in the body.
-- `run_id` selects the bot and original chat of an active assignment belonging to the integration. In a group, the message begins with a mention of the assignment's author. Add `"direct": true` to send to the author's personal chat instead.
+- `chat_id` must reference a personal chat of this bot already known to the gateway (a chat becomes known through BotX ingress or a previous personal notification); group chats are rejected with `422`, unknown chats with `404`. For a known chat, `POST /api/v1/chats/{chat_id}/messages` takes `text` in the body.
+- `run_id` selects the bot of an active assignment belonging to the integration and sends the message to its author's personal chat.
 - `user_huid` or `email` sends to the specified user's personal chat.
+
+The `202` response of a user-targeted send includes the resolved `user_huid` and the selected `chat_id`. Routes with a chat allowlist apply to explicit `chat_id` sends; user-addressed notifications (`user_huid`, `email`, `run_id`) require a route without a chat allowlist. The gateway returns `202 Accepted` with a `job_id` and status `pending`. The worker sends through BotX and checks chat availability every `GATEWAY_CHAT_RECONCILE_SECONDS` seconds. If a personal chat becomes unavailable, the worker resolves the user's current chat on its next delivery attempt.
 
 Use `GET /api/v1/messages/123` with the same API key to read the current `status` and number of `attempts`. `completed` means BotX confirmed the send. `failed` means all three attempts failed. The existing `/api/v1/notifications` URLs still work. Each POST creates a new job. If BotX accepts a message but its confirmation times out, a worker retry can send it again.
 
@@ -82,11 +98,12 @@ Existing templates that use a per-bot external-system link can continue reading 
 
 Each internal bot stores a `template_id`. Create the bot and select its BotX connection under **Внутренние боты**. Grant users personal chat access in the same section. A connection without a handler can send messages through outbound routes. The incoming BotX request is authenticated by pybotx; the worker uses the verified BotX id to find the linked internal bot and dispatch the message to its template. The admin API accepts only a registered template id and cannot import arbitrary Python modules.
 
-The built-in `echo` template replies to ordinary text, provides `/help`, and answers `/ping` with `pong`. To add behavior, create a module such as `src/gateway/custom_templates.py`:
+The built-in `echo` template provides `/help` and answers `/ping` with `pong`; `example` in `src/gateway/bots/example.py` is a documented reference bot. Ordinary text is handled by `BaseBot.on_message`: it routes the message to the bot's assigned agent (see the AI section) and answers that it only takes commands when no agent is assigned. A template can override `on_message` to process text itself. To add a new bot, create `src/gateway/bots/welcome.py`:
 
 ```python
-from gateway.integrations import HandlerRequest, HandlerResult
-from gateway.templates import BaseBot, command, register_template
+from gateway.backend.integrations import HandlerRequest, HandlerResult
+
+from gateway.bots.base import BaseBot, command, register_template
 
 
 @register_template(
@@ -100,10 +117,10 @@ class WelcomeBot(BaseBot):
         return HandlerResult(text=f"Привет, {request.user_id}!")
 ```
 
-Import the module from `src/gateway/main.py` after `gateway.templates` is imported:
+Connect the module in `src/gateway/bots/__init__.py` so the registration runs at import:
 
 ```python
-from . import custom_templates  # runs the explicit template registrations
+from . import echo, example, kopatych, welcome  # import = template registration
 ```
 
 Then rebuild/redeploy the app. The registered class and commands appear in `GET /api/v1/admin/bot-templates`; select the template on a BotX account in the admin page. Template IDs are stable bindings stored in PostgreSQL, while the code implementation comes from the currently deployed registry. If a selected id is missing after deployment, the bot list reports `template_status: "unavailable"` and messages receive an explicit unavailable response until an administrator selects an available template.
@@ -122,6 +139,12 @@ Group message delivery depends on the eXpress bot card: add the bot to the chat 
 
 ## Копатыч и ML Portal
 
+Обычный текст больше не создаёт поручения: сообщения всегда уходят агенту,
+назначенному боту, а бот без агента отвечает, что принимает только команды
+(раздел «AI» ниже). Новые поручения отправляйте агентом через исполнителей
+A2A. Ниже — контракт уже существующих запусков: доставка событий, ответы на
+уточнения и отмена.
+
 Свяжите внешнюю систему Почемучки с внутренним ботом **Копатыч**
 (`kopatych`) и его BotX-аккаунтом. URL назначений заканчивается на
 `/api/v1/integrations/assignments`. Существующий URL `durable-runs`
@@ -130,9 +153,9 @@ Bearer-секрет коннектора во внешней системе и �
 `GATEWAY_KOPATYCH_CONNECTOR_ID`. Полный контракт описан в
 [ASSIGNMENTS_CONTRACT.md](ASSIGNMENTS_CONTRACT.md).
 
-В личном чате поручение принимается от пользователя с доступом к боту,
-в группе — от пользователя с доступом к Копатычу по структурированному упоминанию BotX. Цитата из сообщения,
-на которое отвечает пользователь, передаётся в портал как справочный
+Прежде поручение принималось текстом: в личном чате — от пользователя с доступом
+к боту, в группе — по структурированному упоминанию BotX. Цитата из сообщения,
+на которое отвечает пользователь, передавалась в портал как справочный
 контекст. Для групп используйте бота в чатах, которым можно показывать
 результаты поручений. Копатыч публикует ответы BotX v4 на исходное сообщение.
 

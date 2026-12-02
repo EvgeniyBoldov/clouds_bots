@@ -2,7 +2,7 @@
 import sqlalchemy as sa
 from alembic import op
 
-from gateway.models import InternalBot, NotificationRoute
+from gateway.backend.models import InternalBot, NotificationRoute
 
 revision = "0005_gateway_topology"
 down_revision = "0004_notification_integrations"

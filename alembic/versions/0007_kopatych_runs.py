@@ -1,7 +1,7 @@
 """Store portal runs and message delivery cursors for Kopatych."""
 from alembic import op
 
-from gateway.models import KopatychRun
+from gateway.backend.models import KopatychRun
 
 revision = "0007_kopatych_runs"
 down_revision = "0006_external_system_connections"

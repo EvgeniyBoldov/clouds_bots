@@ -116,10 +116,11 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
     chat_type = "personal" if personal else "group"
     is_group = not personal
     user_huid = _identifier(message.sender.huid) if personal else None
-    from .main import Session
+    from gateway.bots.base import get_template, message_command
+    from gateway.main import Session
+
     from .models import Bot as BotRecord
     from .models import InboundEvent, InternalBot, Job, Message, UserGrant
-    from .templates import get_template, message_command
     async with Session() as session:
         bot_record = await session.get(BotRecord, bot_id)
         if bot_record is None or not bot_record.enabled:

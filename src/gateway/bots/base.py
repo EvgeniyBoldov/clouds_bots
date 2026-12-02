@@ -1,7 +1,11 @@
-"""Explicit, code-defined bot templates used by the queued message worker.
+"""Базовый фреймворк ботов: ``BaseBot``, декоратор ``@command`` и реестр шаблонов.
 
-Templates are registered by trusted application code at import time. Admin API
-requests can select an id, but cannot import or instantiate arbitrary classes.
+Шаблоны регистрируются доверенным кодом приложения в момент импорта. Админ-API
+может выбрать зарегистрированный идентификатор, но не может импортировать или
+создавать произвольные классы.
+
+Новые боты кладите в ``src/gateway/bots/`` рядом с ``example.py`` и
+подключайте в ``src/gateway/bots/__init__.py``.
 """
 
 from __future__ import annotations
@@ -11,7 +15,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TypeVar
 
-from .integrations import EXTERNAL_SLUG_PATTERN, ExternalProtocol, HandlerRequest, HandlerResult
+from gateway.backend.integrations import (
+    EXTERNAL_SLUG_PATTERN,
+    ExternalProtocol,
+    HandlerRequest,
+    HandlerResult,
+)
 
 
 @dataclass(frozen=True)
@@ -108,8 +117,17 @@ class BaseBot:
         return definition.info if definition else None
 
     async def on_message(self, request: HandlerRequest) -> HandlerResult | str | None:
-        """Handle ordinary text or commands not declared by this template."""
-        return HandlerResult(text=request.text)
+        """Обычный текст: направить сообщение агенту, назначенному боту.
+
+        Логика живёт в ``gateway.backend.agents.handle_agent_text``; импорт
+        отложен, чтобы фреймворк ботов не тянул машинерию агентов при загрузке.
+        Если агент не назначен, пользователь получает ответ, что бот принимает
+        только команды. Подклассы могут переопределить этот метод и обрабатывать
+        текст самостоятельно.
+        """
+        from gateway.backend.agents import handle_agent_text
+
+        return await handle_agent_text(request)
 
     async def on_group_message(self, request: HandlerRequest) -> HandlerResult | str | None:
         """Observe other group messages without replying by default."""
@@ -228,19 +246,3 @@ def template_catalog() -> list[dict]:
         }
         for registration in sorted(TEMPLATE_REGISTRY.values(), key=lambda item: item.id)
     ]
-
-
-@register_template(
-    "echo",
-    name="Echo Bot",
-    description="Команды справки и проверки связи.",
-)
-class EchoBot(BaseBot):
-    @command("/help", "Показать команды этого шаблона")
-    async def help(self, request: HandlerRequest) -> HandlerResult:
-        lines = [f"{item.name} — {item.description}" for item in self.command_catalog()]
-        return HandlerResult(text="Доступные команды:\n" + "\n".join(lines))
-
-    @command("/ping", "Проверить доступность бота")
-    async def ping(self, request: HandlerRequest) -> HandlerResult:
-        return HandlerResult(text="pong")

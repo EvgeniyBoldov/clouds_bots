@@ -1,6 +1,6 @@
 """initial gateway schema"""
 from alembic import op
-from gateway.models import Base
+from gateway.backend.models import Base
 
 revision = "0001_initial"
 down_revision = None

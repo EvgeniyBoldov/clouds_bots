@@ -1,4 +1,15 @@
-"""Kopatych links an eXpress message to a durable ML Portal run."""
+"""Механика поручений ML Portal (Почемучки): клиент, приём, доставка событий.
+
+Отвечает за всё, кроме команд пользователя:
+
+* ``admit_assignment`` — создание локального запуска и приём поручения текстом;
+* ``answer_assignment`` / ``cancel_assignment`` — ответы на уточнения и отмена;
+* ``poll_portal_runs`` и доставка событий push/push-воркером — контракт
+  существующих запусков.
+
+Команды пользователя объявляет бот ``gateway.bots.kopatych``; обычный текст в
+продакшн направляется LLM-агенту из ``BaseBot.on_message``.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -12,13 +23,12 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import or_, select, update
 
-from .botx_client import BotXClient
-from .config import settings
-from .connectors import RestConnector
-from .integrations import ExternalSystem, HandlerRequest
-from .models import AssignmentEvent, Bot, Job, KopatychRun, NotificationIntegration
-from .templates import BaseBot, command, register_template
-from .test_chat import save_reply
+from gateway.backend.botx_client import BotXClient
+from gateway.backend.config import settings
+from gateway.backend.connectors import RestConnector
+from gateway.backend.integrations import ExternalSystem, HandlerRequest
+from gateway.backend.models import AssignmentEvent, Bot, Job, KopatychRun, NotificationIntegration
+from gateway.backend.test_chat import save_reply
 
 logger = logging.getLogger(__name__)
 TERMINAL = frozenset({"completed", "failed", "cancelled"})
@@ -165,7 +175,7 @@ def _identity_error(exc: httpx.HTTPStatusError) -> str | None:
 
 
 async def _resolve_sender_mail(request: HandlerRequest) -> str | None:
-    from .main import Session
+    from gateway.main import Session
 
     login, domain = request.metadata.get("sender_ad_login"), request.metadata.get("sender_ad_domain")
     if not (login and domain):
@@ -203,173 +213,166 @@ def _answer(text: str, response_type: str | None) -> str | bool | None:
     return None
 
 
-@register_template(
-    "kopatych", name="Копатыч", description="Передаёт поручения в ML Portal и возвращает уточнения и результат.",
-)
-class KopatychBot(BaseBot):
-    requires_grant_in_groups = True
-    needs_sender_identity = True
-    legacy_summary = False
+def _request_client(request: HandlerRequest, *, stored_url: str | None = None) -> PortalClient | None:
+    """Клиент портала для запроса бота: внешняя система, привязанная к его команде."""
+    if request.external_system is None or request.internal_bot_id is None:
+        return None
+    return _portal(request.external_system, UUID(request.bot_id), request.user_id, stored_url=stored_url)
 
-    @command("/help", "Показать команды Копатыча")
-    async def help(self, request: HandlerRequest) -> str:
-        return ("Чтобы отменить поручение, отправьте /cancel ответом на сообщение о нём. "
-                "Обычный текст обрабатывает агент, назначенный этому боту.")
 
-    @command("/cancel", "Отменить поручение, на сообщение о котором вы отвечаете")
-    async def cancel(self, request: HandlerRequest) -> str | None:
-        return await self._handle_reply(request, cancel=True)
+async def admit_assignment(request: HandlerRequest) -> str | None:
+    """Принять поручение текстом: создать локальный запуск и передать его в ML Portal.
 
-    async def on_message(self, request: HandlerRequest) -> str | None:
-        if request.command or request.text.startswith("/"):
-            return "Неизвестная команда. Используйте /help."
-        if request.metadata.get("is_reply_to_bot"):
-            return await self._handle_reply(request)
-        if request.chat_type == "group" and not request.metadata.get("is_mentioned"):
-            return None
-        if not request.text.strip():
-            return None
-        client = self._client(request)
-        if client is None:
-            return "Подключение Копатыча к Почемучке не настроено."
+    Обычный текст бота в продакшн направляется агенту из ``BaseBot.on_message``;
+    эта функция сохраняет контракт приёма поручений для прямых вызовов. В группе
+    поручение создаётся только при упоминании бота.
+    """
+    if request.chat_type == "group" and not request.metadata.get("is_mentioned"):
+        return None
+    if not request.text.strip():
+        return None
+    client = _request_client(request)
+    if client is None:
+        return "Подключение Копатыча к Почемучке не настроено."
 
-        from .main import Session
+    from gateway.main import Session
 
-        bot_id, chat_id = UUID(request.bot_id), UUID(request.chat_id)
-        account_id = None if request.metadata.get("test_chat") else bot_id
-        source_id = UUID(request.message_id)
-        async with Session.begin() as session:
-            local = await session.scalar(select(KopatychRun).where(
-                KopatychRun.bot_id == account_id, KopatychRun.chat_id == chat_id,
-                KopatychRun.source_message_id == source_id,
-            ))
-            if local is None:
-                local = KopatychRun(
-                    internal_bot_id=UUID(request.internal_bot_id), bot_id=account_id,
-                    external_system_id=client.system.id, portal_url=str(client.base_url),
-                    chat_id=chat_id, sender_id=request.user_id, source_message_id=source_id,
-                    delivery_mode=settings.kopatych_delivery_mode,
-                )
-                session.add(local)
-        if local.run_id is not None:
-            return None
-        if (
-            local.internal_bot_id != UUID(request.internal_bot_id) or local.external_system_id != client.system.id
-            or local.portal_url != str(client.base_url) or local.chat_id != chat_id or local.sender_id != request.user_id
-        ):
-            return "Подключение для этого поручения изменилось. Отправьте его новым сообщением."
-        if local.status == "tenant_required":
-            return "Для поручений нужен активный тенант в Почемучке."
-        if local.status == "identity_not_linked":
-            return "Войдите в Почемучку через LDAP и проверьте доступ к тенанту."
+    bot_id, chat_id = UUID(request.bot_id), UUID(request.chat_id)
+    account_id = None if request.metadata.get("test_chat") else bot_id
+    source_id = UUID(request.message_id)
+    async with Session.begin() as session:
+        local = await session.scalar(select(KopatychRun).where(
+            KopatychRun.bot_id == account_id, KopatychRun.chat_id == chat_id,
+            KopatychRun.source_message_id == source_id,
+        ))
+        if local is None:
+            local = KopatychRun(
+                internal_bot_id=UUID(request.internal_bot_id), bot_id=account_id,
+                external_system_id=client.system.id, portal_url=str(client.base_url),
+                chat_id=chat_id, sender_id=request.user_id, source_message_id=source_id,
+                delivery_mode=settings.kopatych_delivery_mode,
+            )
+            session.add(local)
+    if local.run_id is not None:
+        return None
+    if (
+        local.internal_bot_id != UUID(request.internal_bot_id) or local.external_system_id != client.system.id
+        or local.portal_url != str(client.base_url) or local.chat_id != chat_id or local.sender_id != request.user_id
+    ):
+        return "Подключение для этого поручения изменилось. Отправьте его новым сообщением."
+    if local.status == "tenant_required":
+        return "Для поручений нужен активный тенант в Почемучке."
+    if local.status == "identity_not_linked":
+        return "Войдите в Почемучку через LDAP и проверьте доступ к тенанту."
 
-        reply = request.metadata.get("reply") or {}
-        reference = str(reply.get("body") or "")[:1000]
-        payload = {
-            "event_id": str(local.request_id), "source": _connector(),
-            "user": {"clouds": request.user_id},
-            "reply_to": _destination(bot_id, chat_id, source_id),
-            "data": {"text": request.text, "timezone": settings.kopatych_timezone},
+    reply = request.metadata.get("reply") or {}
+    reference = str(reply.get("body") or "")[:1000]
+    payload = {
+        "event_id": str(local.request_id), "source": _connector(),
+        "user": {"clouds": request.user_id},
+        "reply_to": _destination(bot_id, chat_id, source_id),
+        "data": {"text": request.text, "timezone": settings.kopatych_timezone},
+    }
+    if reference:
+        payload["data"]["referenced_context"] = {
+            "text": reference, "message_id": str(reply.get("message_id") or ""),
         }
-        if reference:
-            payload["data"]["referenced_context"] = {
-                "text": reference, "message_id": str(reply.get("message_id") or ""),
-            }
-        if local.identity_mail:
-            payload["user"]["mail"] = local.identity_mail
+    if local.identity_mail:
+        payload["user"]["mail"] = local.identity_mail
+    try:
+        run = await client.admit(payload)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in {401, 503}:
+            status = "unauthorized" if exc.response.status_code == 401 else "portal_unavailable"
+            await _admission_rejected(Session, local.request_id, status)
+            logger.warning("Почемучка отклонила поручение: HTTP %s · запрос %s",
+                           exc.response.status_code, local.request_id)
+            if status == "unauthorized":
+                return "Почемучка отклонила авторизацию Копатыча."
+            return "Почемучка сейчас не принимает поручения (HTTP 503)."
+        code = _identity_error(exc)
+        if code == "tenant_required":
+            await _admission_rejected(Session, local.request_id, code)
+            return "Для поручений нужен активный тенант в Почемучке."
+        if code != "identity_not_linked":
+            raise
+        email = await _resolve_sender_mail(request) if not local.identity_mail else None
+        if email is None:
+            await _admission_rejected(Session, local.request_id, code)
+            return "Войдите в Почемучку через LDAP, чтобы пользоваться Копатычем."
+        async with Session.begin() as session:
+            pending = await session.get(KopatychRun, local.request_id, with_for_update=True)
+            if pending is None or pending.run_id is not None:
+                return None
+            pending.identity_mail = email
+        payload["user"]["mail"] = email
         try:
             run = await client.admit(payload)
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code in {401, 503}:
-                status = "unauthorized" if exc.response.status_code == 401 else "portal_unavailable"
-                await _admission_rejected(Session, local.request_id, status)
-                logger.warning("Почемучка отклонила поручение: HTTP %s · запрос %s",
-                               exc.response.status_code, local.request_id)
-                if status == "unauthorized":
-                    return "Почемучка отклонила авторизацию Копатыча."
-                return "Почемучка сейчас не принимает поручения (HTTP 503)."
-            code = _identity_error(exc)
-            if code == "tenant_required":
-                await _admission_rejected(Session, local.request_id, code)
-                return "Для поручений нужен активный тенант в Почемучке."
-            if code != "identity_not_linked":
-                raise
-            email = await _resolve_sender_mail(request) if not local.identity_mail else None
-            if email is None:
-                await _admission_rejected(Session, local.request_id, code)
-                return "Войдите в Почемучку через LDAP, чтобы пользоваться Копатычем."
-            async with Session.begin() as session:
-                pending = await session.get(KopatychRun, local.request_id, with_for_update=True)
-                if pending is None or pending.run_id is not None:
-                    return None
-                pending.identity_mail = email
-            payload["user"]["mail"] = email
-            try:
-                run = await client.admit(payload)
-            except httpx.HTTPStatusError as retry:
-                retry_code = _identity_error(retry)
-                if retry_code in {"identity_not_linked", "tenant_required"}:
-                    await _admission_rejected(Session, local.request_id, retry_code)
-                    return "Войдите в Почемучку через LDAP и проверьте доступ к тенанту."
-                raise
-        async with Session.begin() as session:
-            current = await session.get(KopatychRun, local.request_id, with_for_update=True)
-            if current is None:
-                return None
-            if current.run_id is None:
-                current.run_id = run.run_id
-                current.status = run.status
-                current.identity_mail = None
-            elif current.run_id != run.run_id:
-                raise ValueError("Portal changed the external run ID for an accepted request")
-        logger.info("Почемучка приняла поручение · запрос %s · запуск %s", local.request_id, run.run_id)
-        return None
-
-    async def on_reply(self, request: HandlerRequest) -> str | None:
-        return await self._handle_reply(request)
-
-    @staticmethod
-    def _client(request: HandlerRequest, *, stored_url: str | None = None) -> PortalClient | None:
-        if request.external_system is None or request.internal_bot_id is None:
-            return None
-        return _portal(request.external_system, UUID(request.bot_id), request.user_id, stored_url=stored_url)
-
-    async def _handle_reply(self, request: HandlerRequest, *, cancel: bool = False) -> str | None:
-        from .main import Session
-
-        reply_id = _uuid((request.metadata.get("reply") or {}).get("message_id"))
-        if reply_id is None or (not cancel and not request.metadata.get("is_reply_to_bot")):
-            return "Ответьте на сообщение Копатыча о поручении." if cancel else None
-        async with Session() as session:
-            target = (or_(KopatychRun.last_message_id == reply_id, KopatychRun.question_message_id == reply_id)
-                      if cancel else KopatychRun.question_message_id == reply_id)
-            run = await session.scalar(select(KopatychRun).where(
-                KopatychRun.bot_id == (None if request.metadata.get("test_chat") else UUID(request.bot_id)),
-                KopatychRun.chat_id == UUID(request.chat_id),
-                KopatychRun.sender_id == request.user_id, KopatychRun.terminal.is_(False),
-                KopatychRun.run_id.is_not(None), target,
-            ))
-        client = self._client(request, stored_url=run.portal_url) if run is not None else None
-        if (run is None or client is None or request.internal_bot_id != str(run.internal_bot_id)
-                or client.system.id != run.external_system_id):
-            return "Активное поручение для этого ответа не найдено."
-        if cancel:
-            await client.cancel(run.run_id, request.message_id, request.user_id)
-            return None
-        if run.pause_id is None:
-            return "Это уточнение уже закрыто."
-        value = _answer(request.text, run.response_type)
-        if value is None:
-            return "Ответьте «да» или «нет»." if run.response_type == "boolean" else "Отправьте текст уточнения."
-        try:
-            await client.reply(run.run_id, run.pause_id, request.message_id, value, request.user_id)
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 409:
-                return "Это уточнение уже закрыто. Ответьте на последний вопрос Копатыча."
-            if exc.response.status_code == 422:
-                return "Портал не принял ответ. Проверьте формат уточнения."
+        except httpx.HTTPStatusError as retry:
+            retry_code = _identity_error(retry)
+            if retry_code in {"identity_not_linked", "tenant_required"}:
+                await _admission_rejected(Session, local.request_id, retry_code)
+                return "Войдите в Почемучку через LDAP и проверьте доступ к тенанту."
             raise
+    async with Session.begin() as session:
+        current = await session.get(KopatychRun, local.request_id, with_for_update=True)
+        if current is None:
+            return None
+        if current.run_id is None:
+            current.run_id = run.run_id
+            current.status = run.status
+            current.identity_mail = None
+        elif current.run_id != run.run_id:
+            raise ValueError("Portal changed the external run ID for an accepted request")
+    logger.info("Почемучка приняла поручение · запрос %s · запуск %s", local.request_id, run.run_id)
+    return None
+
+async def answer_assignment(request: HandlerRequest) -> str | None:
+    """Ответить на уточнение: пользователь ответил на сообщение Копатыча с вопросом."""
+    return await _handle_assignment_reply(request, cancel=False)
+
+
+async def cancel_assignment(request: HandlerRequest) -> str | None:
+    """Отменить поручение: пользователь ответил /cancel на сообщение о нём или его уточнении."""
+    return await _handle_assignment_reply(request, cancel=True)
+
+
+async def _handle_assignment_reply(request: HandlerRequest, *, cancel: bool = False) -> str | None:
+    from gateway.main import Session
+
+    reply_id = _uuid((request.metadata.get("reply") or {}).get("message_id"))
+    if reply_id is None or (not cancel and not request.metadata.get("is_reply_to_bot")):
+        return "Ответьте на сообщение Копатыча о поручении." if cancel else None
+    async with Session() as session:
+        target = (or_(KopatychRun.last_message_id == reply_id, KopatychRun.question_message_id == reply_id)
+                  if cancel else KopatychRun.question_message_id == reply_id)
+        run = await session.scalar(select(KopatychRun).where(
+            KopatychRun.bot_id == (None if request.metadata.get("test_chat") else UUID(request.bot_id)),
+            KopatychRun.chat_id == UUID(request.chat_id),
+            KopatychRun.sender_id == request.user_id, KopatychRun.terminal.is_(False),
+            KopatychRun.run_id.is_not(None), target,
+        ))
+    client = _request_client(request, stored_url=run.portal_url) if run is not None else None
+    if (run is None or client is None or request.internal_bot_id != str(run.internal_bot_id)
+            or client.system.id != run.external_system_id):
+        return "Активное поручение для этого ответа не найдено."
+    if cancel:
+        await client.cancel(run.run_id, request.message_id, request.user_id)
         return None
+    if run.pause_id is None:
+        return "Это уточнение уже закрыто."
+    value = _answer(request.text, run.response_type)
+    if value is None:
+        return "Ответьте «да» или «нет»." if run.response_type == "boolean" else "Отправьте текст уточнения."
+    try:
+        await client.reply(run.run_id, run.pause_id, request.message_id, value, request.user_id)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 409:
+            return "Это уточнение уже закрыто. Ответьте на последний вопрос Копатыча."
+        if exc.response.status_code == 422:
+            return "Портал не принял ответ. Проверьте формат уточнения."
+        raise
+    return None
 
 
 async def _admission_rejected(session_factory, request_id: UUID, status: str) -> None:
