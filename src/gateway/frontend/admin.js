@@ -1709,6 +1709,8 @@
     form.elements.slug.disabled = !protocol;
     form.elements.slug.required = Boolean(protocol);
     form.elements.outbound_url.required = isA2A;
+    form.elements.outbound_url.placeholder = isA2A
+      ? 'https://api.example.org/api/v1/a2a/tasks' : 'https://api.example.org/v1';
     document.getElementById('integration-url-label').textContent = isA2A
       ? 'Адрес приёма поручений A2A' : (protocol === 'rest' ? 'Базовый адрес API' : 'Адрес API');
     const needsToken = auth.value !== 'none';

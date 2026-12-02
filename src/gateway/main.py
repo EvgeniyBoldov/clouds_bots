@@ -1991,10 +1991,14 @@ def update_outbound_settings(row: NotificationIntegration, req: NotificationInte
     row.outbound_token = token
 
 
-def validate_a2a_connection(row: NotificationIntegration):
+def validate_a2a_connection(row: NotificationIntegration, *, validate_path: bool = False):
     if row.protocol == "a2a" and row.outbound_url:
-        if httpx.URL(row.outbound_url).query:
-            raise HTTPException(422, "Укажите адрес приёма поручений A2A без параметров запроса.")
+        try:
+            endpoint = agents.a2a_tasks_url(row.outbound_url, allow_custom_path=True)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if validate_path and endpoint.rstrip("/") != row.outbound_url.rstrip("/"):
+            raise HTTPException(422, f"Укажите полный адрес приёма поручений A2A, например {endpoint}.")
         if row.outbound_auth_type != "bearer" or not row.outbound_token:
             raise HTTPException(422, "Для подключения A2A укажите Bearer-токен.")
 
@@ -2011,7 +2015,9 @@ async def save_system_connection(session, row: NotificationIntegration, req: Not
     if (row.slug is None) != (row.protocol is None):
         raise HTTPException(422, "Укажите слаг и тип подключения внешней системы.")
     update_outbound_settings(row, req)
-    validate_a2a_connection(row)
+    validate_a2a_connection(
+        row, validate_path="outbound_url" in req.model_fields_set or previous_protocol != row.protocol,
+    )
     if row.id is not None and previous_protocol == "a2a" and row.protocol != "a2a":
         # Agents inherit the system's A2A connection; switching away removes them.
         agents = (await session.scalars(

@@ -3,6 +3,7 @@ reasons, A2A result handling, delivery across a restart, bounded LLM retries and
 
 import asyncio
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -17,7 +18,7 @@ from sqlalchemy.ext.compiler import compiles
 
 from gateway import main
 from gateway.backend import agents, botx_client
-from gateway.backend.integrations import HandlerRequest
+from gateway.backend.integrations import ExternalSystem, HandlerRequest
 from gateway.backend.llm_client import LLMErrorCode, LLMProviderError
 from gateway.backend.models import (
     Agent,
@@ -672,9 +673,19 @@ async def test_a2a_poll_retries_then_wakes_agent_once(world):
         assert (await one(session, AgentTask)).status == "succeeded"
 
 
-async def test_a2a_poll_can_be_retried_without_resubmitting(world):
+@pytest.mark.parametrize("legacy_endpoint", [False, True])
+async def test_a2a_poll_can_be_retried_without_resubmitting(world, legacy_endpoint):
     llm, task = await delegate(world)
     await deliver_all(world, world.botx)
+    if legacy_endpoint:
+        # Simulate a task whose POST was sent to an old endpoint before the fix.
+        path = "/api/v1/integrations/assignments"
+        world.portal.routes = {path: "portal-token"}
+        async with world.sessions.begin() as session:
+            system = await session.get(NotificationIntegration, world.system_id)
+            system.slug, system.protocol, system.outbound_url = "portal", "a2a", "https://portal.test" + path
+            poll = await one(session, AgentAction, AgentAction.kind == "poll_task")
+            poll.payload = {"endpoint": system.outbound_url}
     world.portal.poll_responses = [httpx.Response(200, json={
         "task_id": "another-task", "conversation_id": task.conversation_id, "status": "running",
     })]
@@ -691,6 +702,22 @@ async def test_a2a_poll_can_be_retried_without_resubmitting(world):
     assert world.portal.polls == [task.task_id] * 2
     assert len(world.portal.requests) == 1
     assert len(llm.calls) == 1
+
+
+async def test_a2a_post_200_stops_delivery_with_an_endpoint_error(world):
+    world.portal.scripted = [httpx.Response(200, text="<html>Frontend</html>")]
+    await delegate(world)
+    await deliver_all(world, world.botx)
+    await make_actions_due(world)
+    assert not await agents.deliver_next_action(world.sessions, world.botx)
+    assert len(world.portal.requests) == 1 and world.portal.polls == []
+    async with world.sessions() as session:
+        task = await one(session, AgentTask)
+        action = await one(session, AgentAction, AgentAction.kind == "submit_task")
+        assert task.status == "delivery_failed"
+        assert task.result["error"]["code"] == "a2a_unexpected_submit_status"
+        assert "HTTP 202" in action.last_error
+        assert not await fetch(session, AgentAction, AgentAction.kind == "poll_task")
 
 
 @pytest.mark.parametrize(("path", "status_code", "fallback", "action_status"), [
@@ -1134,7 +1161,8 @@ async def test_group_reply_answers_in_thread_and_carries_referenced_context(worl
 # --------------------------------------------------------------------------------------
 
 
-async def test_agent_routes_to_one_of_its_configured_external_agents(world):
+@pytest.mark.parametrize("own_endpoint", [False, True])
+async def test_agent_routes_to_one_of_its_configured_external_agents(world, own_endpoint):
     systems = "/api/v1/admin/notification-integrations"
     system_url = f"{systems}/{world.system_id}"
     catalog = f"{system_url}/a2a-agents"
@@ -1167,6 +1195,16 @@ async def test_agent_routes_to_one_of_its_configured_external_agents(world):
         response = await admin.put(agent_url, json=agent_body | {"a2a_target_ids": allowed})
         assert response.raise_for_status().json()["a2a_target_ids"] == allowed
 
+        # Reproduce integrations saved before the A2A address was validated.
+        legacy_url = "https://portal.test/api/v1/integrations/assignments"
+        async with world.sessions.begin() as session:
+            if own_endpoint:
+                target = await session.get(ExternalA2AAgent, targets[1]["id"])
+                target.endpoint, target.token = legacy_url, "portal-token"
+            else:
+                system = await session.get(NotificationIntegration, world.system_id)
+                system.outbound_url = legacy_url
+
         llm = ScriptedLLM(
             {"task": {"text": "Вычисли 21 × 2", "target": targets[2]["id"]}},
             {"task": {"text": "Вычисли 21 × 2", "target": targets[1]["id"]}},
@@ -1184,18 +1222,26 @@ async def test_agent_routes_to_one_of_its_configured_external_agents(world):
         async with world.sessions() as session:
             task = await one(session, AgentTask)
         selected = {"id": targets[1]["id"], "name": targets[1]["name"], "slug": "analytics"}
-        # The chosen agent's slug travels to the external system; the connection is inherited.
+        # The chosen agent's slug travels to the external system.
         assert task.a2a_target == selected | {
-            "endpoint": "https://portal.test/api/v1/a2a/tasks", "shared_connection": True,
-        }
+            "endpoint": legacy_url,
+        } | ({} if own_endpoint else {"shared_connection": True})
         assert world.portal.requests[0]["agent"] == "analytics"
-        token = await issue_token(world, world.system_id, "a2a_results")
-        result = await admin.post("/api/v1/a2a/results", headers={"Authorization": f"Bearer {token}"}, json={
+        if not own_endpoint:
+            (await admin.put(system_url, json={
+                "name": "Почемучка", "description": "Портал поручений",
+                "outbound_url": "https://portal.test/api/v1/a2a/tasks",
+            })).raise_for_status()
+        result = ["результат", 42] if own_endpoint else {"total": 42}
+        world.portal.poll_responses = [httpx.Response(200, json={
             "event_id": "external-result", "task_id": task.task_id, "conversation_id": task.conversation_id,
-            "status": "succeeded", "result": {"text": "42"},
-        })
-        assert result.status_code == 204
+            "status": "succeeded", "result": result,
+        })]
+        await make_actions_due(world)
+        await deliver_all(world, world.botx)
         await process(world, llm, world.botx)
+        assert world.portal.polls == [task.task_id]
+        assert llm.envelope(2)["wake"]["result"] == result
         assert world.botx.sent[-1].body == "Ответ 42."
         journal = (await admin.get(agent_url + "/journal")).raise_for_status().json()
         assert journal["entries"][0]["task"]["a2a_target"] == selected
@@ -1215,6 +1261,27 @@ async def test_agent_routes_to_one_of_its_configured_external_agents(world):
         assert (await admin.put(system_url, json=rest)).status_code == 409
         assert (await admin.put(system_url, json=rest | {"delete_a2a_agents": True})).raise_for_status()
         assert (await admin.get(systems)).json()[0]["a2a_agents"] == []
+
+
+@pytest.mark.parametrize("path", ["", "/api/v1/integrations/durable-runs", "/api/v1/integrations/assignments"])
+async def test_a2a_system_rejects_alias_on_save_and_resolves_existing_address(world, path):
+    url = f"/api/v1/admin/notification-integrations/{world.system_id}"
+    address = "https://portal.test" + path
+    setup = {"name": "Почемучка", "description": "Портал", "slug": "portal", "protocol": "a2a"}
+    async with admin_client() as admin:
+        response = await admin.put(url, json=setup | {"outbound_url": address})
+        assert response.status_code == 422
+        assert "https://portal.test/api/v1/a2a/tasks" in response.json()["detail"]
+        (await admin.put(url, json=setup)).raise_for_status()
+
+    async with world.sessions.begin() as session:
+        system = await session.get(NotificationIntegration, world.system_id)
+        system.outbound_url = address
+    await delegate(world)
+    await deliver_all(world, world.botx)
+    assert world.portal.received_paths == ["/api/v1/a2a/tasks"]
+    async with world.sessions() as session:
+        assert (await one(session, AgentTask)).status == "submitted"
 
 
 async def test_a2a_agents_exist_only_on_a2a_systems_and_inherit_the_connection(world):
@@ -1838,17 +1905,15 @@ async def test_a2a_transport_inherits_tls_verification(monkeypatch):
         async def __aexit__(self, *_args):
             return None
 
-        async def post(self, _url, json=None, headers=None):
-            return httpx.Response(202, json={"task_id": json["task_id"]}, request=httpx.Request("POST", _url))
-
-        async def get(self, _url, headers=None):
+        async def request(self, method, url, json=None, headers=None):
+            request = httpx.Request(method, url)
+            if method == "POST":
+                return httpx.Response(202, json={"task_id": json["task_id"]}, request=request)
             return httpx.Response(200, json={
                 "task_id": "task-1", "conversation_id": "conv-1", "status": "queued",
-            }, request=httpx.Request("GET", _url))
+            }, request=request)
 
     monkeypatch.setattr(httpx, "AsyncClient", CapturingClient)
-    from gateway.backend.integrations import ExternalSystem
-
     system = ExternalSystem(1, "Portal", "https://portal.test/api/v1/a2a/tasks", "bearer", "secret")
     client = agents.A2AClient(system)
     for verify in (False, True):
@@ -1857,3 +1922,44 @@ async def test_a2a_transport_inherits_tls_verification(monkeypatch):
         assert seen["verify"] is verify
         assert await client.poll("task-1", "conv-1") is None
         assert seen["verify"] is verify
+
+
+async def test_a2a_logs_urls_statuses_bodies_and_transport_failures(monkeypatch, caplog):
+    token = "private-a2a-token"
+    url = "https://portal.test/api/v1/a2a/tasks"
+    responses = iter([
+        httpx.Response(202, json={"task_id": "task-1"}),
+        httpx.Response(200, json={"task_id": "task-1", "conversation_id": "conv-1", "status": "queued"}),
+        httpx.Response(200, html=f"<html>Portal frontend {token}</html>"),
+        httpx.ConnectTimeout("connection timed out"),
+    ])
+
+    def respond(request):
+        assert request.headers["Authorization"] == f"Bearer {token}"
+        response = next(responses)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    http_client = httpx.AsyncClient
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: http_client(transport=transport, **kwargs))
+    client = agents.A2AClient(ExternalSystem(1, "Portal", url, "bearer", token))
+    payload = {"task_id": "task-1", "data": {"text": "диагностика"}}
+    caplog.set_level(logging.DEBUG, logger=agents.logger.name)
+
+    assert await client.submit(payload) == "task-1"
+    assert await client.poll("task-1", "conv-1") is None
+    with pytest.raises(agents.TaskSubmissionRejected):
+        await client.submit(payload)
+    with pytest.raises(httpx.ConnectTimeout):
+        await client.poll("task-1", "conv-1")
+
+    messages = [record.message for record in caplog.records if record.name == agents.logger.name]
+    assert f"A2A request POST {url} task_id='task-1'" in messages
+    assert any(f"POST {url} task_id='task-1' status=202 content_type='application/json'" in msg for msg in messages)
+    assert any(f"GET {url}/task-1 task_id='task-1' status=200" in msg and '"queued"' in msg for msg in messages)
+    assert any('"text": "диагностика"' in msg for msg in messages)
+    assert any("status=200 body='<html>Portal frontend ***</html>'" in msg for msg in messages)
+    assert any("error=ConnectTimeout" in msg for msg in messages)
+    assert token not in caplog.text

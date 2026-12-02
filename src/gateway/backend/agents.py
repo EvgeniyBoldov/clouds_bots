@@ -27,7 +27,7 @@ from uuid import UUID, uuid4
 import httpx
 from fastapi import HTTPException
 from pybotx import CallbackNotReceivedError, InvalidBotXStatusCodeError
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
@@ -69,9 +69,16 @@ from .test_chat import save_reply
 logger = logging.getLogger(__name__)
 
 A2A_TASKS_PATH = "/api/v1/a2a/tasks"
+PORTAL_A2A_PATH_ALIASES = (
+    "/api/v1/integrations/assignments",
+    "/api/v1/integrations/durable-runs",
+    "/api/v1/a2a",
+    "/api/v1",
+)
 TASK_ID_PREFIX = "task-"
 MAX_TASK_CHARS = 20_000  # Pochemuchka rejects longer task texts (MAX_DURABLE_MESSAGE_CHARS).
 MAX_MESSAGE_CHARS = 4000  # BotX notification bodies are limited to 4096 symbols.
+MAX_A2A_LOG_BODY_CHARS = 65_536
 EVENT_DONE_STATUSES = frozenset({"done", "skipped", "failed"})
 A2A_TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled", "interaction_required"})
 
@@ -118,24 +125,23 @@ class A2APendingTask(BaseModel):
     status: Literal["queued", "running", "waiting_timer", "waiting_input", "waiting_confirmation"]
 
 
-class A2AResult(BaseModel):
-    """Pochemuchka → Clouds terminal outcome (CONTRACT.md). One outcome per task."""
+class A2ATaskOutcome(BaseModel):
+    """Terminal task state returned by polling."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     event_id: str = Field(min_length=1, max_length=255)
     task_id: str = Field(min_length=1, max_length=255)
     conversation_id: str = Field(min_length=1, max_length=255)
     status: str = Field(min_length=1, max_length=32)
-    result: dict[str, Any] | None = None
+    result: JsonValue = None
     error: dict[str, Any] | None = None
 
     @model_validator(mode="after")
-    def validate_outcome(self) -> A2AResult:
-        text = (self.result or {}).get("text")
+    def validate_outcome(self) -> A2ATaskOutcome:
         error = self.error or {}
-        if self.status == "succeeded" and not (isinstance(text, str) and text.strip()):
-            raise ValueError("A succeeded task requires result.text")
+        if self.status == "succeeded" and "result" not in self.model_fields_set:
+            raise ValueError("A succeeded task requires result")
         if self.status in {"failed", "cancelled"} and not (
             isinstance(error.get("code"), str) and error["code"].strip()
             and isinstance(error.get("message"), str) and error["message"].strip()
@@ -149,6 +155,19 @@ class A2AResult(BaseModel):
         if self.error is not None:
             return {"error": self.error, **({"result": self.result} if self.result else {})}
         return {"result": self.result}
+
+
+class A2AResult(A2ATaskOutcome):
+    """Callback payload for integrations using the text result contract."""
+
+    result: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def validate_result_text(self) -> A2AResult:
+        text = (self.result or {}).get("text")
+        if self.status == "succeeded" and not (isinstance(text, str) and text.strip()):
+            raise ValueError("A succeeded task requires result.text")
+        return self
 
 
 class AgentTaskInput(BaseModel):
@@ -214,33 +233,33 @@ class TaskSubmissionRejected(Exception):
         self.status_code = status_code
 
 
-def a2a_tasks_url(url: str) -> str:
-    """The portal's A2A admission endpoint for a stored integration URL.
-
-    The integration may be saved with the legacy assignments URL
-    (``/api/v1/integrations/assignments``) or as the bare origin; the A2A route lives next to
-    the other ``/api/v1`` routes of the same portal.
-    """
-    base = httpx.URL(url)
-    path = base.path.rstrip("/")
-    if base.query or base.fragment or base.userinfo:
+def a2a_tasks_url(url: str, *, allow_custom_path: bool = False) -> str:
+    """Resolve known portal route aliases and preserve explicit custom A2A routes."""
+    try:
+        base = httpx.URL(url)
+    except httpx.InvalidURL as exc:
+        raise ValueError("Некорректный адрес приёма поручений A2A.") from exc
+    if not base.host or base.scheme not in {"http", "https"}:
+        raise ValueError("Укажите полный адрес приёма поручений A2A с http:// или https://.")
+    if base != base.copy_with(query=None, fragment=None) or base.userinfo:
         raise ValueError("Укажите адрес A2A без параметров и учётных данных.")
+    path = base.raw_path.decode("ascii").rstrip("/")
     if path.endswith(A2A_TASKS_PATH):
+        return str(base.copy_with(raw_path=path.encode("ascii")))
+    for alias in PORTAL_A2A_PATH_ALIASES:
+        if path.endswith(alias):
+            return str(base.copy_with(raw_path=(path.removesuffix(alias) + A2A_TASKS_PATH).encode("ascii")))
+    if path and allow_custom_path:
         return str(base)
-    if path.endswith("/api/v1/a2a"):
-        path += "/tasks"
-    elif path.endswith("/api/v1"):
-        path += "/a2a/tasks"
-    else:
-        marker = path.find("/api/v1/")
-        path = path[:marker] + A2A_TASKS_PATH if marker >= 0 else path + A2A_TASKS_PATH
-    return str(base.copy_with(path=path))
+    marker = path.find("/api/v1/")
+    prefix = path[:marker] if marker >= 0 else path
+    return str(base.copy_with(raw_path=(prefix + A2A_TASKS_PATH).encode("ascii")))
 
 
 class A2AClient:
-    def __init__(self, system: ExternalSystem, *, exact_endpoint: bool = False) -> None:
+    def __init__(self, system: ExternalSystem, *, allow_custom_path: bool = False) -> None:
         self.system = system
-        self.url = system.url if exact_endpoint else a2a_tasks_url(system.url)
+        self.url = a2a_tasks_url(system.url, allow_custom_path=allow_custom_path)
         if system.auth_type != "bearer" or not system.token:
             raise ValueError("Подключение A2A должно использовать авторизацию Bearer.")
         self.headers = {
@@ -248,12 +267,44 @@ class A2AClient:
             "X-Assignment-Connector": f"clouds:{settings.kopatych_connector_id}",
         }
 
+    def _log_body(self, body: str) -> str:
+        token = self.system.token
+        if token:
+            body = body.replace(json.dumps(token)[1:-1], "***").replace(token, "***")
+        if len(body) > MAX_A2A_LOG_BODY_CHARS:
+            return f"{body[:MAX_A2A_LOG_BODY_CHARS]}… [truncated]"
+        return body
+
+    async def _request(
+        self, method: str, url: str, task_id: str, *, payload: dict | None = None,
+    ) -> httpx.Response:
+        logger.info("A2A request %s %s task_id=%r", method, url, task_id)
+        log_bodies = logger.isEnabledFor(logging.DEBUG)
+        if log_bodies:
+            logger.debug("A2A request body %s %s task_id=%r payload=%r", method, url, task_id,
+                         self._log_body(json.dumps(payload, ensure_ascii=False)) if payload is not None else None)
+        headers = self.headers | {"Cache-Control": "no-cache"} if method == "GET" else self.headers
+        started = time.monotonic()
+        try:
+            async with httpx.AsyncClient(
+                timeout=15, follow_redirects=False, verify=settings.botx_verify_tls
+            ) as client:
+                response = await client.request(method, url, json=payload, headers=headers)
+        except httpx.RequestError as exc:
+            logger.warning("A2A request failed %s %s task_id=%r error=%s elapsed=%.3fs",
+                           method, url, task_id, type(exc).__name__, time.monotonic() - started)
+            raise
+        logger.info("A2A response %s %s task_id=%r status=%d content_type=%r bytes=%d elapsed=%.3fs",
+                    method, url, task_id, response.status_code, response.headers.get("Content-Type"),
+                    len(response.content), time.monotonic() - started)
+        if log_bodies:
+            logger.debug("A2A response body %s %s task_id=%r status=%d body=%r",
+                         method, url, task_id, response.status_code, self._log_body(response.text))
+        return response
+
     async def submit(self, payload: dict) -> str:
         """POST the task; returns the accepted task_id. Transport errors propagate for retries."""
-        async with httpx.AsyncClient(
-            timeout=15, follow_redirects=False, verify=settings.botx_verify_tls
-        ) as client:
-            response = await client.post(self.url, json=payload, headers=self.headers)
+        response = await self._request("POST", self.url, payload["task_id"], payload=payload)
         if response.status_code == 202:
             try:
                 accepted = AcceptedTask.model_validate(response.json())
@@ -262,6 +313,13 @@ class A2AClient:
             if accepted.task_id != payload["task_id"]:
                 raise RuntimeError("Исполнитель A2A подтвердил другой task_id.")
             return accepted.task_id
+        if response.is_success:
+            raise TaskSubmissionRejected(
+                "a2a_unexpected_submit_status",
+                f"Исполнитель A2A вернул HTTP {response.status_code} при отправке поручения. "
+                "Ожидается HTTP 202 с task_id. Проверьте адрес приёма поручений.",
+                response.status_code,
+            )
         code = _error_code(response)
         permanent = response.status_code in {401, 403, 404, 409, 422} or (
             response.status_code == 503 and code == "a2a_result_route_unavailable"
@@ -269,25 +327,21 @@ class A2AClient:
         if permanent:
             raise TaskSubmissionRejected(code or "rejected", _safe_detail(response), response.status_code)
         response.raise_for_status()
-        raise RuntimeError(f"Исполнитель A2A вернул HTTP {response.status_code} без подтверждения поручения.")
 
-    async def poll(self, task_id: str, conversation_id: str) -> A2AResult | None:
+    async def poll(self, task_id: str, conversation_id: str) -> A2ATaskOutcome | None:
         url = f"{self.url.rstrip('/')}/{quote(task_id, safe='')}"
-        async with httpx.AsyncClient(
-            timeout=15, follow_redirects=False, verify=settings.botx_verify_tls
-        ) as client:
-            response = await client.get(url, headers=self.headers | {"Cache-Control": "no-cache"})
+        response = await self._request("GET", url, task_id)
         if response.status_code in {401, 403, 404, 405, 410, 422}:
             raise TaskSubmissionRejected(_error_code(response) or "a2a_poll_rejected",
                                          _safe_detail(response), response.status_code)
         response.raise_for_status()
         data = response.json()
         status = data.get("status") if isinstance(data, dict) else None
-        outcome = (A2AResult.model_validate(data) if isinstance(status, str) and status in A2A_TERMINAL_STATUSES
+        outcome = (A2ATaskOutcome.model_validate(data) if isinstance(status, str) and status in A2A_TERMINAL_STATUSES
                    else A2APendingTask.model_validate(data))
         if outcome.task_id != task_id or outcome.conversation_id != conversation_id:
             raise TaskSubmissionRejected("a2a_poll_mismatch", "Исполнитель A2A вернул данные другого поручения.", 200)
-        return outcome if isinstance(outcome, A2AResult) else None
+        return outcome if isinstance(outcome, A2ATaskOutcome) else None
 
 
 def _error_code(response: httpx.Response) -> str | None:
@@ -439,7 +493,7 @@ async def record_message_event(session_factory, *, agent_id: int, internal_bot_i
     return False
 
 
-async def accept_result(session, integration_id: int, body: A2AResult) -> None:
+async def accept_result(session, integration_id: int, body: A2ATaskOutcome) -> None:
     """Store the single terminal outcome of a task and wake the agent; raises 404/409 per contract."""
     task = await session.scalar(
         select(AgentTask).where(AgentTask.task_id == body.task_id).with_for_update()
@@ -1017,7 +1071,7 @@ async def _task_client(session_factory, task_id: str, endpoint: str | None = Non
             address, auth_type, secret = system.outbound_url, system.outbound_auth_type, system.outbound_token
         else:
             address, auth_type, secret = target.endpoint, "bearer", target.token
-        if not address or address != task.a2a_target["endpoint"]:
+        if not address:
             raise TaskSubmissionRejected("a2a_target_unavailable", "Адрес приёма поручения A2A изменился.", 404)
         connection = ExternalSystem(target.integration_id, target.name, address, auth_type, secret)
     elif system and system.protocol != "rest" and system.outbound_url:
@@ -1025,12 +1079,21 @@ async def _task_client(session_factory, task_id: str, endpoint: str | None = Non
     else:
         raise TaskSubmissionRejected("portal_not_configured", "Внешняя система A2A не настроена для этого поручения.", 404)
     try:
-        exact_endpoint = task.a2a_target is not None or (system is not None and system.protocol == "a2a")
-        client = A2AClient(connection, exact_endpoint=exact_endpoint)
+        allow_custom_path = task.a2a_target is not None or (system is not None and system.protocol == "a2a")
+        client = A2AClient(connection, allow_custom_path=allow_custom_path)
+        if task.a2a_target is not None:
+            selected_endpoint = task.a2a_target["endpoint"]
+            if selected_endpoint != connection.url and (
+                a2a_tasks_url(selected_endpoint, allow_custom_path=True) != client.url
+            ):
+                raise TaskSubmissionRejected("a2a_target_unavailable", "Адрес приёма поручения A2A изменился.", 404)
     except ValueError as exc:
         raise TaskSubmissionRejected("portal_not_configured", str(exc), 422) from exc
-    if endpoint is not None and endpoint != client.url:
-        raise TaskSubmissionRejected("a2a_target_unavailable", "Адрес приёма поручения A2A изменился.", 404)
+    if endpoint is not None:
+        # Already submitted tasks poll the URL used for POST as long as it still matches the connection.
+        if endpoint not in (client.url, connection.url):
+            raise TaskSubmissionRejected("a2a_target_unavailable", "Адрес приёма поручения A2A изменился.", 404)
+        client.url = endpoint
     return task, client
 
 
