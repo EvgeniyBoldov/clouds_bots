@@ -1,5 +1,6 @@
 import pytest
 
+from gateway.backend.config import Settings
 from gateway.backend.integrations import EchoHandler, HandlerRequest
 
 
@@ -11,11 +12,17 @@ async def test_echo_handler_returns_input():
     assert result.text == "hello"
 
 
-async def test_external_system_transport_uses_connection_tls_settings(monkeypatch):
+@pytest.mark.parametrize("skip", [False, True])
+async def test_external_system_transport_uses_connection_tls_settings(monkeypatch, skip):
     import httpx
 
     from gateway.backend import integrations
 
+    if skip:
+        monkeypatch.setenv("GATEWAY_BOTX_VERIFY_TLS", "false")
+    else:
+        monkeypatch.delenv("GATEWAY_BOTX_VERIFY_TLS", raising=False)
+    monkeypatch.setattr(integrations, "settings", Settings(_env_file=None))
     seen = {}
 
     class CapturingClient:
@@ -35,4 +42,4 @@ async def test_external_system_transport_uses_connection_tls_settings(monkeypatc
     for verify in (False, True):
         system = integrations.ExternalSystem(1, "Test", "https://internal.test/api", "none", None, verify_tls=verify)
         await system.request("GET")
-        assert seen["verify"] is verify and seen["trust_env"] is False
+        assert seen["verify"] is (verify and not skip) and seen["trust_env"] is False

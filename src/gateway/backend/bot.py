@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from threading import RLock
 from urllib.parse import urlsplit
 
+import httpx
 from pybotx import (
     Bot,
     BotAccountKey,
@@ -12,10 +13,13 @@ from pybotx import (
     HandlerCollector,
     IncomingMessage,
     UnknownBotAccountError,
+    build_default_httpx_limits,
+    build_default_httpx_timeout,
 )
 from pybotx.bot.exceptions import AmbiguousBotAccountError
 from sqlalchemy import select
 
+from .config import settings
 from .identity import display_name, safe_timezone
 
 collector = HandlerCollector()
@@ -190,7 +194,12 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
 
 
 def make_bot() -> Bot:
-    return Bot(collectors=[collector], account_provider=account_provider)
+    httpx_client = None
+    if settings.skip_external_tls_verification:
+        httpx_client = httpx.AsyncClient(
+            verify=False, timeout=build_default_httpx_timeout(), limits=build_default_httpx_limits(),
+        )
+    return Bot(collectors=[collector], account_provider=account_provider, httpx_client=httpx_client)
 
 
 bot = make_bot()

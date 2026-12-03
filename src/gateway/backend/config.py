@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     kopatych_connector_id: str = "express"
     kopatych_timezone: str = "Europe/Moscow"
     kopatych_delivery_mode: Literal["push", "poll"] = "poll"
+    agent_llm_verify_tls: bool | None = None
     agent_llm_check_max_retries: int = Field(default=3, ge=0, le=10)
     agent_llm_max_attempts: int = Field(default=3, ge=1, le=10)
     agent_llm_max_tokens: int = Field(default=2048, ge=1)
@@ -33,6 +34,12 @@ class Settings(BaseSettings):
     agent_task_max_attempts: int = Field(default=8, ge=1)
     agent_task_poll_seconds: float = Field(default=5.0, gt=0)
     log_level: str = "INFO"
+
+    @property
+    def skip_external_tls_verification(self) -> bool:
+        # An explicit false also applies to REST/A2A. The legacy CTS default
+        # does not override the TLS setting saved on an external system.
+        return "botx_verify_tls" in self.model_fields_set and not self.botx_verify_tls
 
 
 settings = Settings()

@@ -82,10 +82,12 @@ class BotXClient:
         self.secret_key = secret_key
         self._base_url = cts_url.rstrip("/") + "/"
         self._host = urlsplit(cts_url).hostname or cts_url
+        if verify is None or settings.skip_external_tls_verification:
+            verify = settings.botx_verify_tls
         self._client = httpx.AsyncClient(
             base_url=self._base_url,
             timeout=timeout,
-            verify=settings.botx_verify_tls if verify is None else verify,
+            verify=verify,
             headers={"Content-Type": "application/json", "Accept": "application/json"},
             transport=transport,
         )

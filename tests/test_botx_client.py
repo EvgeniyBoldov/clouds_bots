@@ -7,6 +7,7 @@ import httpx
 import jwt
 import pytest
 
+from gateway.backend import bot, botx_client
 from gateway.backend.botx_client import (
     BotXClient,
     BotXClientError,
@@ -15,10 +16,30 @@ from gateway.backend.botx_client import (
     BotXResponseError,
     BotXTimeoutError,
 )
+from gateway.backend.config import Settings
 
 BOT_ID = uuid4()
 SECRET = "bot-secret"
 CTS_HOST = "cts.example.org"
+
+
+async def test_explicit_cts_tls_bypass_reaches_direct_and_sdk_clients(monkeypatch):
+    monkeypatch.setenv("GATEWAY_BOTX_VERIFY_TLS", "false")
+    settings = Settings(_env_file=None)
+    monkeypatch.setattr(botx_client, "settings", settings)
+    monkeypatch.setattr(bot, "settings", settings)
+    http_client = httpx.AsyncClient
+    verify_settings = []
+
+    def capture_client(**options):
+        verify_settings.append(options["verify"])
+        return http_client(**options)
+
+    monkeypatch.setattr(httpx, "AsyncClient", capture_client)
+    async with BotXClient(bot_id=BOT_ID, cts_url=f"https://{CTS_HOST}", secret_key=SECRET, verify=True):
+        pass
+    await bot.make_bot().shutdown()
+    assert verify_settings == [False, False]
 
 
 class CTS:

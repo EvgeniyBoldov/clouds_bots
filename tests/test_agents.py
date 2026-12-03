@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
 from gateway import main
-from gateway.backend import agents, botx_client
+from gateway.backend import agents, botx_client, integrations
 from gateway.backend.integrations import ExternalSystem, HandlerRequest
 from gateway.backend.llm_client import LLMErrorCode, LLMProviderError
 from gateway.backend.models import (
@@ -66,7 +66,7 @@ class ScriptedLLM:
         self.queue = list(decisions)
         self.calls: list[list[dict[str, str]]] = []
 
-    async def structured(self, messages, schema):
+    async def structured(self, messages, schema, *, log_context=None):
         self.calls.append(messages)
         item = self.queue.pop(0)
         if isinstance(item, Exception):
@@ -1323,7 +1323,6 @@ def connection_environment(request, monkeypatch):
         "GATEWAY_AGENT_LLM_API_KEY": ("bad-env-key", "sk-llm-secret"),
         "GATEWAY_AGENT_LLM_CONNECTOR": ("unknown", "litellm_http"),
         "GATEWAY_AGENT_LLM_TIMEOUT": ("bad-timeout", "1"),
-        "GATEWAY_AGENT_LLM_VERIFY_TLS": ("bad-flag", "false"),
         "GATEWAY_AGENT_LLM_CA_BUNDLE": ("/missing-ca.pem", "/env-ca.pem"),
         "A2A_API_URL": ("ftp://broken.invalid", "https://portal.test"),
         "A2A_TOKEN": ("bad-env-token", "portal-token"),
@@ -2114,46 +2113,46 @@ async def test_name_is_fetched_from_cts_when_the_callback_had_none(world, monkey
         assert [e.payload["sender_name"] for e in events] == ["Иванов Иван", "Пётр", "Пётр"]
 
 
-async def test_a2a_transport_uses_connection_tls_settings(monkeypatch):
+@pytest.mark.parametrize("override", [None, "true", "false"])
+async def test_a2a_transport_uses_connection_tls_settings(monkeypatch, override):
+    monkeypatch.delenv("GATEWAY_BOTX_VERIFY_TLS", raising=False)
+    if override is not None:
+        monkeypatch.setenv("GATEWAY_BOTX_VERIFY_TLS", override)
+    monkeypatch.setattr(integrations, "settings", type(main.settings)(_env_file=None))
     seen = {}
 
-    class CapturingClient:
-        def __init__(self, **kwargs):
-            seen.update(kwargs)
+    def respond(request):
+        if request.method == "POST":
+            return httpx.Response(202, json={"task_id": json.loads(request.content)["task_id"]})
+        return httpx.Response(200, json={"task_id": "task-1", "conversation_id": "conv-1", "status": "queued"})
 
-        async def __aenter__(self):
-            return self
+    http_client = httpx.AsyncClient
 
-        async def __aexit__(self, *_args):
-            return None
+    def capture_client(**kwargs):
+        seen.update(kwargs)
+        return http_client(transport=httpx.MockTransport(respond), **kwargs)
 
-        async def request(self, method, url, json=None, headers=None):
-            request = httpx.Request(method, url)
-            if method == "POST":
-                return httpx.Response(202, json={"task_id": json["task_id"]}, request=request)
-            return httpx.Response(200, json={
-                "task_id": "task-1", "conversation_id": "conv-1", "status": "queued",
-            }, request=request)
-
-    monkeypatch.setattr(httpx, "AsyncClient", CapturingClient)
+    monkeypatch.setattr(httpx, "AsyncClient", capture_client)
     for verify in (False, True):
         system = ExternalSystem(
             1, "Portal", "https://portal.test/api/v1/a2a/tasks", "bearer", "secret", verify_tls=verify,
         )
         client = agents.A2AClient(system)
+        effective = verify and override != "false"
         assert await client.submit({"task_id": "task-1"}) == "task-1"
-        assert seen["verify"] is verify and seen["trust_env"] is False
+        assert seen["verify"] is effective and seen["trust_env"] is False
         assert await client.poll("task-1", "conv-1") is None
-        assert seen["verify"] is verify and seen["trust_env"] is False
+        assert seen["verify"] is effective and seen["trust_env"] is False
 
 
 async def test_a2a_logs_urls_statuses_bodies_and_transport_failures(monkeypatch, caplog):
     token = "private-a2a-token"
     url = "https://portal.test/api/v1/a2a/tasks"
+    bad_response = f"<html>{'x' * 70_000} Portal frontend {token}</html>"
     responses = iter([
         httpx.Response(202, json={"task_id": "task-1"}),
         httpx.Response(200, json={"task_id": "task-1", "conversation_id": "conv-1", "status": "queued"}),
-        httpx.Response(200, html=f"<html>Portal frontend {token}</html>"),
+        httpx.Response(200, html=bad_response, headers={"X-Response-Id": "proxy-response"}),
         httpx.ConnectTimeout("connection timed out"),
     ])
 
@@ -2181,8 +2180,11 @@ async def test_a2a_logs_urls_statuses_bodies_and_transport_failures(monkeypatch,
     messages = [record.message for record in caplog.records if record.name == agents.logger.name]
     assert f"A2A request POST {url} task_id='task-1'" in messages
     assert any(f"POST {url} task_id='task-1' status=202 content_type='application/json'" in msg for msg in messages)
-    assert any(f"GET {url}/task-1 task_id='task-1' status=200" in msg and '"queued"' in msg for msg in messages)
-    assert any('"text": "диагностика"' in msg for msg in messages)
-    assert any("status=200 body='<html>Portal frontend ***</html>'" in msg for msg in messages)
+    assert any(f"GET {url}/task-1 task_id='task-1' status=200" in msg for msg in messages)
+    assert any(msg.startswith("A2A HTTP response") and '"status":"queued"' in msg for msg in messages)
+    submit_log = next(record for record in caplog.records if record.message.startswith("A2A HTTP request"))
+    assert json.loads(submit_log.args[-1]) == payload
+    assert any(f"body={bad_response!r}" in msg and "proxy-response" in msg for msg in messages)
     assert any("error=ConnectTimeout" in msg for msg in messages)
-    assert token not in caplog.text
+    assert any(f"Bearer {token}" in msg and "A2A HTTP request" in msg for msg in messages)
+    assert all(token not in record.message for record in caplog.records if record.levelno >= logging.INFO)

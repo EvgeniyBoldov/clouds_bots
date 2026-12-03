@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from time import monotonic
 from typing import Any
+from uuid import uuid4
 
 import httpx
 
@@ -247,6 +248,7 @@ class OpenAICompatibleLLM:
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.connector = connector
+        self._tls_verification = "custom_ca" if ca_bundle.strip() else verify_tls
         self._auth_headers = build_model_auth_headers(connector, api_key, extra_config=extra_config)
         self._secrets = tuple(dict.fromkeys(
             secret for secret in (api_key, self._auth_headers.get("x-litellm-api-key")) if secret
@@ -278,11 +280,16 @@ class OpenAICompatibleLLM:
         *,
         params: Mapping[str, Any] | None = None,
         timeout: float | None = None,
+        log_context: Mapping[str, int | None] | None = None,
     ) -> dict:
         """Send a chat completion request and return the portal's normalized response shape."""
         if self._client is None:
+            logger.debug("LLM configuration error context=%r base_url=%r invalid_ca_bundle=True",
+                         log_context, self.base_url)
             raise LLMNotConfiguredError("Некорректный PEM-сертификат в настройках LLM-подключения.")
         if not self.configured:
+            logger.debug("LLM configuration error context=%r base_url=%r model=%r",
+                         log_context, self.base_url, self.model)
             raise LLMNotConfiguredError("Укажите адрес API и модель в настройках LLM-подключения.")
         body: dict[str, Any] = {
             "model": self.model,
@@ -298,6 +305,7 @@ class OpenAICompatibleLLM:
         endpoint = None
         response = None
         stage = "build"
+        exchange_id = uuid4().hex if logger.isEnabledFor(logging.DEBUG) else None
         try:
             url = httpx.URL(self.base_url)
             if (url.scheme not in {"http", "https"} or not url.host
@@ -313,6 +321,14 @@ class OpenAICompatibleLLM:
             if re.search(r"[\x00-\x1f\x7f]", auth_value):
                 raise LLMProviderError(LLMErrorCode.INVALID_REQUEST, "Invalid LLM authentication header value", False)
             request = self._client.build_request("POST", url, headers=self._auth_headers, json=body, timeout=timeout_s)
+            if exchange_id is not None:
+                logger.debug(
+                    "LLM HTTP request exchange_id=%s context=%r method=%s url=%r connector=%r "
+                    "timeout=%r verify_tls=%r trust_env=False headers=%r body=%r",
+                    exchange_id, log_context, request.method, str(request.url), self.connector,
+                    request.extensions.get("timeout"), self._tls_verification,
+                    request.headers.raw, request.content.decode("utf-8"),
+                )
             logger.info(
                 "LLM request method=POST endpoint=%r connector=%s model=%r auth_header=%r "
                 "auth_scheme=%s messages=%d bytes=%d response_format=%r max_tokens=%s timeout_s=%s",
@@ -322,16 +338,33 @@ class OpenAICompatibleLLM:
             )
             stage = "send"
             response = await self._client.send(request)
+            if exchange_id is not None:
+                logger.debug(
+                    "LLM HTTP response exchange_id=%s context=%r status=%d reason=%r http_version=%r "
+                    "elapsed_ms=%d headers=%r body=%r",
+                    exchange_id, log_context, response.status_code, response.reason_phrase, response.http_version,
+                    int((monotonic() - started) * 1000), response.headers.raw, response.text,
+                )
             stage = "status"
             if not response.is_success:
                 raise self.normalize_error(response, secrets=self._secrets)
             stage = "decode"
             payload, content, tool_calls, finish_reason, usage = self._decode_response(response)
         except asyncio.CancelledError:
+            logger.debug("LLM HTTP exchange cancelled exchange_id=%s context=%r stage=%s",
+                         exchange_id, log_context, stage, exc_info=True)
             logger.warning("LLM request cancelled endpoint=%r stage=%s elapsed_ms=%d",
                            endpoint, stage, int((monotonic() - started) * 1000))
             raise
         except (LLMProviderError, httpx.RequestError, httpx.InvalidURL, TypeError, ValueError) as exc:
+            if exchange_id is not None:
+                logger.debug(
+                    "LLM HTTP exchange failed exchange_id=%s context=%r stage=%s base_url=%r error=%r",
+                    exchange_id, log_context, stage, self.base_url, exc, exc_info=True,
+                )
+                if stage == "build":
+                    logger.debug("LLM HTTP request inputs exchange_id=%s headers=%r body=%r",
+                                 exchange_id, self._auth_headers, body)
             if stage == "build" and not isinstance(exc, LLMProviderError):
                 error = LLMProviderError(LLMErrorCode.INVALID_REQUEST, "Could not build LLM request", False,
                                          provider_type=type(exc).__name__)
@@ -392,6 +425,7 @@ class OpenAICompatibleLLM:
 
     async def structured(
         self, messages: list[Mapping[str, str]], schema: Mapping[str, Any], *, name: str = "response",
+        log_context: Mapping[str, int | None] | None = None,
     ) -> dict:
         """Return one JSON object conforming to ``schema``.
 
@@ -403,12 +437,14 @@ class OpenAICompatibleLLM:
             "json_schema": {"name": name, "schema": project_provider_schema(dict(schema)), "strict": False},
         }
         try:
-            response = await self.chat(messages, params={"response_format": response_format})
+            response = await self.chat(messages, params={"response_format": response_format}, log_context=log_context)
         except LLMProviderError as exc:
             if exc.code is not LLMErrorCode.STRUCTURED_OUTPUT_UNSUPPORTED:
                 raise
             logger.info("LLM rejected json_schema mode; retrying with json_object")
-            response = await self.chat(messages, params={"response_format": {"type": "json_object"}})
+            response = await self.chat(
+                messages, params={"response_format": {"type": "json_object"}}, log_context=log_context,
+            )
         try:
             return parse_json_object(response["content"])
         except (ValueError, TypeError) as exc:

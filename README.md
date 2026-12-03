@@ -11,7 +11,7 @@ docker compose up --build
 
 Open `/` for the admin page and sign in with `GATEWAY_ADMIN_TOKEN`. The token must contain at least five characters. If it is empty, the admin API stays disabled. The admin page uses a 12-hour HttpOnly session cookie. Set `GATEWAY_ADMIN_COOKIE_SECURE=true` when HTTPS terminates before this service so browsers send the cookie only over HTTPS; it defaults to `false` for the included HTTP Compose setup. Existing API integrations can continue using `X-Admin-Token`. Health endpoints are `/health/` and `/health/ready`.
 
-The Compose stack binds the admin UI to `127.0.0.1` by default (`GATEWAY_BIND_ADDRESS`, `GATEWAY_HTTP_PORT`). Put it behind a TLS reverse proxy before exposing it to a network. `GATEWAY_BOTX_VERIFY_TLS=true` enables certificate verification for CTS calls. LLM and external-system TLS settings are saved per connection, with verification enabled by default. `GET /metrics` returns the Prometheus gauge `gateway_pending_jobs` and requires the same admin credentials.
+The Compose stack binds the admin UI to `127.0.0.1` by default (`GATEWAY_BIND_ADDRESS`, `GATEWAY_HTTP_PORT`). Put it behind a TLS reverse proxy before exposing it to a network. `GATEWAY_BOTX_VERIFY_TLS=true` enables certificate verification for CTS calls. External systems and LLMs use their saved TLS settings by default. An explicit `GATEWAY_BOTX_VERIFY_TLS=false` skips verification for BotX, REST and A2A. `GATEWAY_AGENT_LLM_VERIFY_TLS=false` skips verification for LLMs, including connections with a saved CA bundle. `GET /metrics` returns the Prometheus gauge `gateway_pending_jobs` and requires the same admin credentials.
 
 `GATEWAY_BOT_ACCOUNTS_JSON` is supported only as a legacy startup import. Add new bot accounts from the admin page with the `bot_id`, `cts_url`, `secret_key`, and name issued when the bot is registered in the eXpress admin console.
 
@@ -256,8 +256,9 @@ Gateway сохраняет событие и ставит отправку в и
 в журнале. Повтор действия возобновляет GET по тому же task_id.
 
 В логах шлюза на уровне INFO видны метод, URL, `task_id`, HTTP-статус и тип ответа.
-С `GATEWAY_LOG_LEVEL=DEBUG` также видны тела запросов и ответов. Тела могут содержать
-текст поручения и данные пользователя, поэтому включайте DEBUG на время диагностики.
+С `GATEWAY_LOG_LEVEL=DEBUG` записи `LLM HTTP` и `A2A HTTP` содержат полные заголовки и тела
+запросов и ответов, включая ключи, токены, промпты и данные пользователей. Поле `exchange_id`
+связывает HTTP-запрос и ответ, `pass_id` связывает проход модели с постановкой поручения.
 
 Через API добавление исполнителя выполняется через
 `POST /api/v1/admin/notification-integrations/{id}/a2a-agents`, а список разрешённых

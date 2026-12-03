@@ -78,7 +78,6 @@ PORTAL_A2A_PATH_ALIASES = (
 TASK_ID_PREFIX = "task-"
 MAX_TASK_CHARS = 20_000  # Pochemuchka rejects longer task texts (MAX_DURABLE_MESSAGE_CHARS).
 MAX_MESSAGE_CHARS = 4000  # BotX notification bodies are limited to 4096 symbols.
-MAX_A2A_LOG_BODY_CHARS = 65_536
 EVENT_DONE_STATUSES = frozenset({"done", "skipped", "failed"})
 A2A_TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled", "interaction_required"})
 
@@ -266,39 +265,47 @@ class A2AClient:
             self.source = system.assignment_source()
             self.headers["X-Assignment-Connector"] = system.source
 
-    def _log_body(self, body: str) -> str:
-        token = self.system.token
-        if token:
-            body = body.replace(json.dumps(token)[1:-1], "***").replace(token, "***")
-        if len(body) > MAX_A2A_LOG_BODY_CHARS:
-            return f"{body[:MAX_A2A_LOG_BODY_CHARS]}… [truncated]"
-        return body
-
     async def _request(
         self, method: str, url: str, task_id: str, *, payload: dict | None = None,
     ) -> httpx.Response:
         logger.info("A2A request %s %s task_id=%r", method, url, task_id)
-        log_bodies = logger.isEnabledFor(logging.DEBUG)
-        if log_bodies:
-            logger.debug("A2A request body %s %s task_id=%r payload=%r", method, url, task_id,
-                         self._log_body(json.dumps(payload, ensure_ascii=False)) if payload is not None else None)
+        exchange_id = uuid4().hex if logger.isEnabledFor(logging.DEBUG) else None
         headers = self.headers | {"Cache-Control": "no-cache"} if method == "GET" else self.headers
         started = time.monotonic()
+        stage = "build"
+        verify_tls = self.system.effective_verify_tls
         try:
             async with httpx.AsyncClient(
-                timeout=15, follow_redirects=False, verify=self.system.verify_tls, trust_env=False,
+                timeout=15, follow_redirects=False, verify=verify_tls, trust_env=False,
             ) as client:
-                response = await client.request(method, url, json=payload, headers=headers)
-        except httpx.RequestError as exc:
+                request = client.build_request(method, url, json=payload, headers=headers)
+                if exchange_id is not None:
+                    logger.debug(
+                        "A2A HTTP request exchange_id=%s task_id=%r integration_id=%s system=%r "
+                        "method=%s url=%r auth_type=%r timeout=%r verify_tls=%r saved_verify_tls=%r "
+                        "trust_env=False headers=%r body=%r",
+                        exchange_id, task_id, self.system.id, self.system.name, request.method, str(request.url),
+                        self.system.auth_type, request.extensions.get("timeout"), verify_tls, self.system.verify_tls,
+                        request.headers.raw, request.content.decode("utf-8"),
+                    )
+                stage = "send"
+                response = await client.send(request)
+        except (httpx.RequestError, httpx.InvalidURL, ValueError, asyncio.CancelledError) as exc:
             logger.warning("A2A request failed %s %s task_id=%r error=%s elapsed=%.3fs",
                            method, url, task_id, type(exc).__name__, time.monotonic() - started)
+            logger.debug("A2A HTTP exchange failed exchange_id=%s task_id=%r stage=%s error=%r",
+                         exchange_id, task_id, stage, exc, exc_info=True)
             raise
         logger.info("A2A response %s %s task_id=%r status=%d content_type=%r bytes=%d elapsed=%.3fs",
                     method, url, task_id, response.status_code, response.headers.get("Content-Type"),
                     len(response.content), time.monotonic() - started)
-        if log_bodies:
-            logger.debug("A2A response body %s %s task_id=%r status=%d body=%r",
-                         method, url, task_id, response.status_code, self._log_body(response.text))
+        if exchange_id is not None:
+            logger.debug(
+                "A2A HTTP response exchange_id=%s task_id=%r status=%d reason=%r http_version=%r "
+                "elapsed=%.3fs headers=%r body=%r",
+                exchange_id, task_id, response.status_code, response.reason_phrase, response.http_version,
+                time.monotonic() - started, response.headers.raw, response.text,
+            )
         return response
 
     async def submit(self, payload: dict) -> str:
@@ -664,7 +671,11 @@ async def run_pass(session_factory, llm, snapshot: dict) -> tuple[AgentDecision,
                 attempts=AgentPass.attempts + 1, model=llm.model,
             ))
         try:
-            raw = await llm.structured(messages, AgentDecision.model_json_schema())
+            raw = await llm.structured(
+                messages, AgentDecision.model_json_schema(),
+                log_context={"pass_id": snapshot["pass_id"], "agent_id": snapshot["agent_id"],
+                             "llm_id": snapshot["llm_id"], "attempt": attempt},
+            )
             decision = AgentDecision.model_validate(raw)
             # Only the gateway's own mention may reach BotX; a model-made tag would become a real one.
             cleaned = strip_foreign_mentions(decision.message, (sender_block(snapshot) or {}).get("mention"))
@@ -847,6 +858,7 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
                           decision: AgentDecision, model: str | None) -> bool:
     """Finish the event, store the decision, update the schedule and queue actions in one transaction."""
     now = _now()
+    queued_task_id = None
     async with session_factory.begin() as session:
         agent = (await session.get(Agent, snapshot["agent_id"], with_for_update=True)
                  if decision.task is not None else None)
@@ -938,12 +950,16 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
                 )
                 session.add(task)
                 await session.flush()
+                queued_task_id = task.task_id
                 session.add(AgentAction(
                     pass_id=pass_.id, conversation_id=conversation.conversation_id, kind="submit_task",
                     dedup_key=f"task:{task.task_id}", task_id=task.task_id,
                     bot_id=delivery_bot_id, chat_id=conversation.chat_id, payload={},
                 ))
         event.status, event.lock_token, event.locked_at, event.processed_at = "done", None, None, now
+    if queued_task_id is not None:
+        logger.debug("A2A task queued pass_id=%s event_id=%s task_id=%r integration_id=%s target=%r",
+                     snapshot["pass_id"], snapshot["event_id"], queued_task_id, system_id, a2a_target)
     logger.info(
         "Agent pass %s saved: event %s (%s) revision %s message=%s task=%s wake=%s",
         snapshot["pass_id"], snapshot["event_id"], snapshot["kind"], snapshot["revision"],
@@ -1001,9 +1017,12 @@ async def deliver_next_action(session_factory, bot_client) -> bool:
             "id": action.id, "kind": action.kind, "dedup_key": action.dedup_key, "attempts": action.attempts,
             "payload": dict(action.payload), "bot_id": action.bot_id, "chat_id": action.chat_id,
             "task_id": action.task_id,
+            "pass_id": action.pass_id,
         }
     if snapshot["kind"] == "send_message":
         return await _deliver_message(session_factory, snapshot, token, bot_client)
+    logger.debug("A2A action %s pass_id=%s kind=%s task_id=%r attempt=%s",
+                 snapshot["id"], snapshot["pass_id"], snapshot["kind"], snapshot["task_id"], snapshot["attempts"])
     if snapshot["kind"] == "poll_task":
         return await _poll_task(session_factory, snapshot, token)
     return await _deliver_task(session_factory, snapshot, token)
@@ -1123,6 +1142,8 @@ async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
             except TaskSubmissionRejected as exc:
                 if exc.status_code != 403 or exc.code != "identity_not_linked" or task.initiator_mail:
                     raise
+                logger.debug("A2A resolving initiator mail before retry task_id=%r action_id=%s",
+                             task.task_id, snapshot["id"])
                 mail = await resolve_identity_mail(session_factory, task)
                 if mail is None:
                     raise
@@ -1133,8 +1154,12 @@ async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
                 body["user"]["mail"] = mail
                 await client.submit(body)
     except TaskSubmissionRejected as exc:
+        logger.debug("A2A submission rejected action_id=%s task_id=%r status=%s code=%r detail=%r",
+                     snapshot["id"], snapshot["task_id"], exc.status_code, exc.code, exc.message, exc_info=True)
         return await _reject_task(session_factory, snapshot, token, exc.code, exc.message)
-    except Exception as exc:  # noqa: BLE001 - timeouts, network errors, 429 and 5xx are retried
+    except Exception as exc:
+        logger.debug("A2A submission failed action_id=%s task_id=%r error=%r",
+                     snapshot["id"], snapshot["task_id"], exc, exc_info=True)
         error = f"{type(exc).__name__}: {exc}"[:2000]
         if snapshot["attempts"] < settings.agent_task_max_attempts:
             # Same interval growth as the portal's sender: 5 * 2**(attempts-1) seconds.
@@ -1158,6 +1183,8 @@ async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
             ))
         action.status, action.lock_token, action.locked_at = "completed", None, None
         action.last_error, action.completed_at = None, _now()
+    logger.debug("A2A submission recorded task_id=%r action_id=%s recovered=%s",
+                 task.task_id, snapshot["id"], recovered)
     return True
 
 
@@ -1170,8 +1197,12 @@ async def _poll_task(session_factory, snapshot: dict, token: UUID) -> bool:
         task, client = await _task_client(session_factory, snapshot["task_id"], snapshot["payload"].get("endpoint"))
         result = await client.poll(task.task_id, task.conversation_id)
     except TaskSubmissionRejected as exc:
+        logger.debug("A2A poll rejected action_id=%s task_id=%r status=%s code=%r detail=%r",
+                     snapshot["id"], snapshot["task_id"], exc.status_code, exc.code, exc.message, exc_info=True)
         return await _reject_task(session_factory, snapshot, token, exc.code, exc.message)
     except (httpx.HTTPError, ValueError) as exc:
+        logger.debug("A2A poll failed action_id=%s task_id=%r error=%r",
+                     snapshot["id"], snapshot["task_id"], exc, exc_info=True)
         if snapshot["attempts"] < settings.agent_task_max_attempts:
             delay = min(5 * 2 ** (snapshot["attempts"] - 1), 3600)
             return await _reschedule_action(session_factory, snapshot, token, f"{type(exc).__name__}: {exc}"[:2000], delay)
@@ -1367,10 +1398,12 @@ def make_llm(record: AgentLLM) -> OpenAICompatibleLLM:
         raise LLMNotConfiguredError("Неизвестная схема авторизации LLM-подключения.")
     if not 1 <= record.timeout_seconds <= 600:
         raise LLMNotConfiguredError("Таймаут LLM-подключения должен быть от 1 до 600 секунд.")
+    skip_verification = settings.agent_llm_verify_tls is False
     return OpenAICompatibleLLM(
         base_url=record.base_url, api_key=record.api_key or "", model=record.model,
         connector=record.connector, timeout=record.timeout_seconds,
-        verify_tls=record.verify_tls, ca_bundle=record.ca_bundle or "",
+        verify_tls=record.verify_tls and not skip_verification,
+        ca_bundle="" if skip_verification else (record.ca_bundle or ""),
         max_tokens=settings.agent_llm_max_tokens, temperature=settings.agent_llm_temperature,
         extra_config={"auth_header_name": record.auth_header_name, "auth_scheme": record.auth_scheme},
     )
@@ -1399,6 +1432,7 @@ async def check_llm(record: AgentLLM) -> dict:
                 async with asyncio.timeout(client.timeout):
                     response = await client.chat(
                         [{"role": "user", "content": "Hi"}], params={"max_tokens": 8},
+                        log_context={"llm_id": record.id, "check_attempt": attempt + 1},
                     )
             except TimeoutError:
                 error = LLMProviderError(LLMErrorCode.TIMEOUT, "LLM provider timed out", retryable=True)
@@ -1436,6 +1470,7 @@ class LLMRegistry:
         return (
             record.connector, record.base_url, record.model, record.api_key, record.auth_header_name,
             record.auth_scheme, record.timeout_seconds, record.verify_tls, record.ca_bundle,
+            settings.agent_llm_verify_tls,
         )
 
     async def client_for(self, llm_id: int | None) -> OpenAICompatibleLLM:

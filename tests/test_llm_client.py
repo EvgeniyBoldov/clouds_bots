@@ -1,11 +1,14 @@
 import errno
 import json
+import logging
 import socket
 import ssl
 
 import httpx
 import pytest
 
+from gateway.backend import agents
+from gateway.backend.config import Settings
 from gateway.backend.llm_client import (
     LLMErrorCode,
     LLMNotConfiguredError,
@@ -15,6 +18,7 @@ from gateway.backend.llm_client import (
     parse_json_object,
     project_provider_schema,
 )
+from gateway.backend.models import AgentLLM
 
 SCHEMA = {
     "type": "object",
@@ -73,6 +77,49 @@ async def test_invalid_ca_bundle_reports_configuration_error_without_sending(cap
     finally:
         await llm.aclose()
     assert "Не удалось загрузить PEM-сертификаты" in caplog.text
+
+
+async def test_explicit_llm_tls_bypass_takes_precedence_over_saved_ca(monkeypatch):
+    monkeypatch.setenv("GATEWAY_AGENT_LLM_VERIFY_TLS", "false")
+    monkeypatch.setattr(agents, "settings", Settings(_env_file=None))
+    http_client = httpx.AsyncClient
+    seen = {}
+
+    def capture_client(**options):
+        seen.update(options)
+        return http_client(transport=httpx.MockTransport(lambda request: completion("ok")),
+                           **{key: value for key, value in options.items() if key != "transport"})
+
+    monkeypatch.setattr(httpx, "AsyncClient", capture_client)
+    record = AgentLLM(connector="litellm_http", base_url="https://llm.test", model="test-model",
+                      verify_tls=True, ca_bundle="unused when bypassing verification", timeout_seconds=10)
+    llm = agents.make_llm(record)
+    try:
+        assert (await llm.chat([{"role": "user", "content": "Hi"}]))["content"] == "ok"
+        assert seen["verify"] is False and seen["trust_env"] is False
+    finally:
+        await llm.aclose()
+
+
+async def test_debug_llm_logs_full_http_exchange_with_test_credentials(caplog):
+    payload = {"error": {"message": "wire response with sk-test-secret"}}
+    llm = make_llm(lambda request: httpx.Response(429, json=payload, headers={"X-Request-ID": "upstream-429"}))
+    caplog.set_level(logging.DEBUG, logger="gateway.backend.llm_client")
+    try:
+        with pytest.raises(LLMProviderError):
+            await llm.structured([{"role": "user", "content": "Проверка лога"}], SCHEMA,
+                                 log_context={"pass_id": 12, "attempt": 2})
+    finally:
+        await llm.aclose()
+    request, response = [
+        record for record in caplog.records
+        if record.message.startswith(("LLM HTTP request exchange_id=", "LLM HTTP response exchange_id="))
+    ]
+    assert request.args[0] == response.args[0]
+    assert "'pass_id': 12, 'attempt': 2" in request.message
+    assert "Bearer sk-test-secret" in request.message and "Проверка лога" in request.message
+    assert "upstream-429" in response.message and "wire response with sk-test-secret" in response.message
+    assert all("sk-test-secret" not in record.message for record in caplog.records if record.levelno >= logging.INFO)
 
 
 async def test_structured_call_sends_json_schema_and_parses_fenced_json():

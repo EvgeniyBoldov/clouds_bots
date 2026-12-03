@@ -106,6 +106,10 @@ async def startup():
             "set GATEWAY_BOTX_VERIFY_TLS=true when CTS endpoints "
             "present trusted certificates"
         )
+    if settings.skip_external_tls_verification:
+        logger.warning("TLS verification is disabled for REST and A2A by GATEWAY_BOTX_VERIFY_TLS=false")
+    if settings.agent_llm_verify_tls is False:
+        logger.warning("TLS verification is disabled for LLM by GATEWAY_AGENT_LLM_VERIFY_TLS=false")
     async with Session() as session:
         for item in json.loads(settings.bot_accounts_json):
             ident = uuid.UUID(item["bot_id"])

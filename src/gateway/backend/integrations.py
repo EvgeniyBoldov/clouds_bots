@@ -6,6 +6,8 @@ from typing import Literal, Protocol
 
 import httpx
 
+from .config import settings
+
 ExternalAuthType = Literal["none", "bearer", "api_key", "token", "basic"]
 ExternalProtocol = Literal["rest", "a2a"]
 EXTERNAL_SLUG_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
@@ -47,6 +49,10 @@ class ExternalSystem:
     def token(self) -> str | None:
         """Read-only accessor so callers do not reach into the private field."""
         return self._token
+
+    @property
+    def effective_verify_tls(self) -> bool:
+        return self.verify_tls and not settings.skip_external_tls_verification
 
     def matches(self, slug: str, protocol: ExternalProtocol) -> bool:
         return (
@@ -90,7 +96,7 @@ class ExternalSystem:
         if params is not None:
             url = url.copy_merge_params(params)
         async with httpx.AsyncClient(
-            timeout=10, follow_redirects=False, verify=self.verify_tls, trust_env=False,
+            timeout=10, follow_redirects=False, verify=self.effective_verify_tls, trust_env=False,
         ) as client:
             response = await client.request(method, url, headers=headers, json=json)
             return response.raise_for_status()
@@ -139,7 +145,7 @@ class HttpHandler:
 
     async def handle(self, request: HandlerRequest) -> HandlerResult:
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(timeout=self.timeout, verify=not settings.skip_external_tls_verification) as client:
             response = await client.post(self.url, json={
                 "bot_id": request.bot_id, "chat_id": request.chat_id, "chat_type": request.chat_type,
                 "user_id": request.user_id, "message_id": request.message_id, "text": request.text,
