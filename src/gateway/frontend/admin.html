@@ -270,11 +270,14 @@
             <input id="integration-outbound-token" name="outbound_token" type="password" maxlength="4096" autocomplete="new-password">
             <p id="integration-outbound-token-help" class="field-help" hidden>Оставьте пустым, чтобы сохранить учётные данные.</p>
           </div>
-          <div class="form-field" id="integration-a2a-source-field" hidden>
-            <label class="field-label" for="integration-a2a-source">Идентификатор источника A2A</label>
+          <div class="form-field">
+            <label class="field-label" for="integration-a2a-source">Идентификатор источника поручений</label>
             <input id="integration-a2a-source" name="a2a_source" type="text" maxlength="97" autocomplete="off">
-            <p class="field-help">Для Почемучки с токеном интеграции оставьте пустым. Укажите ID, если принимающая система требует X-Assignment-Connector.</p>
+            <p class="field-help">Заполните, если API поручений требует X-Assignment-Connector. Для A2A Почемучки с токеном интеграции оставьте пустым.</p>
           </div>
+          <label class="check-label form-field-wide">
+            <input type="checkbox" name="verify_tls" checked> Проверять сертификат TLS внешней системы
+          </label>
           <fieldset class="route-settings form-field-wide">
             <legend>Уведомления в BotX</legend>
             <div id="integration-routes" class="data-list"></div>
@@ -309,11 +312,18 @@
         </form>
       </dialog>
       <dialog id="llm-dialog" class="panel create-dialog" aria-labelledby="llm-dialog-heading">
-        <div class="panel-heading"><div><h2 id="llm-dialog-heading">Новое подключение LiteLLM</h2></div></div>
+        <div class="panel-heading"><div><h2 id="llm-dialog-heading">Новое LLM-подключение</h2></div></div>
         <form id="llm-form" class="bot-form">
           <div class="form-field">
             <label class="field-label" for="llm-name">Название</label>
             <input id="llm-name" name="name" maxlength="200" placeholder="GPT-4o mini" required>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="llm-connector">Тип подключения</label>
+            <select id="llm-connector" name="connector">
+              <option value="litellm_http">LiteLLM · X-Litellm-Api-Key</option>
+              <option value="openai_http">OpenAI-совместимый · Authorization</option>
+            </select>
           </div>
           <div class="form-field form-field-wide">
             <label class="field-label" for="llm-base-url">Адрес API</label>
@@ -330,6 +340,21 @@
             <input id="llm-api-key" name="api_key" type="password" maxlength="4096" autocomplete="new-password">
             <p class="field-help" id="llm-key-help">Ключ провайдера. Сохраняется на сервере и не показывается обратно.</p>
             <label id="llm-clear-key" class="check-label" hidden><input type="checkbox" name="clear_api_key"> Удалить сохранённый ключ</label>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="llm-timeout">Таймаут запроса, сек.</label>
+            <input id="llm-timeout" name="timeout_seconds" type="number" min="1" max="600" value="60" required>
+          </div>
+          <label class="check-label">
+            <input type="checkbox" name="verify_tls" checked> Проверять сертификат TLS
+          </label>
+          <div class="form-field form-field-wide">
+            <label class="field-label" for="llm-ca-bundle">Сертификаты доверенного УЦ (PEM)</label>
+            <textarea id="llm-ca-bundle" name="ca_bundle" rows="3" maxlength="65536"></textarea>
+            <p class="field-help">Собственный УЦ включает проверку TLS. Пустое поле сохраняет текущий набор.</p>
+            <label id="llm-clear-ca-bundle" class="check-label" hidden>
+              <input type="checkbox" name="clear_ca_bundle"> Удалить сохранённые сертификаты
+            </label>
           </div>
           <p class="create-error" role="alert" hidden></p>
           <div class="form-actions modal-actions">
@@ -353,7 +378,7 @@
           <div class="form-field">
             <label class="field-label" for="agent-llm">LLM</label>
             <select id="agent-llm" name="llm_id"></select>
-            <p class="field-help">Модель, через которую думает агент. «По умолчанию» — настройки шлюза <code>GATEWAY_AGENT_LLM_*</code>.</p>
+            <p class="field-help">Чтобы запустить агента, выберите сохранённое LLM-подключение.</p>
           </div>
           <fieldset class="route-settings form-field-wide">
             <legend>Внешние агенты A2A</legend>
@@ -541,7 +566,7 @@
             <li><strong>Внутренний бот</strong>: в его карточке выберите агента в поле «Агент для текста». Один агент привязывается к одному боту.</li>
             <li>Добавьте исполнителей в карточку внешней системы типа A2A и выберите доступных в карточке агента. Шлюз опрашивает адрес поручения с тем же Bearer-токеном системы, а слаг выбранного исполнителя передаётся в поле <code>agent</code>.</li>
           </ol>
-          <p>Без LLM-подключения агент использует настройки шлюза <code>GATEWAY_AGENT_LLM_*</code>. Если не задано ни то, ни другое, проходы завершаются ошибкой и попадают в журнал.</p>
+          <p>Если подключение не выбрано, в журнале агента появится ошибка настройки.</p>
         </section>
         <section>
           <h3>Промпт и ревизии</h3>

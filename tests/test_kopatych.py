@@ -60,7 +60,6 @@ async def test_kopatych_round_trip_and_ack_recovery(monkeypatch, tmp_path):
         await connection.run_sync(Base.metadata.create_all)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(main, "Session", sessions)
-    monkeypatch.setattr(main.settings, "kopatych_connector_id", "express")
     monkeypatch.setattr(main.settings, "kopatych_delivery_mode", "poll")
     monkeypatch.setattr(main.settings, "admin_token", "journal-test-admin")
 
@@ -74,6 +73,7 @@ async def test_kopatych_round_trip_and_ack_recovery(monkeypatch, tmp_path):
         system = NotificationIntegration(
             name="Portal", description="", outbound_url="https://portal.test/api/v1/integrations/durable-runs",
             outbound_auth_type="bearer", outbound_token="fixture-connector-token",
+            a2a_source="clouds:express",
         )
         session.add_all([system, Bot(id=bot_id, name="Копатыч", enabled=True)])
         await session.flush()
@@ -120,7 +120,7 @@ async def test_kopatych_round_trip_and_ack_recovery(monkeypatch, tmp_path):
             return httpx.Response(200, json={
                 "items": events[cursor:phase], "run_id": str(portal_run),
                 "user": {"clouds": str(sender)},
-                "reply_to": assignments._destination(bot_id, chat_id, incoming),
+                "reply_to": assignments._destination({"type": "clouds", "id": "express"}, bot_id, chat_id, incoming),
             })
         if path.endswith("/ack"):
             if break_ack:
@@ -218,7 +218,6 @@ async def test_assignment_callback_routes_only_through_the_durable_binding(monke
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'push.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(main, "Session", sessions)
-    monkeypatch.setattr(main.settings, "kopatych_connector_id", "express")
     monkeypatch.setattr(main.settings, "kopatych_delivery_mode", "push")
     monkeypatch.setattr(main.settings, "worker_poll_seconds", 0.01)
     monkeypatch.setattr(main.settings, "admin_token", "admin-secret")
@@ -253,8 +252,9 @@ async def test_assignment_callback_routes_only_through_the_durable_binding(monke
             system = NotificationIntegration(
                 name="Portal", description="", outbound_url="https://portal.test/api/v1/integrations/assignments",
                 outbound_auth_type="bearer", outbound_token="portal-token",
+                a2a_source="clouds:express",
             )
-            other_system = NotificationIntegration(name="Other", description="")
+            other_system = NotificationIntegration(name="Other", description="", a2a_source="clouds:express")
             session.add_all([system, other_system, Bot(id=bot_id, name="Копатыч")])
             await session.flush()
             internal = InternalBot(

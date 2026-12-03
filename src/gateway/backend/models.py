@@ -13,6 +13,7 @@ from sqlalchemy import (
     UniqueConstraint,
     false,
     text,
+    true,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -126,6 +127,7 @@ class NotificationIntegration(Base):
     outbound_url: Mapped[str | None] = mapped_column(String(2048))
     outbound_auth_type: Mapped[str] = mapped_column(String(16), default="none", server_default="none")
     outbound_token: Mapped[str | None] = mapped_column(Text)
+    verify_tls: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     a2a_source: Mapped[str | None] = mapped_column(String(97))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -252,6 +254,9 @@ class AgentLLM(Base):
     api_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     auth_header_name: Mapped[str | None] = mapped_column(String(128))
     auth_scheme: Mapped[str | None] = mapped_column(String(6))
+    verify_tls: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    ca_bundle: Mapped[str | None] = mapped_column(Text)
+    timeout_seconds: Mapped[int] = mapped_column(Integer, default=60, server_default="60")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),

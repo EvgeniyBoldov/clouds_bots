@@ -5,8 +5,6 @@ from typing import Literal, Protocol
 
 import httpx
 
-from .config import settings
-
 ExternalAuthType = Literal["none", "bearer", "api_key", "token", "basic"]
 ExternalProtocol = Literal["rest", "a2a"]
 EXTERNAL_SLUG_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
@@ -40,6 +38,8 @@ class ExternalSystem:
     _token: str | None = field(repr=False)
     slug: str | None = None
     protocol: ExternalProtocol | None = None
+    verify_tls: bool = True
+    source: str | None = None
 
     @property
     def token(self) -> str | None:
@@ -61,6 +61,12 @@ class ExternalSystem:
             return {"X-API-Key": self._token}
         return {"Authorization": f"{self.auth_type.title()} {self._token}"}
 
+    def assignment_source(self) -> dict[str, str]:
+        if self.source is None:
+            raise ValueError("Укажите идентификатор источника в настройках внешней системы.")
+        kind, separator, identifier = self.source.partition(":")
+        return {"type": kind, "id": identifier} if separator else {"id": kind}
+
     async def request(
         self,
         method: str,
@@ -75,10 +81,8 @@ class ExternalSystem:
         url = httpx.URL(self.url)
         if params is not None:
             url = url.copy_merge_params(params)
-        # External systems often sit behind the same internal CA as CTS, so the
-        # transport inherits the shared TLS verification switch.
         async with httpx.AsyncClient(
-            timeout=10, follow_redirects=False, verify=settings.botx_verify_tls
+            timeout=10, follow_redirects=False, verify=self.verify_tls, trust_env=False,
         ) as client:
             response = await client.request(method, url, headers=headers, json=json)
             return response.raise_for_status()

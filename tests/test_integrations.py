@@ -11,8 +11,7 @@ async def test_echo_handler_returns_input():
     assert result.text == "hello"
 
 
-async def test_external_system_transport_inherits_tls_verification(monkeypatch):
-    """REST-коннекторы внешних систем наследуют GATEWAY_BOTX_VERIFY_TLS."""
+async def test_external_system_transport_uses_connection_tls_settings(monkeypatch):
     import httpx
 
     from gateway.backend import integrations
@@ -33,8 +32,7 @@ async def test_external_system_transport_inherits_tls_verification(monkeypatch):
             return httpx.Response(200, request=httpx.Request("GET", "https://internal.test/api"))
 
     monkeypatch.setattr(httpx, "AsyncClient", CapturingClient)
-    system = integrations.ExternalSystem(1, "Test", "https://internal.test/api", "none", None)
     for verify in (False, True):
-        monkeypatch.setattr(integrations.settings, "botx_verify_tls", verify)
+        system = integrations.ExternalSystem(1, "Test", "https://internal.test/api", "none", None, verify_tls=verify)
         await system.request("GET")
-        assert seen["verify"] is verify
+        assert seen["verify"] is verify and seen["trust_env"] is False

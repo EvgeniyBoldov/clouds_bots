@@ -252,12 +252,13 @@ class OpenAICompatibleLLM:
         verify: bool | ssl.SSLContext = verify_tls
         if ca_bundle := ca_bundle.strip():
             try:
-                verify = ssl.create_default_context(cafile=ca_bundle)
-            except (OSError, ValueError) as exc:
-                logger.error("Could not load GATEWAY_AGENT_LLM_CA_BUNDLE: %r", str(exc))
+                verify = ssl.create_default_context(cadata=ca_bundle)
+            except (OSError, ValueError):
+                logger.error("Не удалось загрузить PEM-сертификаты для LLM-подключения.")
                 return
         self._client = httpx.AsyncClient(
-            timeout=timeout, verify=verify, headers={"Accept": "application/json"}, transport=transport,
+            timeout=timeout, verify=verify, trust_env=False,
+            headers={"Accept": "application/json"}, transport=transport,
         )
 
     @property
@@ -277,9 +278,9 @@ class OpenAICompatibleLLM:
     ) -> dict:
         """Send a chat completion request and return the portal's normalized response shape."""
         if self._client is None:
-            raise LLMNotConfiguredError("Could not load GATEWAY_AGENT_LLM_CA_BUNDLE. Check the PEM file and its permissions.")
+            raise LLMNotConfiguredError("Некорректный PEM-сертификат в настройках LLM-подключения.")
         if not self.configured:
-            raise LLMNotConfiguredError("Set GATEWAY_AGENT_LLM_BASE_URL and GATEWAY_AGENT_LLM_MODEL")
+            raise LLMNotConfiguredError("Укажите адрес API и модель в настройках LLM-подключения.")
         body: dict[str, Any] = {
             "model": self.model,
             "messages": [dict(message) for message in messages],

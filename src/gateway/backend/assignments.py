@@ -37,10 +37,6 @@ PORTAL_PATH = "/api/v1/integrations/assignments"
 LEGACY_PATH = "/api/v1/integrations/durable-runs"
 
 
-def _connector() -> dict[str, str]:
-    return {"type": "clouds", "id": settings.kopatych_connector_id}
-
-
 class PortalRun(BaseModel):
     run_id: UUID
     status: str = Field(default="queued", min_length=1, max_length=32)
@@ -105,7 +101,7 @@ class PortalClient(RestConnector):
 
     async def request(self, method, *, route="", params=None, payload=None):
         headers = None if self.legacy else {
-            "X-Assignment-Connector": f"clouds:{settings.kopatych_connector_id}",
+            "X-Assignment-Connector": self.system.source,
         }
         return await super().request(
             method, route, params=params, json=payload, extra_headers=headers,
@@ -135,7 +131,9 @@ class PortalClient(RestConnector):
         if not self.legacy and (
             payload.get("run_id") != str(run.run_id)
             or payload.get("user") != {"clouds": run.sender_id}
-            or payload.get("reply_to") != _destination(run.transport_bot_id, run.chat_id, run.source_message_id)
+            or payload.get("reply_to") != _destination(
+                self.system.assignment_source(), run.transport_bot_id, run.chat_id, run.source_message_id,
+            )
         ):
             raise ValueError("Portal delivery does not match the stored BotX binding")
         return PortalEvents.model_validate(payload).items
@@ -146,22 +144,21 @@ class PortalClient(RestConnector):
         })
 
 
-def _portal(system: ExternalSystem, bot_id: UUID, sender_id: str, *, stored_url: str | None = None) -> PortalClient | None:
-    if system.protocol == "a2a":
+def _portal(system: ExternalSystem, *, stored_url: str | None = None) -> PortalClient | None:
+    if system.protocol == "a2a" or system.auth_type != "bearer" or not system.token:
         return None
     if stored_url is not None and httpx.URL(stored_url).path.rstrip("/").endswith(LEGACY_PATH):
-        token = settings.kopatych_user_tokens.get(f"{bot_id}:{sender_id}")
-        if token is None or system.url.rstrip("/") != stored_url.rstrip("/"):
+        if system.url.rstrip("/") != stored_url.rstrip("/"):
             return None
-        return PortalClient(replace(system, auth_type="bearer", _token=token.get_secret_value()), legacy=True)
-    if system.auth_type != "bearer" or not system.token:
+        return PortalClient(system, legacy=True)
+    if not system.source:
         return None
     client = PortalClient(system)
     return client if stored_url is None or stored_url == str(client.base_url) else None
 
 
-def _destination(bot_id: UUID, chat_id: UUID, source_id: UUID) -> dict:
-    return {**_connector(), "data": {"bot_id": str(bot_id), "chat_id": str(chat_id), "message_id": str(source_id)}}
+def _destination(source: dict[str, str], bot_id: UUID, chat_id: UUID, source_id: UUID) -> dict:
+    return {**source, "data": {"bot_id": str(bot_id), "chat_id": str(chat_id), "message_id": str(source_id)}}
 
 
 def _identity_error(exc: httpx.HTTPStatusError) -> str | None:
@@ -217,7 +214,7 @@ def _request_client(request: HandlerRequest, *, stored_url: str | None = None) -
     """Клиент портала для запроса бота: внешняя система, привязанная к его команде."""
     if request.external_system is None or request.internal_bot_id is None:
         return None
-    return _portal(request.external_system, UUID(request.bot_id), request.user_id, stored_url=stored_url)
+    return _portal(request.external_system, stored_url=stored_url)
 
 
 async def admit_assignment(request: HandlerRequest) -> str | None:
@@ -267,10 +264,11 @@ async def admit_assignment(request: HandlerRequest) -> str | None:
 
     reply = request.metadata.get("reply") or {}
     reference = str(reply.get("body") or "")[:1000]
+    source = client.system.assignment_source()
     payload = {
-        "event_id": str(local.request_id), "source": _connector(),
+        "event_id": str(local.request_id), "source": source,
         "user": {"clouds": request.user_id},
-        "reply_to": _destination(bot_id, chat_id, source_id),
+        "reply_to": _destination(source, bot_id, chat_id, source_id),
         "data": {"text": request.text, "timezone": settings.kopatych_timezone},
     }
     if reference:
@@ -566,8 +564,8 @@ async def _poll_run(session_factory, bot_client, request_id: UUID) -> None:
             return
         client = _portal(ExternalSystem(
             system.id, system.name, system.outbound_url, system.outbound_auth_type, system.outbound_token,
-            system.slug, system.protocol,
-        ), run.transport_bot_id, run.sender_id, stored_url=run.portal_url)
+            system.slug, system.protocol, verify_tls=system.verify_tls, source=system.a2a_source,
+        ), stored_url=run.portal_url)
         if client is None:
             return
     if run.pending_ack_id:

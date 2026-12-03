@@ -43,35 +43,36 @@ async def test_custom_ca_bundle_takes_precedence_over_tls_flag(monkeypatch):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     real_client = httpx.AsyncClient
 
-    def load_context(*, cafile):
-        assert cafile == "/ca/internal.pem"
+    def load_context(*, cadata):
+        assert cadata == "pem from database"
         return context
 
     def make_client(**options):
         assert options["verify"] is context
+        assert options["trust_env"] is False
         return real_client(**options)
 
     monkeypatch.setattr(ssl, "create_default_context", load_context)
     monkeypatch.setattr(httpx, "AsyncClient", make_client)
-    llm = make_llm(lambda request: completion("ok"), verify_tls=False, ca_bundle=" /ca/internal.pem ")
+    llm = make_llm(lambda request: completion("ok"), verify_tls=False, ca_bundle=" pem from database ")
     try:
         assert (await llm.chat([{"role": "user", "content": "Hi"}]))["content"] == "ok"
     finally:
         await llm.aclose()
 
 
-async def test_invalid_ca_bundle_reports_configuration_error_without_sending(tmp_path, caplog):
+async def test_invalid_ca_bundle_reports_configuration_error_without_sending(caplog):
     llm = make_llm(
         lambda request: pytest.fail("invalid CA configuration must not reach the transport"),
         verify_tls=False,
-        ca_bundle=str(tmp_path / "missing.pem"),
+        ca_bundle="invalid PEM",
     )
     try:
-        with pytest.raises(LLMNotConfiguredError, match="GATEWAY_AGENT_LLM_CA_BUNDLE"):
+        with pytest.raises(LLMNotConfiguredError, match="Некорректный PEM"):
             await llm.chat([{"role": "user", "content": "Hi"}])
     finally:
         await llm.aclose()
-    assert "Could not load GATEWAY_AGENT_LLM_CA_BUNDLE" in caplog.text
+    assert "Не удалось загрузить PEM-сертификаты" in caplog.text
 
 
 async def test_structured_call_sends_json_schema_and_parses_fenced_json():

@@ -4,6 +4,7 @@ import hmac
 import json
 import logging
 import secrets
+import ssl
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -101,8 +102,8 @@ Session = async_sessionmaker(engine, expire_on_commit=False)
 async def startup():
     if not settings.botx_verify_tls:
         logger.warning(
-            "BotX/external-system TLS certificate verification is disabled; "
-            "set GATEWAY_BOTX_VERIFY_TLS=true when CTS and external systems "
+            "BotX TLS certificate verification is disabled; "
+            "set GATEWAY_BOTX_VERIFY_TLS=true when CTS endpoints "
             "present trusted certificates"
         )
     async with Session() as session:
@@ -305,7 +306,7 @@ def system_connection(system: NotificationIntegration | None) -> ExternalSystem 
         return None
     return ExternalSystem(
         system.id, system.name, system.outbound_url, system.outbound_auth_type,
-        system.outbound_token, system.slug, system.protocol,
+        system.outbound_token, system.slug, system.protocol, verify_tls=system.verify_tls, source=system.a2a_source,
     )
 
 
@@ -1129,7 +1130,7 @@ def agent_info(agent: Agent, internal_bot: InternalBot | None, llm: AgentLLM | N
         "external_system_id": agent.external_system_id,
         "prompt_revision": agent.prompt_revision, "updated_by": agent.updated_by,
         "created_at": agent.created_at, "updated_at": agent.updated_at,
-        "llm_configured": agent.llm_id is not None or agents.default_llm_configured(),
+        "llm_configured": llm is not None,
         **extra,
     }
 
@@ -1384,10 +1385,25 @@ class LLMRequest(BaseModel):
     base_url: str = Field(min_length=1, max_length=500)
     model: str = Field(min_length=1, max_length=255)
     # Absent or empty on update keeps the stored key; clear_api_key removes it.
-    api_key: str | None = Field(default=None, max_length=4096)
+    api_key: SecretStr | None = Field(default=None, max_length=4096)
     clear_api_key: bool = False
     auth_header_name: str | None = Field(default=None, max_length=128, pattern=r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
     auth_scheme: Literal["raw", "bearer"] | None = None
+    verify_tls: bool = True
+    ca_bundle: str | None = Field(default=None, max_length=65_536)
+    timeout_seconds: int = Field(default=60, ge=1, le=600)
+
+    @field_validator("ca_bundle")
+    @classmethod
+    def validate_ca_bundle(cls, value: str | None) -> str | None:
+        if not value or not value.strip():
+            return None
+        value = value.strip()
+        try:
+            ssl.create_default_context(cadata=value)
+        except (OSError, ValueError):
+            raise ValueError("Укажите корректный набор PEM-сертификатов для LLM.") from None
+        return value
 
     @field_validator("base_url")
     @classmethod
@@ -1416,6 +1432,8 @@ def llm_info(record: AgentLLM, **extra) -> dict:
         "connector_name": agents.LLM_CONNECTORS.get(record.connector, record.connector),
         "base_url": record.base_url, "model": record.model, "has_key": bool(record.api_key),
         "auth_header_name": record.auth_header_name, "auth_scheme": record.auth_scheme,
+        "verify_tls": record.verify_tls, "has_ca_bundle": bool(record.ca_bundle),
+        "timeout_seconds": record.timeout_seconds,
         "created_at": record.created_at, "updated_at": record.updated_at, **extra,
     }
 
@@ -1441,12 +1459,14 @@ async def list_llms():
 
 @app.post(_LLMS_URL, dependencies=[Depends(authorized)], status_code=201)
 async def create_llm(req: LLMRequest):
+    key = req.api_key.get_secret_value().strip() if req.api_key is not None else ""
     async with Session.begin() as session:
         record = AgentLLM(
             name=validate_llm_name(req), connector=req.connector or "litellm_http",
             base_url=req.base_url, model=req.model,
-            api_key=(req.api_key or "").strip() or None,
+            api_key=key or None,
             auth_header_name=req.auth_header_name, auth_scheme=req.auth_scheme,
+            verify_tls=req.verify_tls, ca_bundle=req.ca_bundle, timeout_seconds=req.timeout_seconds,
         )
         session.add(record)
         await session.flush()
@@ -1468,7 +1488,13 @@ async def update_llm(llm_id: AgentPathId, req: LLMRequest):
             record.auth_header_name = req.auth_header_name
         if "auth_scheme" in req.model_fields_set:
             record.auth_scheme = req.auth_scheme
-        key = (req.api_key or "").strip()
+        if "verify_tls" in req.model_fields_set:
+            record.verify_tls = req.verify_tls
+        if "ca_bundle" in req.model_fields_set:
+            record.ca_bundle = req.ca_bundle
+        if "timeout_seconds" in req.model_fields_set:
+            record.timeout_seconds = req.timeout_seconds
+        key = req.api_key.get_secret_value().strip() if req.api_key is not None else ""
         if req.clear_api_key:
             record.api_key = None
         elif key:
@@ -1484,7 +1510,7 @@ async def delete_llm(llm_id: AgentPathId):
         record = await session.get(AgentLLM, llm_id, with_for_update=True)
         if record is None:
             raise HTTPException(404, "LLM-подключение не найдено.")
-        # Agents fall back to the gateway-wide LLM settings (llm_id → NULL).
+        # The FK clears llm_id. The agent needs an explicit new connection before its next pass.
         await session.delete(record)
     return Response(status_code=204)
 
@@ -1836,6 +1862,7 @@ class NotificationIntegrationRequest(BaseModel):
     outbound_url: AnyHttpUrl | None = None
     outbound_auth_type: ExternalAuthType = "none"
     outbound_token: SecretStr | None = None
+    verify_tls: bool = True
     a2a_source: str | None = Field(default=None, pattern=A2A_SOURCE_PATTERN)
     # Confirms deleting the system's A2A agents when the protocol leaves A2A.
     delete_a2a_agents: bool = False
@@ -1911,6 +1938,7 @@ async def list_notification_integrations():
                 "created_at": row.created_at, "tokens": [], "routes": [], "a2a_agents": [],
                 "outbound_url": row.outbound_url, "outbound_auth_type": row.outbound_auth_type,
                 "outbound_token_set": bool(row.outbound_token), "a2a_source": row.a2a_source,
+                "verify_tls": row.verify_tls,
             })
             if token:
                 integration["tokens"].append(notification_token_info(token))
@@ -2004,6 +2032,8 @@ def update_outbound_settings(row: NotificationIntegration, req: NotificationInte
         raise HTTPException(422, "Укажите токен для выбранного типа авторизации.")
     row.outbound_auth_type = auth_type
     row.outbound_token = token
+    if "verify_tls" in req.model_fields_set:
+        row.verify_tls = req.verify_tls
     if "a2a_source" in req.model_fields_set:
         row.a2a_source = req.a2a_source
 
@@ -2268,14 +2298,14 @@ async def assignment_event(
         scheme, _, secret = (authorization or "").partition(" ")
         if scheme.casefold() == "bearer":
             x_api_key = secret
-    if (not x_api_key or not x_api_key.startswith("ntf_")
-            or x_assignment_connector != f"clouds:{settings.kopatych_connector_id}"):
+    if not x_api_key or not x_api_key.startswith("ntf_") or not x_assignment_connector:
         raise HTTPException(401, "Invalid assignment event credentials")
     async with Session.begin() as session:
         token = await integration_token(session, x_api_key, "assignment_events")
-        if token is None:
+        system = await session.get(NotificationIntegration, token.integration_id) if token is not None else None
+        if system is None or system.a2a_source != x_assignment_connector:
             raise HTTPException(401, "Invalid assignment event credentials")
-        await assignments.enqueue_assignment_event(session, token.integration_id, event)
+        await assignments.enqueue_assignment_event(session, system.id, event)
     return {"status": "accepted"}
 
 
@@ -2292,15 +2322,16 @@ async def a2a_result(
     if secret is None:
         scheme, _, bearer = (authorization or "").partition(" ")
         secret = bearer if scheme.casefold() == "bearer" else None
-    expected_connector = f"clouds:{settings.kopatych_connector_id}"
-    if (not secret or not secret.startswith("ntf_")
-            or (x_assignment_connector is not None and x_assignment_connector != expected_connector)):
+    if not secret or not secret.startswith("ntf_"):
         raise HTTPException(401, "Invalid A2A result credentials")
     async with Session.begin() as session:
         token = await integration_token(session, secret, "a2a_results")
-        if token is None:
+        system = await session.get(NotificationIntegration, token.integration_id) if token is not None else None
+        if system is None or (
+            system.a2a_source and x_assignment_connector is not None and x_assignment_connector != system.a2a_source
+        ):
             raise HTTPException(401, "Invalid A2A result credentials")
-        await agents.accept_result(session, token.integration_id, body)
+        await agents.accept_result(session, system.id, body)
     response.headers["Cache-Control"] = "no-store"
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
 

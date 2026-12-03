@@ -1089,6 +1089,7 @@
         protocol.value = record ? record.protocol || '' : 'rest';
         form.elements.outbound_auth_type.value = record?.outbound_auth_type || 'none';
         form.elements.a2a_source.value = record?.a2a_source || '';
+        form.elements.verify_tls.checked = record?.verify_tls ?? true;
         form.dataset.savedAuthType = record?.outbound_token_set ? record.outbound_auth_type : '';
         updateIntegrationConnectionFields(form);
         integrationRoutes.replaceChildren();
@@ -1274,9 +1275,9 @@
       remove.addEventListener('click', () => deleteRecord(remove,
         `Удалить агента «${agent.name}»? Промпт, диалоги, задачи и журнал агента будут удалены.`,
         `${agentsUrl}/${agent.id}`));
-      const llm = integrationText('span', agent.llm_configured ? (agent.llm_name || 'По умолчанию') : 'Не настроена',
+      const llm = integrationText('span', agent.llm_configured ? agent.llm_name : 'Не настроена',
         `status-tag${agent.llm_configured ? '' : ' disabled'}`);
-      if (!agent.llm_configured) llm.title = 'Добавьте LLM-подключение или задайте GATEWAY_AGENT_LLM_BASE_URL и GATEWAY_AGENT_LLM_MODEL';
+      if (!agent.llm_configured) llm.title = 'Выберите сохранённое LLM-подключение в настройках агента';
       card.append(
         recordHeading('ai', agent, remove),
         recordBody([
@@ -1468,7 +1469,7 @@
     for (const bot of candidates) select.add(new Option(bot.name, bot.id));
     select.value = record?.internal_bot_id || '';
     const llm = agentForm.elements.llm_id;
-    llm.replaceChildren(new Option('По умолчанию (настройки шлюза)', ''));
+    llm.replaceChildren(new Option('Подключение не выбрано', ''));
     for (const item of llms) llm.add(new Option(`${item.name} · ${item.model}`, item.id));
     llm.value = record?.llm_id || '';
     const targets = document.getElementById('agent-a2a-targets');
@@ -1616,16 +1617,22 @@
     llmForm.reset();
     llmFormError.hidden = true;
     llmForm.elements.name.value = record?.name || '';
+    llmForm.elements.connector.value = record?.connector || 'litellm_http';
     llmForm.elements.base_url.value = record?.base_url || '';
     llmForm.elements.model.value = record?.model || '';
+    llmForm.elements.timeout_seconds.value = record?.timeout_seconds ?? 60;
+    llmForm.elements.verify_tls.checked = record?.verify_tls ?? true;
+    llmForm.elements.ca_bundle.disabled = false;
+    llmForm.elements.clear_ca_bundle.disabled = !record?.has_ca_bundle;
+    document.getElementById('llm-clear-ca-bundle').hidden = !record?.has_ca_bundle;
     llmForm.elements.api_key.disabled = false;
     llmForm.elements.api_key.placeholder = record?.has_key ? 'Ключ сохранён' : '';
     llmForm.elements.clear_api_key.disabled = !record?.has_key;
     document.getElementById('llm-clear-key').hidden = !record?.has_key;
     document.getElementById('llm-key-help').textContent = record?.has_key
       ? 'Оставьте поле пустым, чтобы сохранить текущий ключ.'
-      : 'Оставьте поле пустым, если LiteLLM доступен без ключа.';
-    document.getElementById('llm-dialog-heading').textContent = record ? 'Редактирование · ' + record.name : 'Новое подключение LiteLLM';
+      : 'Введите ключ, если провайдер требует авторизацию.';
+    document.getElementById('llm-dialog-heading').textContent = record ? 'Редактирование · ' + record.name : 'Новое LLM-подключение';
     llmForm.querySelector('button[type="submit"]').textContent = record ? 'Сохранить' : 'Добавить LLM';
     llmDialog.showModal();
     llmForm.elements.name.focus();
@@ -1634,17 +1641,26 @@
   llmForm.elements.clear_api_key.addEventListener('change', () => {
     llmForm.elements.api_key.disabled = llmForm.elements.clear_api_key.checked;
   });
+  llmForm.elements.clear_ca_bundle.addEventListener('change', () => {
+    llmForm.elements.ca_bundle.disabled = llmForm.elements.clear_ca_bundle.checked;
+  });
 
   bindFormDialog(llmDialog, async form => {
     const record = llmRecord;
     const data = {
       name: form.elements.name.value.trim(),
+      connector: form.elements.connector.value,
       base_url: form.elements.base_url.value.trim(),
       model: form.elements.model.value.trim(),
       clear_api_key: form.elements.clear_api_key.checked,
+      timeout_seconds: Number(form.elements.timeout_seconds.value),
+      verify_tls: form.elements.verify_tls.checked,
     };
     const key = form.elements.api_key.value.trim();
     if (key && !data.clear_api_key) data.api_key = key;
+    const caBundle = form.elements.ca_bundle.value.trim();
+    if (form.elements.clear_ca_bundle.checked) data.ca_bundle = null;
+    else if (caBundle) data.ca_bundle = caBundle;
     if (!data.name) throw new Error('Укажите название LLM-подключения.');
     if (!data.model) throw new Error('Укажите имя модели.');
     await api(record ? `${llmsUrl}/${record.id}` : llmsUrl, {
@@ -1704,8 +1720,6 @@
     const protocol = form.elements.protocol.value;
     const isA2A = protocol === 'a2a';
     const auth = form.elements.outbound_auth_type;
-    form.elements.a2a_source.disabled = !isA2A;
-    document.getElementById('integration-a2a-source-field').hidden = !isA2A;
     form.elements.slug.disabled = !protocol;
     form.elements.slug.required = Boolean(protocol);
     form.elements.outbound_url.required = isA2A;
@@ -1808,7 +1822,8 @@
       protocol,
       outbound_url: (fields.get('outbound_url') || '').trim() || null,
       outbound_auth_type: fields.get('outbound_auth_type'),
-      ...(protocol === 'a2a' ? { a2a_source: fields.get('a2a_source').trim() || null } : {}),
+      verify_tls: form.elements.verify_tls.checked,
+      a2a_source: fields.get('a2a_source').trim() || null,
       ...(token ? { outbound_token: token } : {}),
       ...(removesAgents ? { delete_a2a_agents: true } : {}),
       routes,

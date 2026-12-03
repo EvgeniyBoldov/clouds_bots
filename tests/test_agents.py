@@ -228,7 +228,6 @@ async def world(monkeypatch, tmp_path):
         await connection.run_sync(Base.metadata.create_all)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(main, "Session", sessions)
-    monkeypatch.setattr(main.settings, "kopatych_connector_id", "express")
     monkeypatch.setattr(main.settings, "admin_token", "admin-secret")
     monkeypatch.setattr(main.settings, "worker_poll_seconds", 0.01)
     monkeypatch.setattr(main.settings, "agent_llm_max_attempts", 3)
@@ -1361,7 +1360,7 @@ async def test_a2a_agent_uses_external_system_address_and_rotated_token(world):
     setup = {
         "name": "Исполнитель", "description": "Обрабатывает документы", "slug": "knowledge",
         "protocol": "a2a", "outbound_url": f"https://portal.test{path}",
-        "outbound_auth_type": "bearer", "outbound_token": "first-token",
+        "outbound_auth_type": "bearer", "outbound_token": "first-token", "verify_tls": False,
     }
     async with admin_client() as admin:
         (await admin.put(system_url, json=setup)).raise_for_status()
@@ -1388,6 +1387,10 @@ async def test_a2a_agent_uses_external_system_address_and_rotated_token(world):
         (await admin.patch(f"{system_url}/access-token", json={
             "outbound_auth_type": "bearer", "outbound_token": "rotated-token",
         })).raise_for_status()
+        async with world.sessions() as session:
+            task = await one(session, AgentTask)
+        _, client = await agents._task_client(world.sessions, task.task_id)
+        assert client.system.verify_tls is False
         await deliver_all(world, world.botx)
         assert world.portal.received_paths == [path]
         assert world.portal.requests[0]["agent"] == "documents"
@@ -1621,6 +1624,9 @@ async def test_llm_connections_are_managed_and_checked_like_the_portal(world):
         assert (await admin.post(url, json={"name": "X", "base_url": "https://llm.test", "model": "  "})).status_code == 422
         assert (await admin.post(url, json={"name": "  ", "base_url": "https://llm.test", "model": "m"})).status_code == 422
         assert (await admin.post(url, json={"name": "X", "connector": "grpc", "base_url": "https://llm.test", "model": "m"})).status_code == 422
+        assert (await admin.post(url, json={
+            "name": "X", "base_url": "https://llm.test", "model": "m", "ca_bundle": "/path/from/old/env",
+        })).status_code == 422
         created = await admin.post(url, json={
             "name": "GPT", "connector": "openai_http", "base_url": "https://llm.test/v1/",
             "model": "gpt-4o-mini", "api_key": "sk-llm-secret",
@@ -1684,7 +1690,7 @@ async def test_llm_connections_are_managed_and_checked_like_the_portal(world):
         assert len(await fetch(session, AgentLLM)) == 1
 
 
-async def test_agent_on_its_own_llm_connection_follows_edits_without_restart(world):
+async def test_agent_on_its_own_llm_connection_follows_edits_without_restart(world, monkeypatch):
     llm = await create_llm(world)
     async with admin_client() as admin:
         response = await admin.put(f"/api/v1/admin/agents/{world.agent_id}", json={
@@ -1716,10 +1722,12 @@ async def test_agent_on_its_own_llm_connection_follows_edits_without_restart(wor
         async with admin_client() as admin:
             edited = await admin.put(f"/api/v1/admin/llms/{llm['id']}", json={
                 "name": "GPT", "base_url": "https://llm.test/v1", "model": "gpt-4o", "api_key": "sk-2",
+                "timeout_seconds": 45, "verify_tls": False,
             })
             assert edited.status_code == 200
+            assert edited.json()["verify_tls"] is False and edited.json()["timeout_seconds"] == 45
         replaced = await registry.client_for(llm["id"])
-        assert replaced is not before and replaced.model == "gpt-4o"
+        assert replaced is not before and replaced.model == "gpt-4o" and replaced.timeout == 45
         await deliver_all(world, world.botx)
         assert world.botx.sent[-1].body == "ответ от gpt-4o-mini"
         await message(world, world.chat_a, "ещё")
@@ -1731,11 +1739,27 @@ async def test_agent_on_its_own_llm_connection_follows_edits_without_restart(wor
             assert [p.model for p in await fetch(session, AgentPass)] == ["gpt-4o-mini", "gpt-4o"]
     finally:
         await registry.aclose()
-    # Deleting the connection detaches the agent; it then falls back to the gateway settings.
+    # Deleting the connection leaves the agent without a model and records a configuration error.
     async with admin_client() as admin:
         assert (await admin.delete(f"/api/v1/admin/llms/{llm['id']}")).status_code == 204
         info = (await admin.get(f"/api/v1/admin/agents/{world.agent_id}")).json()
         assert info["llm_id"] is None and info["llm_configured"] is False
+    monkeypatch.setenv("GATEWAY_AGENT_LLM_BASE_URL", "https://llm.test/ignored")
+    monkeypatch.setenv("GATEWAY_AGENT_LLM_MODEL", "ignored")
+    monkeypatch.setenv("GATEWAY_AGENT_LLM_API_KEY", "ignored")
+    monkeypatch.setattr(agents, "settings", type(main.settings)(_env_file=None))
+    request_count = len(world.llm_endpoint.requests)
+    registry = agents.LLMRegistry(world.sessions)
+    try:
+        await message(world, world.chat_a, "вызови A2A")
+        assert await agents.process_next_event(world.sessions, registry)
+        assert len(world.llm_endpoint.requests) == request_count
+        async with world.sessions() as session:
+            failed = await session.scalar(select(AgentPass).order_by(AgentPass.id.desc()).limit(1))
+            assert failed.status == "error" and failed.attempts == 0
+            assert "Выберите LLM-подключение" in failed.error
+    finally:
+        await registry.aclose()
 
 
 async def test_bot_dialog_attaches_the_agent_brain(world):
@@ -1923,8 +1947,7 @@ async def test_name_is_fetched_from_cts_when_the_callback_had_none(world, monkey
         assert [e.payload["sender_name"] for e in events] == ["Иванов Иван", "Пётр", "Пётр"]
 
 
-async def test_a2a_transport_inherits_tls_verification(monkeypatch):
-    """Клиент A2A наследует GATEWAY_BOTX_VERIFY_TLS и для submit, и для poll."""
+async def test_a2a_transport_uses_connection_tls_settings(monkeypatch):
     seen = {}
 
     class CapturingClient:
@@ -1946,14 +1969,15 @@ async def test_a2a_transport_inherits_tls_verification(monkeypatch):
             }, request=request)
 
     monkeypatch.setattr(httpx, "AsyncClient", CapturingClient)
-    system = ExternalSystem(1, "Portal", "https://portal.test/api/v1/a2a/tasks", "bearer", "secret")
-    client = agents.A2AClient(system)
     for verify in (False, True):
-        monkeypatch.setattr(agents.settings, "botx_verify_tls", verify)
+        system = ExternalSystem(
+            1, "Portal", "https://portal.test/api/v1/a2a/tasks", "bearer", "secret", verify_tls=verify,
+        )
+        client = agents.A2AClient(system)
         assert await client.submit({"task_id": "task-1"}) == "task-1"
-        assert seen["verify"] is verify
+        assert seen["verify"] is verify and seen["trust_env"] is False
         assert await client.poll("task-1", "conv-1") is None
-        assert seen["verify"] is verify
+        assert seen["verify"] is verify and seen["trust_env"] is False
 
 
 async def test_a2a_logs_urls_statuses_bodies_and_transport_failures(monkeypatch, caplog):

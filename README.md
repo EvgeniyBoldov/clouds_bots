@@ -11,7 +11,7 @@ docker compose up --build
 
 Open `/` for the admin page and sign in with `GATEWAY_ADMIN_TOKEN`. The token must contain at least five characters. If it is empty, the admin API stays disabled. The admin page uses a 12-hour HttpOnly session cookie. Set `GATEWAY_ADMIN_COOKIE_SECURE=true` when HTTPS terminates before this service so browsers send the cookie only over HTTPS; it defaults to `false` for the included HTTP Compose setup. Existing API integrations can continue using `X-Admin-Token`. Health endpoints are `/health/` and `/health/ready`.
 
-The Compose stack binds the admin UI to `127.0.0.1` by default (`GATEWAY_BIND_ADDRESS`, `GATEWAY_HTTP_PORT`). Put it behind a TLS reverse proxy before exposing it to a network. `GATEWAY_BOTX_VERIFY_TLS=true` enables certificate verification for CTS calls and external-system transports (REST connectors, A2A executors); it defaults to `false` because eXpress servers often use an internal CA that is absent from the container trust store, and the gateway logs a warning at startup while verification is off. LLM connections verify TLS through their own `GATEWAY_AGENT_LLM_VERIFY_TLS`. `GET /metrics` returns the Prometheus gauge `gateway_pending_jobs` and requires the same admin credentials.
+The Compose stack binds the admin UI to `127.0.0.1` by default (`GATEWAY_BIND_ADDRESS`, `GATEWAY_HTTP_PORT`). Put it behind a TLS reverse proxy before exposing it to a network. `GATEWAY_BOTX_VERIFY_TLS=true` enables certificate verification for CTS calls. LLM and external-system TLS settings are saved per connection, with verification enabled by default. `GET /metrics` returns the Prometheus gauge `gateway_pending_jobs` and requires the same admin credentials.
 
 `GATEWAY_BOT_ACCOUNTS_JSON` is supported only as a legacy startup import. Add new bot accounts from the admin page with the `bot_id`, `cts_url`, `secret_key`, and name issued when the bot is registered in the eXpress admin console.
 
@@ -151,8 +151,9 @@ A2A. Ниже — контракт уже существующих запуск�
 (`kopatych`) и его BotX-аккаунтом. URL назначений заканчивается на
 `/api/v1/integrations/assignments`. Существующий URL `durable-runs`
 распознаётся как адрес того же портала. Для новых поручений используйте
-Bearer-секрет коннектора во внешней системе и совпадающий идентификатор
-`GATEWAY_KOPATYCH_CONNECTOR_ID`. Полный контракт описан в
+Bearer-секрет и идентификатор коннектора в карточке внешней системы. Старые
+запуски на `durable-runs` требуют, чтобы сохранённый Bearer-токен имел доступ к ним.
+Полный контракт описан в
 [ASSIGNMENTS_CONTRACT.md](ASSIGNMENTS_CONTRACT.md).
 
 Прежде поручение принималось текстом: в личном чате — от пользователя с доступом
@@ -191,8 +192,7 @@ Gateway сохраняет событие и ставит отправку в и
 В разделе **LLM-подключения** вкладки **AI** укажите название, адрес API, имя модели и ключ.
 Подходит базовый адрес LiteLLM из ML Portal, включая префикс прокси, либо полный URL
 `/chat/completions`. Шлюз отправляет ключ по схеме ML Portal в `X-Litellm-Api-Key` без префикса.
-Этот профиль применяется и к сохранённым подключениям LiteLLM. Для резервного подключения,
-которому нужен `Authorization: Bearer <ключ>`, укажите `GATEWAY_AGENT_LLM_CONNECTOR=openai_http`.
+Для провайдера, которому нужен `Authorization: Bearer <ключ>`, выберите тип «OpenAI-совместимый».
 Коннекторы и проверка связи перенесены из ML Portal: «Проверить связь» отправляет короткий
 запрос тем же адаптером, которым пользуется агент; ответ `429` считается доступностью
 (маршрут, модель и ключ действительны). Ключ хранится на сервере и не показывается обратно.
@@ -227,10 +227,8 @@ Gateway сохраняет событие и ставит отправку в и
 `POST/PUT /api/v1/admin/internal-bots/{id}` или `internal_bot_id` в
 `PUT /api/v1/admin/agents/{id}`.
 
-Если у агента не выбрано LLM-подключение, используются настройки шлюза
-`GATEWAY_AGENT_LLM_BASE_URL`, `GATEWAY_AGENT_LLM_MODEL`, `GATEWAY_AGENT_LLM_API_KEY`
-(остальные параметры — в [.env.example](.env.example)). Если не задано ни то, ни другое,
-проходы завершаются ошибкой, которая видна в журнале агента.
+Агент использует выбранное LLM-подключение из БД. Если подключение не выбрано,
+проход завершается ошибкой настройки в журнале агента.
 
 Для поручений создайте внешнюю систему типа **A2A** с полным адресом приёма
 (`https://<портал>/api/v1/a2a/tasks` для Почемучки) и настройте

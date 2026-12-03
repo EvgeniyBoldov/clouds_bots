@@ -257,17 +257,14 @@ def a2a_tasks_url(url: str, *, allow_custom_path: bool = False) -> str:
 
 
 class A2AClient:
-    def __init__(
-        self, system: ExternalSystem, *, allow_custom_path: bool = False, source: str | None = None,
-    ) -> None:
+    def __init__(self, system: ExternalSystem, *, allow_custom_path: bool = False) -> None:
         self.system = system
         self.url = a2a_tasks_url(system.url, allow_custom_path=allow_custom_path)
         self.headers = system.auth_headers()
         self.source = None
-        if source is not None:
-            kind, separator, connector_id = source.partition(":")
-            self.source = {"type": kind, "id": connector_id} if separator else {"id": kind}
-            self.headers["X-Assignment-Connector"] = source
+        if system.source is not None:
+            self.source = system.assignment_source()
+            self.headers["X-Assignment-Connector"] = system.source
 
     def _log_body(self, body: str) -> str:
         token = self.system.token
@@ -289,7 +286,7 @@ class A2AClient:
         started = time.monotonic()
         try:
             async with httpx.AsyncClient(
-                timeout=15, follow_redirects=False, verify=settings.botx_verify_tls
+                timeout=15, follow_redirects=False, verify=self.system.verify_tls, trust_env=False,
             ) as client:
                 response = await client.request(method, url, json=payload, headers=headers)
         except httpx.RequestError as exc:
@@ -597,12 +594,11 @@ async def process_next_event(session_factory, llm) -> bool:
         if agent is None:
             event.status, event.lock_token, event.error = "failed", None, "agent_deleted"
             return True
-        client = await llm.client_for(agent.llm_id) if isinstance(llm, LLMRegistry) else llm
         current = await session.scalar(select(AgentPass).where(AgentPass.event_id == event.id))
         if current is None:
             current = AgentPass(
                 event_id=event.id, conversation_id=event.conversation_id,
-                prompt_revision=agent.prompt_revision, model=client.model,
+                prompt_revision=agent.prompt_revision,
             )
             session.add(current)
         # A retried pass keeps the revision it started with; attempts count every model call.
@@ -627,6 +623,7 @@ async def process_next_event(session_factory, llm) -> bool:
             "timezone": conversation.timezone, "llm_id": agent.llm_id, "a2a_targets": targets,
         }
     try:
+        client = await llm.client_for(snapshot["llm_id"]) if isinstance(llm, LLMRegistry) else llm
         decision, model = await run_pass(session_factory, client, snapshot)
     except Exception as exc:  # noqa: BLE001 - the failure must be recorded, not crash the loop
         await finish_pass(session_factory, snapshot, token, error=describe_error(exc))
@@ -664,7 +661,7 @@ async def run_pass(session_factory, llm, snapshot: dict) -> tuple[AgentDecision,
     for attempt in range(1, settings.agent_llm_max_attempts + 1):
         async with session_factory.begin() as session:
             await session.execute(update(AgentPass).where(AgentPass.id == snapshot["pass_id"]).values(
-                attempts=AgentPass.attempts + 1,
+                attempts=AgentPass.attempts + 1, model=llm.model,
             ))
         try:
             raw = await llm.structured(messages, AgentDecision.model_json_schema())
@@ -1059,17 +1056,17 @@ async def _task_client(session_factory, task_id: str, endpoint: str | None = Non
         target, system = None, None
         if task and task.a2a_target is not None:
             target = await session.get(ExternalA2AAgent, task.a2a_target["id"])
-            if target is not None and task.a2a_target.get("shared_connection"):
+            if target is not None:
                 system = await session.get(NotificationIntegration, target.integration_id)
         elif task and task.external_system_id:
             system = await session.get(NotificationIntegration, task.external_system_id)
     if task is None:
         raise TaskSubmissionRejected("task_missing", "Поручение больше не существует.", 404)
     if task.a2a_target is not None:
-        if target is None or target.integration_id != task.external_system_id:
+        if target is None or system is None or target.integration_id != task.external_system_id:
             raise TaskSubmissionRejected("a2a_target_unavailable", "Маршрут выбранного агента A2A больше не доступен.", 404)
         if task.a2a_target.get("shared_connection"):
-            if system is None or system.protocol != "a2a" or target.endpoint is not None:
+            if system.protocol != "a2a" or target.endpoint is not None:
                 raise TaskSubmissionRejected("a2a_target_unavailable", "Внешняя система агента A2A больше не доступна.", 404)
             address, auth_type, secret = system.outbound_url, system.outbound_auth_type, system.outbound_token
             source = system.a2a_source
@@ -1078,15 +1075,20 @@ async def _task_client(session_factory, task_id: str, endpoint: str | None = Non
             source = target.a2a_source
         if not address:
             raise TaskSubmissionRejected("a2a_target_unavailable", "Адрес приёма поручения A2A изменился.", 404)
-        connection = ExternalSystem(target.integration_id, target.name, address, auth_type, secret)
+        connection = ExternalSystem(
+            target.integration_id, target.name, address, auth_type, secret,
+            verify_tls=system.verify_tls, source=source,
+        )
     elif system and system.protocol != "rest" and system.outbound_url:
-        connection = ExternalSystem(system.id, system.name, system.outbound_url, system.outbound_auth_type, system.outbound_token)
-        source = system.a2a_source
+        connection = ExternalSystem(
+            system.id, system.name, system.outbound_url, system.outbound_auth_type,
+            system.outbound_token, verify_tls=system.verify_tls, source=system.a2a_source,
+        )
     else:
         raise TaskSubmissionRejected("portal_not_configured", "Внешняя система A2A не настроена для этого поручения.", 404)
     try:
         allow_custom_path = task.a2a_target is not None or (system is not None and system.protocol == "a2a")
-        client = A2AClient(connection, allow_custom_path=allow_custom_path, source=source)
+        client = A2AClient(connection, allow_custom_path=allow_custom_path)
         if task.a2a_target is not None:
             selected_endpoint = task.a2a_target["endpoint"]
             if selected_endpoint != connection.url and (
@@ -1358,28 +1360,14 @@ async def agent_journal(session, agent_id: int, before_id: int | None = None, li
 LLM_CONNECTORS = {"openai_http": "OpenAI-совместимый", "litellm_http": "LiteLLM"}
 
 
-def make_llm(record: AgentLLM | None = None) -> OpenAICompatibleLLM:
-    """Build the client for a model connection, or for the gateway-wide settings."""
-    common = {
-        "timeout": settings.agent_llm_timeout, "max_tokens": settings.agent_llm_max_tokens,
-        "temperature": settings.agent_llm_temperature, "verify_tls": settings.agent_llm_verify_tls,
-        "ca_bundle": settings.agent_llm_ca_bundle,
-    }
-    if record is None:
-        return OpenAICompatibleLLM(
-            base_url=settings.agent_llm_base_url, api_key=settings.agent_llm_api_key.get_secret_value(),
-            model=settings.agent_llm_model, connector=settings.agent_llm_connector, **common,
-        )
+def make_llm(record: AgentLLM) -> OpenAICompatibleLLM:
     return OpenAICompatibleLLM(
         base_url=record.base_url, api_key=record.api_key or "", model=record.model,
-        connector=record.connector,
+        connector=record.connector, timeout=record.timeout_seconds,
+        verify_tls=record.verify_tls, ca_bundle=record.ca_bundle or "",
+        max_tokens=settings.agent_llm_max_tokens, temperature=settings.agent_llm_temperature,
         extra_config={"auth_header_name": record.auth_header_name, "auth_scheme": record.auth_scheme},
-        **common,
     )
-
-
-def default_llm_configured() -> bool:
-    return bool(settings.agent_llm_base_url and settings.agent_llm_model)
 
 
 async def check_llm(record: AgentLLM) -> dict:
@@ -1398,7 +1386,7 @@ async def check_llm(record: AgentLLM) -> dict:
         max_retries = settings.agent_llm_check_max_retries
         for attempt in range(max_retries + 1):
             try:
-                async with asyncio.timeout(settings.agent_llm_timeout):
+                async with asyncio.timeout(client.timeout):
                     response = await client.chat(
                         [{"role": "user", "content": "Hi"}], params={"max_tokens": 8},
                     )
@@ -1423,7 +1411,7 @@ async def check_llm(record: AgentLLM) -> dict:
 
 
 class LLMRegistry:
-    """One cached client per model connection (plus the gateway default).
+    """One cached client per saved model connection.
 
     The record is re-read on every pass so an edited connection replaces its client
     without a restart; the fingerprint keeps unchanged connections reused.
@@ -1431,32 +1419,30 @@ class LLMRegistry:
 
     def __init__(self, session_factory) -> None:
         self.session_factory = session_factory
-        self._clients: dict[str, tuple[str, OpenAICompatibleLLM]] = {}
+        self._clients: dict[int, tuple[tuple, OpenAICompatibleLLM]] = {}
 
     @staticmethod
-    def _fingerprint(key: str, record: AgentLLM | None) -> str:
-        if record is None:
-            return json.dumps([key, settings.agent_llm_connector, settings.agent_llm_base_url, settings.agent_llm_model,
-                               settings.agent_llm_api_key.get_secret_value()])
-        return json.dumps([key, record.connector, record.base_url, record.model, record.api_key or "",
-                           record.auth_header_name, record.auth_scheme])
+    def _fingerprint(record: AgentLLM) -> tuple:
+        return (
+            record.connector, record.base_url, record.model, record.api_key, record.auth_header_name,
+            record.auth_scheme, record.timeout_seconds, record.verify_tls, record.ca_bundle,
+        )
 
     async def client_for(self, llm_id: int | None) -> OpenAICompatibleLLM:
-        record = None
-        if llm_id is not None:
-            async with self.session_factory() as session:
-                record = await session.get(AgentLLM, llm_id)
-        key = "default" if record is None else f"llm:{record.id}"
-        fingerprint = self._fingerprint(key, record)
-        cached = self._clients.get(key)
+        if llm_id is None:
+            raise LLMNotConfiguredError("Выберите LLM-подключение в настройках агента.")
+        async with self.session_factory() as session:
+            record = await session.get(AgentLLM, llm_id)
+        if record is None:
+            raise LLMNotConfiguredError(f"LLM-подключение {llm_id} не найдено. Выберите подключение в настройках агента.")
+        fingerprint = self._fingerprint(record)
+        cached = self._clients.get(llm_id)
         if cached is not None:
             if cached[0] == fingerprint:
                 return cached[1]
             await cached[1].aclose()
         client = make_llm(record)
-        if not client.configured:
-            logger.warning("Agent LLM %s is not configured (base URL and model are required)", key)
-        self._clients[key] = (fingerprint, client)
+        self._clients[llm_id] = (fingerprint, client)
         return client
 
     async def aclose(self) -> None:
@@ -1490,14 +1476,6 @@ async def _loop(step) -> None:
 async def run_agent_worker(session_factory, bot_client) -> None:
     """Own the LLM clients and run the lock-release, event and delivery loops together."""
     registry = LLMRegistry(session_factory)
-    if not default_llm_configured():
-        async with session_factory() as session:
-            any_connection = await session.scalar(select(AgentLLM.id).limit(1))
-        if any_connection is None:
-            logger.warning(
-                "No agent LLM is configured (GATEWAY_AGENT_LLM_* or a model connection in the AI"
-                " section); passes will fail",
-            )
     try:
         async with asyncio.TaskGroup() as group:
             group.create_task(_loop(lambda: release_stale_locks(session_factory)))
