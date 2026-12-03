@@ -193,6 +193,14 @@ async def test_transport_failures_are_retryable():
     assert info.value.code is LLMErrorCode.CONNECTION and info.value.retryable
 
 
+def test_certificate_failure_is_diagnosed_when_transport_only_keeps_error_text():
+    transport_error = httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] self-signed certificate")
+    error = OpenAICompatibleLLM.normalize_error(transport_error)
+    assert error.code is LLMErrorCode.CONNECTION and error.status_code is None
+    assert error.provider_code == "tls_certificate"
+    assert error.provider_message == "Could not verify the LLM endpoint TLS certificate."
+
+
 async def test_chat_returns_portal_response_shape_and_redacts_key():
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/v1/chat/completions"

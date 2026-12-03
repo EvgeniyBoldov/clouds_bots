@@ -1361,6 +1361,12 @@ LLM_CONNECTORS = {"openai_http": "OpenAI-совместимый", "litellm_http"
 
 
 def make_llm(record: AgentLLM) -> OpenAICompatibleLLM:
+    if record.connector not in LLM_CONNECTORS:
+        raise LLMNotConfiguredError("Неизвестный тип LLM-подключения.")
+    if record.auth_scheme not in (None, "raw", "bearer"):
+        raise LLMNotConfiguredError("Неизвестная схема авторизации LLM-подключения.")
+    if not 1 <= record.timeout_seconds <= 600:
+        raise LLMNotConfiguredError("Таймаут LLM-подключения должен быть от 1 до 600 секунд.")
     return OpenAICompatibleLLM(
         base_url=record.base_url, api_key=record.api_key or "", model=record.model,
         connector=record.connector, timeout=record.timeout_seconds,
@@ -1376,11 +1382,15 @@ async def check_llm(record: AgentLLM) -> dict:
     Mirrors the portal's ``ModelHealthChecker``: a 429 proves that the route, the model
     and the credentials are valid, so it is reported as degraded rather than unavailable.
     """
-    client = make_llm(record)
     started = time.monotonic()
 
     def latency() -> int:
         return int((time.monotonic() - started) * 1000)
+
+    try:
+        client = make_llm(record)
+    except LLMNotConfiguredError as exc:
+        return {"status": "unavailable", "latency_ms": latency(), "error": str(exc)}
 
     try:
         max_retries = settings.agent_llm_check_max_retries
@@ -1437,11 +1447,11 @@ class LLMRegistry:
             raise LLMNotConfiguredError(f"LLM-подключение {llm_id} не найдено. Выберите подключение в настройках агента.")
         fingerprint = self._fingerprint(record)
         cached = self._clients.get(llm_id)
-        if cached is not None:
-            if cached[0] == fingerprint:
-                return cached[1]
-            await cached[1].aclose()
+        if cached is not None and cached[0] == fingerprint:
+            return cached[1]
         client = make_llm(record)
+        if cached is not None:
+            await cached[1].aclose()
         self._clients[llm_id] = (fingerprint, client)
         return client
 

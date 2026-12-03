@@ -87,6 +87,8 @@ class AssignmentCallback(BaseModel):
 class PortalClient(RestConnector):
     def __init__(self, system: ExternalSystem, *, legacy: bool = False) -> None:
         self.legacy = legacy
+        if not legacy:
+            system.assignment_source()
         self.base_url = httpx.URL(system.url)
         path = self.base_url.path.rstrip("/")
         if not legacy and not path:

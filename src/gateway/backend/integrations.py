@@ -1,5 +1,6 @@
 import base64
 import binascii
+import re
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
@@ -10,6 +11,7 @@ ExternalProtocol = Literal["rest", "a2a"]
 EXTERNAL_SLUG_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
 A2A_SOURCE_PART = r"[a-z0-9][a-z0-9_-]{0,47}"
 A2A_SOURCE_PATTERN = rf"^{A2A_SOURCE_PART}(:{A2A_SOURCE_PART})?$"
+_AUTHORIZATION_SCHEMES = {"bearer": "Bearer", "token": "Token", "basic": "Basic"}
 
 
 def encode_basic_credentials(value: str) -> str:
@@ -55,15 +57,21 @@ class ExternalSystem:
     def auth_headers(self) -> dict[str, str]:
         if self.auth_type == "none":
             return {}
+        if self.auth_type != "api_key" and self.auth_type not in _AUTHORIZATION_SCHEMES:
+            raise ValueError("Неизвестный тип авторизации внешней системы.")
         if not self._token:
             raise ValueError("Токен внешней системы отсутствует.")
+        if any(not 33 <= ord(char) <= 126 for char in self._token):
+            raise ValueError("Учётные данные внешней системы содержат недопустимые символы.")
         if self.auth_type == "api_key":
             return {"X-API-Key": self._token}
-        return {"Authorization": f"{self.auth_type.title()} {self._token}"}
+        return {"Authorization": f"{_AUTHORIZATION_SCHEMES[self.auth_type]} {self._token}"}
 
     def assignment_source(self) -> dict[str, str]:
         if self.source is None:
             raise ValueError("Укажите идентификатор источника в настройках внешней системы.")
+        if not re.fullmatch(A2A_SOURCE_PATTERN, self.source):
+            raise ValueError("Некорректный идентификатор источника внешней системы.")
         kind, separator, identifier = self.source.partition(":")
         return {"type": kind, "id": identifier} if separator else {"id": kind}
 

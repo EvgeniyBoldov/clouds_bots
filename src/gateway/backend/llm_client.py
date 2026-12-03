@@ -182,6 +182,9 @@ def _connection_diagnostic(exc: Exception | httpx.Response) -> tuple[str | None,
             if code is not None:
                 return code, f"Connection to the LLM endpoint failed ({code})."
         cause = cause.__cause__
+    # Depending on the transport, HTTPX may keep only the OpenSSL error text.
+    if "CERTIFICATE_VERIFY_FAILED" in str(exc):
+        return "tls_certificate", "Could not verify the LLM endpoint TLS certificate."
     return None, None
 
 

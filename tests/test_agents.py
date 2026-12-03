@@ -1315,6 +1315,173 @@ async def test_a2a_uses_saved_auth_without_a_source_override(world, auth_type, t
     assert world.portal.polls == [task.task_id]
 
 
+@pytest.fixture(params=["absent", "broken", "plausible"])
+def connection_environment(request, monkeypatch):
+    legacy_settings = {
+        "GATEWAY_AGENT_LLM_BASE_URL": ("ftp://broken.invalid", "https://llm.test/v1"),
+        "GATEWAY_AGENT_LLM_MODEL": ("bad-model", "gpt-4o-mini"),
+        "GATEWAY_AGENT_LLM_API_KEY": ("bad-env-key", "sk-llm-secret"),
+        "GATEWAY_AGENT_LLM_CONNECTOR": ("unknown", "litellm_http"),
+        "GATEWAY_AGENT_LLM_TIMEOUT": ("bad-timeout", "1"),
+        "GATEWAY_AGENT_LLM_VERIFY_TLS": ("bad-flag", "false"),
+        "GATEWAY_AGENT_LLM_CA_BUNDLE": ("/missing-ca.pem", "/env-ca.pem"),
+        "A2A_API_URL": ("ftp://broken.invalid", "https://portal.test"),
+        "A2A_TOKEN": ("bad-env-token", "portal-token"),
+        "GATEWAY_KOPATYCH_CONNECTOR_ID": ("broken", "express"),
+        "GATEWAY_KOPATYCH_USER_TOKENS": ("not-json", "{}"),
+        "HTTPS_PROXY": ("bad://proxy.invalid", "http://proxy.invalid:8080"),
+        "ALL_PROXY": ("bad://proxy.invalid", "http://proxy.invalid:8080"),
+    }
+    for name, (broken, plausible) in legacy_settings.items():
+        monkeypatch.delenv(name, raising=False)
+        if request.param != "absent":
+            monkeypatch.setenv(name, broken if request.param == "broken" else plausible)
+    monkeypatch.setattr(agents, "settings", type(main.settings)(_env_file=None))
+
+
+@pytest.mark.usefixtures("connection_environment")
+@pytest.mark.parametrize("damage", [
+    pytest.param({"outbound_url": None}, id="missing-url"),
+    pytest.param({"outbound_url": "ftp://portal.test/tasks"}, id="invalid-url"),
+    pytest.param({"outbound_token": None}, id="missing-token"),
+    pytest.param({"outbound_token": "broken\r\nheader"}, id="malformed-token"),
+    pytest.param({"outbound_auth_type": "unknown"}, id="unknown-auth-type"),
+    pytest.param({"a2a_source": "broken\r\nheader"}, id="malformed-source"),
+])
+async def test_a2a_corrupted_db_configuration_stops_before_http(world, monkeypatch, damage):
+    _, task = await delegate(world)
+    async with world.sessions.begin() as session:
+        await session.execute(update(NotificationIntegration).where(
+            NotificationIntegration.id == world.system_id,
+        ).values(**damage))
+
+    def unexpected_request(request):
+        pytest.fail(f"Invalid A2A configuration reached HTTP: {request.url}")
+
+    monkeypatch.setattr(world.portal, "handler", unexpected_request)
+    await deliver_all(world, world.botx)
+    async with world.sessions() as session:
+        stored = await session.get(AgentTask, task.id)
+        action = await one(session, AgentAction, AgentAction.kind == "submit_task")
+        assert stored.status == "delivery_failed" and stored.result["error"]["code"] == "portal_not_configured"
+        assert action.status == "failed" and action.attempts == 1
+        assert not await fetch(session, AgentAction, AgentAction.kind == "poll_task")
+
+
+@pytest.mark.usefixtures("connection_environment")
+async def test_a2a_bad_saved_token_on_submit_and_poll_recovers_using_db(world, monkeypatch):
+    _, task = await delegate(world)
+    observed = []
+    portal_handler = world.portal.handler
+
+    def reject_wrong_token(request):
+        authorization = request.headers.get("Authorization")
+        observed.append((request.method, authorization))
+        if authorization != "Bearer portal-token":
+            return httpx.Response(401, json={"detail": "Invalid A2A credentials"})
+        return portal_handler(request)
+
+    monkeypatch.setattr(world.portal, "handler", reject_wrong_token)
+    for kind, failed_status in (("submit_task", "delivery_failed"), ("poll_task", "poll_failed")):
+        async with world.sessions.begin() as session:
+            system = await session.get(NotificationIntegration, world.system_id)
+            system.outbound_token = "wrong-db-token"
+            if kind == "poll_task":
+                poll = await one(session, AgentAction, AgentAction.kind == kind)
+                poll.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+        await deliver_all(world, world.botx)
+        async with world.sessions.begin() as session:
+            stored = await session.get(AgentTask, task.id)
+            action = await one(session, AgentAction, AgentAction.kind == kind)
+            assert stored.status == failed_status
+            assert action.status == "failed" and action.attempts == 1
+            assert "Invalid A2A credentials" in action.last_error
+            system = await session.get(NotificationIntegration, world.system_id)
+            system.outbound_token = "portal-token"
+            await agents.retry_action(session, action.id)
+        await deliver_all(world, world.botx)
+
+    assert observed == [
+        ("POST", "Bearer wrong-db-token"), ("POST", "Bearer portal-token"),
+        ("GET", "Bearer wrong-db-token"), ("GET", "Bearer portal-token"),
+    ]
+    assert list(world.portal.accepted) == [task.task_id]
+
+
+@pytest.mark.usefixtures("connection_environment")
+async def test_a2a_removed_system_stops_polling_without_resubmitting(world, monkeypatch):
+    _, task = await delegate(world)
+    await deliver_all(world, world.botx)
+    async with world.sessions.begin() as session:
+        await session.delete(await session.get(NotificationIntegration, world.system_id))
+
+    def unexpected_request(request):
+        pytest.fail(f"Removed A2A connection reached HTTP: {request.url}")
+
+    monkeypatch.setattr(world.portal, "handler", unexpected_request)
+    await make_actions_due(world)
+    await deliver_all(world, world.botx)
+    async with world.sessions() as session:
+        stored = await session.get(AgentTask, task.id)
+        assert stored.status == "poll_failed" and stored.result["error"]["code"] == "portal_not_configured"
+    assert not world.portal.polls and len(world.portal.requests) == 1
+
+
+@pytest.mark.usefixtures("connection_environment")
+@pytest.mark.parametrize(("damage", "error", "requests_before_repair"), [
+    ({"base_url": "ftp://llm.test/v1"}, "Invalid LLM base URL", 0),
+    ({"ca_bundle": "invalid PEM"}, "Некорректный PEM", 0),
+    ({"connector": "unknown"}, "тип LLM-подключения", 0),
+    ({"auth_scheme": "bad"}, "схема авторизации", 0),
+    ({"timeout_seconds": 0}, "Таймаут", 0),
+    ({"api_key": "broken\r\nheader"}, "Invalid LLM authentication header value", 0),
+    ({"api_key": None}, "llm_authentication", 1),
+    ({"api_key": "wrong-db-key"}, "llm_authentication", 1),
+])
+async def test_llm_corrupted_db_configuration_does_not_fallback(world, damage, error, requests_before_repair):
+    llm = await create_llm(world)
+    async with world.sessions.begin() as session:
+        agent = await session.get(Agent, world.agent_id)
+        agent.llm_id = llm["id"]
+
+    registry = agents.LLMRegistry(world.sessions)
+    try:
+        await registry.client_for(llm["id"])
+        async with world.sessions.begin() as session:
+            record = await session.get(AgentLLM, llm["id"])
+            original = {field: getattr(record, field) for field in damage}
+            for field, value in damage.items():
+                setattr(record, field, value)
+        if requests_before_repair:
+            world.llm_endpoint.scripted = [httpx.Response(401, json={"error": {"message": "Invalid key"}})]
+
+        await message(world, world.chat_a, "запусти поручение")
+        assert await agents.process_next_event(world.sessions, registry)
+        assert len(world.llm_endpoint.requests) == requests_before_repair
+        if requests_before_repair:
+            headers = world.llm_endpoint.requests[0]["headers"]
+            assert headers.get("x-litellm-api-key") == damage.get("api_key")
+        else:
+            async with admin_client() as admin:
+                check = (await admin.post(f"/api/v1/admin/llms/{llm['id']}/check")).raise_for_status().json()
+            assert check["status"] == "unavailable" and error in check["error"]
+            assert not world.llm_endpoint.requests
+        async with world.sessions.begin() as session:
+            failed = await one(session, AgentPass)
+            assert failed.status == "error" and error in failed.error
+            assert not await fetch(session, AgentAction)
+            record = await session.get(AgentLLM, llm["id"])
+            for field, value in original.items():
+                setattr(record, field, value)
+            await agents.retry_event(session, failed.event_id)
+        assert await agents.process_next_event(world.sessions, registry)
+        assert world.llm_endpoint.requests[-1]["headers"]["x-litellm-api-key"] == "sk-llm-secret"
+        async with world.sessions() as session:
+            assert (await one(session, AgentPass)).status == "decision_saved"
+    finally:
+        await registry.aclose()
+
+
 async def test_a2a_agents_exist_only_on_a2a_systems_and_inherit_the_connection(world):
     systems = "/api/v1/admin/notification-integrations"
     system_url = f"{systems}/{world.system_id}"
