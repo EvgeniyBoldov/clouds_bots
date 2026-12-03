@@ -268,7 +268,6 @@ class A2AClient:
     async def _request(
         self, method: str, url: str, task_id: str, *, payload: dict | None = None,
     ) -> httpx.Response:
-        logger.info("A2A request %s %s task_id=%r", method, url, task_id)
         exchange_id = uuid4().hex if logger.isEnabledFor(logging.DEBUG) else None
         headers = self.headers | {"Cache-Control": "no-cache"} if method == "GET" else self.headers
         started = time.monotonic()
@@ -289,10 +288,11 @@ class A2AClient:
                         request.headers.raw, request.content.decode("utf-8"),
                     )
                 stage = "send"
+                logger.info("A2A request %s %s task_id=%r", method, url, task_id)
                 response = await client.send(request)
         except (httpx.RequestError, httpx.InvalidURL, ValueError, asyncio.CancelledError) as exc:
-            logger.warning("A2A request failed %s %s task_id=%r error=%s elapsed=%.3fs",
-                           method, url, task_id, type(exc).__name__, time.monotonic() - started)
+            logger.warning("A2A request failed %s %s task_id=%r stage=%s error=%s elapsed=%.3fs",
+                           method, url, task_id, stage, type(exc).__name__, time.monotonic() - started)
             logger.debug("A2A HTTP exchange failed exchange_id=%s task_id=%r stage=%s error=%r",
                          exchange_id, task_id, stage, exc, exc_info=True)
             raise
@@ -638,6 +638,9 @@ async def process_next_event(session_factory, llm) -> bool:
     try:
         return await commit_decision(session_factory, snapshot, token, decision, model)
     except LLMOutputError as exc:
+        if decision.task is not None:
+            logger.warning("A2A task not queued pass_id=%s event_id=%s target_id=%s reason=%s",
+                           snapshot["pass_id"], snapshot["event_id"], decision.task.target, exc)
         await finish_pass(session_factory, snapshot, token, error=describe_error(exc))
         return True
 
@@ -682,8 +685,13 @@ async def run_pass(session_factory, llm, snapshot: dict) -> tuple[AgentDecision,
             decision.message = (cleaned.strip() or None) if cleaned is not None else None
             if decision.task is not None:
                 if targets is None and decision.task.target is not None:
+                    logger.warning("A2A decision rejected pass_id=%s attempt=%d reason=unexpected_target target_id=%s",
+                                   snapshot["pass_id"], attempt, decision.task.target)
                     raise ValueError("Используйте прежний формат поручения без target.")
                 if targets is not None and decision.task.target not in target_ids:
+                    logger.warning("A2A decision rejected pass_id=%s attempt=%d reason=target_not_allowed "
+                                   "target_id=%s allowed_target_ids=%s",
+                                   snapshot["pass_id"], attempt, decision.task.target, sorted(target_ids))
                     raise ValueError("Поручение требует target из списка доступных внешних агентов A2A.")
             return decision, llm.model
         except LLMProviderError as exc:
@@ -936,7 +944,8 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
             ))
         if decision.task is not None:
             if initiator is None:
-                logger.error("Agent pass %s proposed a task without a confirmed initiator", pass_.id)
+                logger.warning("A2A task not queued pass_id=%s event_id=%s reason=missing_initiator",
+                               pass_.id, event.id)
             else:
                 task = AgentTask(
                     task_id=f"{TASK_ID_PREFIX}{uuid4().hex}", conversation_id=conversation.conversation_id,
@@ -958,8 +967,16 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
                 ))
         event.status, event.lock_token, event.locked_at, event.processed_at = "done", None, None, now
     if queued_task_id is not None:
-        logger.debug("A2A task queued pass_id=%s event_id=%s task_id=%r integration_id=%s target=%r",
-                     snapshot["pass_id"], snapshot["event_id"], queued_task_id, system_id, a2a_target)
+        logger.info("A2A task queued pass_id=%s event_id=%s task_id=%r integration_id=%s target_id=%s",
+                    snapshot["pass_id"], snapshot["event_id"], queued_task_id, system_id, decision.task.target)
+    elif decision.task is None:
+        targets = snapshot["a2a_targets"]
+        logger.info(
+            "A2A task not queued pass_id=%s event_id=%s agent_id=%s reason=%s allowed_target_ids=%s",
+            snapshot["pass_id"], snapshot["event_id"], snapshot["agent_id"],
+            "no_allowed_targets" if targets == [] else "model_returned_no_task",
+            None if targets is None else [target["id"] for target in targets],
+        )
     logger.info(
         "Agent pass %s saved: event %s (%s) revision %s message=%s task=%s wake=%s",
         snapshot["pass_id"], snapshot["event_id"], snapshot["kind"], snapshot["revision"],
@@ -1125,11 +1142,16 @@ async def _task_client(session_factory, task_id: str, endpoint: str | None = Non
 
 
 async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
+    logger.info("A2A submission started pass_id=%s action_id=%s task_id=%r attempt=%s",
+                snapshot["pass_id"], snapshot["id"], snapshot["task_id"], snapshot["attempts"])
+    stage = "resolve_connection"
     try:
         task, client = await _task_client(session_factory, snapshot["task_id"])
+        stage = "prepare_payload"
         body = task_payload(task, client.source)
         recovered = False
         if snapshot["payload"].get("recover_before_polling"):
+            stage = "recover_poll"
             try:
                 await client.poll(task.task_id, task.conversation_id)
                 recovered = True
@@ -1137,6 +1159,7 @@ async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
                 if exc.status_code != 404:
                     raise
         if not recovered:
+            stage = "submit"
             try:
                 await client.submit(body)
             except TaskSubmissionRejected as exc:
@@ -1154,8 +1177,11 @@ async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
                 body["user"]["mail"] = mail
                 await client.submit(body)
     except TaskSubmissionRejected as exc:
-        logger.debug("A2A submission rejected action_id=%s task_id=%r status=%s code=%r detail=%r",
-                     snapshot["id"], snapshot["task_id"], exc.status_code, exc.code, exc.message, exc_info=True)
+        http_status = exc.status_code if stage in {"submit", "recover_poll"} else None
+        logger.warning("A2A submission rejected pass_id=%s action_id=%s task_id=%r stage=%s "
+                       "http_status=%s code=%r",
+                       snapshot["pass_id"], snapshot["id"], snapshot["task_id"], stage, http_status, exc.code)
+        logger.debug("A2A rejection detail task_id=%r detail=%r", snapshot["task_id"], exc.message, exc_info=True)
         return await _reject_task(session_factory, snapshot, token, exc.code, exc.message)
     except Exception as exc:
         logger.debug("A2A submission failed action_id=%s task_id=%r error=%r",
@@ -1163,9 +1189,13 @@ async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
         error = f"{type(exc).__name__}: {exc}"[:2000]
         if snapshot["attempts"] < settings.agent_task_max_attempts:
             # Same interval growth as the portal's sender: 5 * 2**(attempts-1) seconds.
-            await _reschedule_action(session_factory, snapshot, token, error, min(5 * 2 ** (snapshot["attempts"] - 1), 3600))
-            logger.warning("Agent task %s submission failed (attempt %s): %s", snapshot["task_id"], snapshot["attempts"], error)
+            delay = min(5 * 2 ** (snapshot["attempts"] - 1), 3600)
+            await _reschedule_action(session_factory, snapshot, token, error, delay)
+            logger.warning("A2A submission retry scheduled task_id=%r stage=%s attempt=%s delay_s=%s error=%s",
+                           snapshot["task_id"], stage, snapshot["attempts"], delay, type(exc).__name__)
             return True
+        logger.warning("A2A submission attempts exhausted task_id=%r stage=%s attempts=%s error=%s",
+                       snapshot["task_id"], stage, snapshot["attempts"], type(exc).__name__)
         return await _reject_task(session_factory, snapshot, token, "delivery_failed",
                                   "Исполнитель A2A не принял поручение после нескольких попыток.")
     async with session_factory.begin() as session:
@@ -1183,8 +1213,8 @@ async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
             ))
         action.status, action.lock_token, action.locked_at = "completed", None, None
         action.last_error, action.completed_at = None, _now()
-    logger.debug("A2A submission recorded task_id=%r action_id=%s recovered=%s",
-                 task.task_id, snapshot["id"], recovered)
+    logger.info("A2A submission recorded pass_id=%s action_id=%s task_id=%r task_status=%s recovered=%s",
+                snapshot["pass_id"], snapshot["id"], task.task_id, current.status if current else None, recovered)
     return True
 
 

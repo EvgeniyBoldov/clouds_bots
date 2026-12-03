@@ -364,7 +364,28 @@ async def delegate(world, text="задача", **kwargs) -> tuple[ScriptedLLM, A
 # --------------------------------------------------------------------------------------
 
 
-async def test_agent_answers_two_dialogs_delegates_and_wakes_on_all_three_reasons(world):
+@pytest.mark.parametrize(("configured", "reason"), [
+    (False, "model_returned_no_task"),
+    (True, "no_allowed_targets"),
+])
+async def test_a2a_logs_when_model_only_returns_a_message(world, caplog, configured, reason):
+    caplog.set_level(logging.INFO, logger=agents.logger.name)
+    async with world.sessions.begin() as session:
+        agent = await session.get(Agent, world.agent_id)
+        agent.a2a_targets_configured = configured
+    await message(world, world.chat_a, "Поставь задачу")
+    llm = ScriptedLLM({"message": "Invalid credentials", "task": None})
+    await process(world, llm, world.botx)
+    assert world.botx.sent[-1].body == "Invalid credentials"
+    assert not world.portal.requests
+    assert "A2A task not queued" in caplog.text and f"reason={reason}" in caplog.text
+    assert "A2A submission started" not in caplog.text
+    async with world.sessions() as session:
+        assert not await fetch(session, AgentTask)
+
+
+async def test_agent_answers_two_dialogs_delegates_and_wakes_on_all_three_reasons(world, caplog):
+    caplog.set_level(logging.INFO, logger=agents.logger.name)
     wake_at = in_an_hour()
     llm = ScriptedLLM(
         {"message": "Сейчас спрошу Почемучку.", "task": {"text": "Сколько VPN-подключений было вчера?"}},
@@ -414,6 +435,11 @@ async def test_agent_answers_two_dialogs_delegates_and_wakes_on_all_three_reason
 
     async with world.sessions() as session:
         task = await one(session, AgentTask)
+        assert f"A2A task queued pass_id={task.pass_id}" in caplog.text
+        assert f"A2A submission started pass_id={task.pass_id}" in caplog.text
+        assert "A2A request POST https://portal.test/api/v1/a2a/tasks" in caplog.text
+        assert f"A2A submission recorded pass_id={task.pass_id}" in caplog.text
+        assert "reason=model_returned_no_task" in caplog.text
         assert task.status == "submitted" and task.initiator_huid == world.user_a
         assert task.conversation_id == conv_a and task.external_system_id == world.system_id
         assert task.initiator_identity == {"ad_login": "alice", "ad_domain": "corp"}
@@ -988,15 +1014,17 @@ async def test_task_submission_gives_up_after_bounded_attempts_and_wakes_the_age
         (httpx.Response(409, json={"detail": {"code": "task_conflict", "message": "конфликт"}}), "task_conflict"),
         (httpx.Response(422, json={"detail": {"code": "validation_error", "message": "невалидно"}}), "validation_error"),
         (httpx.Response(404), "rejected"),
+        (httpx.Response(401, json={"detail": "Invalid A2A credentials"}), "rejected"),
         (httpx.Response(503, json={"detail": {"code": "a2a_result_route_unavailable", "message": "нет маршрута"}}),
          "a2a_result_route_unavailable"),
     ],
 )
-async def test_task_submission_permanent_rejections_are_not_retried(world, response, code):
+async def test_task_submission_permanent_rejections_are_not_retried(world, response, code, caplog):
     world.portal.scripted = [response]
     _llm, task = await delegate(world)
     await deliver_all(world, world.botx)
     assert len(world.portal.requests) == 1
+    assert f"stage=submit http_status={response.status_code} code={code!r}" in caplog.text
     async with world.sessions() as session:
         stored = await session.get(AgentTask, task.id)
         assert stored.status == "delivery_failed"
@@ -1347,7 +1375,8 @@ def connection_environment(request, monkeypatch):
     pytest.param({"outbound_auth_type": "unknown"}, id="unknown-auth-type"),
     pytest.param({"a2a_source": "broken\r\nheader"}, id="malformed-source"),
 ])
-async def test_a2a_corrupted_db_configuration_stops_before_http(world, monkeypatch, damage):
+async def test_a2a_corrupted_db_configuration_stops_before_http(world, monkeypatch, damage, caplog):
+    caplog.set_level(logging.INFO, logger=agents.logger.name)
     _, task = await delegate(world)
     async with world.sessions.begin() as session:
         await session.execute(update(NotificationIntegration).where(
@@ -1359,6 +1388,8 @@ async def test_a2a_corrupted_db_configuration_stops_before_http(world, monkeypat
 
     monkeypatch.setattr(world.portal, "handler", unexpected_request)
     await deliver_all(world, world.botx)
+    assert "stage=resolve_connection http_status=None code='portal_not_configured'" in caplog.text
+    assert "A2A request POST" not in caplog.text
     async with world.sessions() as session:
         stored = await session.get(AgentTask, task.id)
         action = await one(session, AgentAction, AgentAction.kind == "submit_task")
