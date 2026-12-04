@@ -99,7 +99,7 @@ def _identifier(value: object) -> uuid.UUID:
 
 @collector.default_message_handler
 async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
-    """Persist every ordinary message; reply to DMs and structured bot mentions in groups."""
+    """Persist messages and route group commands, mentions and replies."""
     bot_id = _identifier(message.bot.id)
     chat_id = _identifier(message.chat.id)
     user_id = str(message.sender.huid)
@@ -110,7 +110,11 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
     body = message.body
     # IncomingMessage exposes structured mention entities; never infer mentions from plain text.
     mentions = message.mentions
-    is_mentioned = any(str(mention.entity_id) == str(bot_id) for mention in getattr(mentions, "contacts", ()))
+    is_mentioned = any(
+        str(mention.entity_id) == str(bot_id)
+        for mention_type in ("contacts", "users")
+        for mention in getattr(mentions, mention_type, ())
+    )
     reply = message.reply
     is_reply_to_bot = bool(reply and str(reply.author_id) == str(bot_id))
     from .chats import PERSONAL_TYPES, lock_chat, record_chat
@@ -121,7 +125,7 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
     is_group = not personal
     user_huid = _identifier(message.sender.huid) if personal else None
     from gateway.bots.base import get_template, message_command
-    from gateway.main import Session
+    from gateway.db import Session
 
     from .models import Bot as BotRecord
     from .models import InboundEvent, InternalBot, Job, Message, UserGrant

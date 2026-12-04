@@ -174,7 +174,7 @@ def _identity_error(exc: httpx.HTTPStatusError) -> str | None:
 
 
 async def _resolve_sender_mail(request: HandlerRequest) -> str | None:
-    from gateway.main import Session
+    from gateway.db import Session
 
     login, domain = request.metadata.get("sender_ad_login"), request.metadata.get("sender_ad_domain")
     if not (login and domain):
@@ -234,7 +234,7 @@ async def admit_assignment(request: HandlerRequest) -> str | None:
     if client is None:
         return "Подключение Копатыча к Почемучке не настроено."
 
-    from gateway.main import Session
+    from gateway.db import Session
 
     bot_id, chat_id = UUID(request.bot_id), UUID(request.chat_id)
     account_id = None if request.metadata.get("test_chat") else bot_id
@@ -338,7 +338,7 @@ async def cancel_assignment(request: HandlerRequest) -> str | None:
 
 
 async def _handle_assignment_reply(request: HandlerRequest, *, cancel: bool = False) -> str | None:
-    from gateway.main import Session
+    from gateway.db import Session
 
     reply_id = _uuid((request.metadata.get("reply") or {}).get("message_id"))
     if reply_id is None or (not cancel and not request.metadata.get("is_reply_to_bot")):

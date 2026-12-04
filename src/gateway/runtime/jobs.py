@@ -1,0 +1,440 @@
+"""Background delivery loop: claim a job, run its handler and persist the outcome.
+
+The loop itself only claims work and records results. Per-kind behaviour lives in
+small handlers registered in ``_HANDLERS``; retry classification and payload
+persistence are separate so new job types do not grow the loop again.
+"""
+import asyncio
+import logging
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import or_, select, update
+
+from .. import db
+from ..backend import assignments, botx_client
+from ..backend.chats import personal_chat_for_user, record_chat
+from ..backend.config import settings
+from ..backend.models import Bot, BotTestChat, Chat, InternalBot, Job
+from ..backend.test_chat import save_reply
+from ..services.identity import botx_user_huid
+from . import dispatch
+
+logger = logging.getLogger("gateway")
+
+
+@dataclass
+class JobExecution:
+    """Mutable state of one claimed job as it moves through its handler."""
+
+    job_id: int
+    bot_id: uuid.UUID
+    chat_id: uuid.UUID
+    payload: dict
+    attempts: int
+    output: str = ""
+    delivered_message_id: uuid.UUID | None = None
+    created_chat_id: uuid.UUID | None = None
+    created_members: list[dict] | None = None
+    reply_to_log: str | None = None
+    reply_id: uuid.UUID | None = None
+    test_reply: str | None = None
+
+    @property
+    def kind(self) -> str | None:
+        return self.payload.get("kind")
+
+    @property
+    def user_huid(self) -> str | None:
+        return self.payload.get("user_huid") if self.kind == "notification" else None
+
+
+@dataclass
+class JobOutcome:
+    status: str
+    delivery_error: str | None = None
+    retry_at: datetime | None = None
+
+
+JobHandler = Callable[
+    [JobExecution, object, object, object], Awaitable[None]
+]
+
+
+async def deliver_notification(
+    bot_id: uuid.UUID,
+    chat_id: uuid.UUID,
+    text: str,
+    cts_url: str,
+    secret_key: str,
+) -> None:
+    """Send a notification straight to CTS through the gateway's own BotX client."""
+    async with botx_client.BotXClient(
+        bot_id=bot_id, cts_url=cts_url, secret_key=secret_key
+    ) as client:
+        await client.send_notification(chat_id, text)
+
+
+async def process_create_chat_job(
+    session_factory, payload: dict
+) -> tuple[uuid.UUID, list[dict]]:
+    """Создать чат по заданию: резолвит почты, создаёт чат, назначает админов.
+
+    Возвращает (chat_id, участники). Весь исходный JSON сохраняется в карточке
+    чата (``settings``), откуда бот читает данные в будущих сообщениях.
+    """
+    request = payload["request"]
+    bot_id = uuid.UUID(payload["bot_id"])
+    async with session_factory() as session:
+        bot = await session.get(Bot, bot_id)
+        if not bot or not bot.enabled or not bot.cts_url or not bot.secret_key:
+            raise ValueError("Chat-creation BotX is unavailable")
+    members: list[dict] = []
+    async with botx_client.BotXClient(
+        bot_id=bot_id, cts_url=bot.cts_url, secret_key=bot.secret_key
+    ) as client:
+        for user in request["users"]:
+            resolved = await client.find_user_by_email(user["mail"])
+            if resolved is None:
+                raise ValueError(f"User {user['mail']} was not found on this eXpress server")
+            members.append({
+                "mail": user["mail"],
+                "user_huid": str(botx_user_huid(resolved)),
+                "role": user["role"],
+            })
+        chat_id = await client.create_chat(
+            request["chat_name"],
+            "group_chat",
+            [uuid.UUID(member["user_huid"]) for member in members],
+        )
+        admins = [uuid.UUID(member["user_huid"]) for member in members if member["role"] == "admin"]
+        if admins:
+            await client.add_chat_admins(chat_id, admins)
+    async with session_factory.begin() as session:
+        chat = await record_chat(session, bot_id, chat_id, "group")
+        chat.settings = {
+            **chat.settings,
+            "create_request": request,
+            "create_members": members,
+        }
+    return chat_id, members
+
+
+def _botx_unavailable(exc: Exception) -> bool:
+    """Доступность CTS: таймауты, обрывы связи и серверные ошибки — лечится повтором."""
+    if isinstance(
+        exc, (botx_client.BotXConnectionError, botx_client.BotXTimeoutError, TimeoutError)
+    ):
+        return True
+    return isinstance(exc, botx_client.BotXHTTPError) and exc.status_code >= 500
+
+
+def _classify_failure(
+    exc: Exception, attempts: int, user_huid: str | None
+) -> JobOutcome:
+    if _botx_unavailable(exc):
+        # Доступность BotX: повторяем с нарастающей паузой, пока CTS
+        # не ответит; задание не теряется.
+        return JobOutcome(
+            "pending",
+            "botx_unavailable",
+            datetime.now(UTC) + timedelta(seconds=min(15 * 2 ** max(attempts - 1, 0), 300)),
+        )
+    if isinstance(exc, botx_client.BotXHTTPError) and exc.status_code in {401, 403}:
+        # Авторизация отклонена CTS: повторы бессмысленны.
+        return JobOutcome(
+            "failed",
+            "botx_unauthorized" if exc.status_code == 401 else "botx_forbidden",
+        )
+    outcome = JobOutcome(
+        "pending" if attempts < 3 else "failed",
+        "timeout" if isinstance(exc, TimeoutError) else "send_failed",
+    )
+    if user_huid and isinstance(exc, botx_client.BotXHTTPError) and exc.status_code == 404:
+        outcome.delivery_error = "chat_not_found"
+    return outcome
+
+
+async def _run_test_message(
+    execution: JobExecution, session, bot_client, session_factory
+) -> None:
+    async with session.begin():
+        test_chat = await session.get(BotTestChat, execution.chat_id)
+        internal_bot = (
+            await session.get(InternalBot, test_chat.internal_bot_id)
+            if test_chat
+            else None
+        )
+    if internal_bot is not None:
+        execution.test_reply = await dispatch.dispatch_queued_message(
+            internal_bot, execution.bot_id, execution.chat_id, execution.payload,
+            session=session,
+        )
+
+
+async def _run_assignment_event(
+    execution: JobExecution, session, bot_client, session_factory
+) -> None:
+    execution.delivered_message_id = await assignments.deliver_assignment_event(
+        session_factory, bot_client, execution.payload
+    )
+
+
+async def _run_create_chat(
+    execution: JobExecution, session, bot_client, session_factory
+) -> None:
+    execution.created_chat_id, execution.created_members = await process_create_chat_job(
+        session_factory, execution.payload
+    )
+
+
+async def _run_template_message(
+    execution: JobExecution, session, bot_client, session_factory
+) -> None:
+    async with session.begin():
+        internal_bot = await session.scalar(
+            select(InternalBot).where(InternalBot.botx_id == execution.bot_id)
+        )
+    if (
+        internal_bot is None
+        or (
+            execution.payload.get("internal_bot_id")
+            and execution.payload["internal_bot_id"] != str(internal_bot.id)
+        )
+        or (execution.payload.get("is_group") and not internal_bot.groups_enabled)
+    ):
+        return
+    execution.output = await dispatch.dispatch_queued_message(
+        internal_bot, execution.bot_id, execution.chat_id, execution.payload,
+        session=session,
+    )
+
+
+async def _run_plain_text(
+    execution: JobExecution, session, bot_client, session_factory
+) -> None:
+    execution.output = execution.payload["text"]
+
+
+_HANDLERS: dict[str | None, JobHandler] = {
+    "test_message": _run_test_message,
+    "assignment_event": _run_assignment_event,
+    "create_chat": _run_create_chat,
+    "summary": _run_template_message,
+    "message": _run_template_message,
+}
+
+
+async def _ensure_clean(session) -> None:
+    """Discard a read-only auto-begun transaction before opening a write one.
+
+    Handlers pass the worker session to ``dispatch``, whose reads auto-begin a
+    transaction. ``session.begin()`` would then raise "A transaction is already
+    begun"; the pending transaction is read-only, so rolling it back is safe.
+    """
+    if session.in_transaction():
+        await session.rollback()
+
+
+async def _deliver(execution: JobExecution, session, bot_client) -> None:
+    if not execution.output:
+        return
+    if execution.kind == "notification":
+        await _ensure_clean(session)
+        async with session.begin():
+            bot_record = await session.get(Bot, execution.bot_id)
+            if (
+                not bot_record
+                or not bot_record.enabled
+                or not bot_record.cts_url
+                or not bot_record.secret_key
+            ):
+                raise ValueError("Notification BotX is unavailable")
+            if execution.user_huid:
+                execution.chat_id = await personal_chat_for_user(
+                    session, bot_record, uuid.UUID(execution.user_huid)
+                )
+            cts_url, secret_key = bot_record.cts_url, bot_record.secret_key
+        await asyncio.wait_for(
+            deliver_notification(
+                execution.bot_id,
+                execution.chat_id,
+                execution.output,
+                cts_url,
+                secret_key,
+            ),
+            timeout=30,
+        )
+    else:
+        execution.reply_to_log = execution.output
+        execution.reply_id = await asyncio.wait_for(
+            bot_client.send_message(
+                bot_id=execution.bot_id,
+                chat_id=execution.chat_id,
+                body=execution.output,
+            ),
+            timeout=20,
+        )
+
+
+async def _persist(
+    session, execution: JobExecution, outcome: JobOutcome
+) -> None:
+    await _ensure_clean(session)
+    async with session.begin():
+        record = await session.get(Job, execution.job_id)
+        if not record:
+            return
+        if execution.kind == "test_message":
+            if outcome.status == "failed":
+                execution.test_reply = (
+                    "Не удалось обработать сообщение. "
+                    "Подробности в журнале шлюза."
+                )
+            if execution.test_reply:
+                await save_reply(
+                    session, execution.chat_id, execution.test_reply,
+                    delivery_key=f"job:{execution.job_id}",
+                )
+        if execution.delivered_message_id is not None:
+            await assignments.record_assignment_delivery(
+                session, execution.payload, execution.delivered_message_id
+            )
+        if execution.kind == "message" and outcome.status == "failed":
+            await assignments.mark_admission_failed(
+                session, execution.bot_id, execution.payload.get("message_id")
+            )
+        if outcome.delivery_error == "chat_not_found":
+            await session.execute(update(Chat).where(
+                Chat.bot_id == execution.bot_id,
+                Chat.chat_id == execution.chat_id,
+                Chat.user_huid == uuid.UUID(execution.user_huid),
+            ).values(available=False))
+        record.status = outcome.status
+        record.retry_at = outcome.retry_at
+        if execution.kind == "notification":
+            record.chat_id = execution.chat_id
+        if execution.kind == "create_chat":
+            if execution.created_chat_id is not None:
+                record.chat_id = execution.created_chat_id
+            record.payload = {
+                **execution.payload,
+                **(
+                    {
+                        "chat_id": str(execution.created_chat_id),
+                        "members": execution.created_members,
+                    }
+                    if execution.created_chat_id is not None
+                    else {}
+                ),
+                **(
+                    {"delivery_error": outcome.delivery_error}
+                    if outcome.delivery_error
+                    else {}
+                ),
+                **(
+                    {"delivered_at": datetime.now(UTC).isoformat()}
+                    if outcome.status == "completed"
+                    else {}
+                ),
+            }
+        elif execution.kind in {"notification", "assignment_event"}:
+            record.payload = {
+                **execution.payload,
+                "delivery_error": outcome.delivery_error,
+                **(
+                    {"delivered_at": datetime.now(UTC).isoformat()}
+                    if outcome.status == "completed"
+                    else {}
+                ),
+                **(
+                    {"delivered_message_id": str(execution.delivered_message_id)}
+                    if execution.delivered_message_id is not None
+                    else {}
+                ),
+            }
+        elif (
+            execution.payload.get("retain_content") is False
+            and outcome.status in {"completed", "failed"}
+        ):
+            record.payload = {
+                key: value
+                for key, value in execution.payload.items()
+                if key not in {
+                    "text",
+                    "reply",
+                    "sender_name",
+                    "sender_timezone",
+                    "sender_ad_login",
+                    "sender_ad_domain",
+                }
+            }
+        if execution.reply_to_log is not None:
+            record.payload = {
+                **record.payload,
+                "bot_reply": True,
+                "delivery_error": outcome.delivery_error,
+                **(
+                    {"delivery_text": execution.reply_to_log}
+                    if execution.payload.get("retain_content") is not False
+                    else {}
+                ),
+                **(
+                    {
+                        "delivered_at": datetime.now(UTC).isoformat(),
+                        "delivered_message_id": str(execution.reply_id),
+                    }
+                    if outcome.status == "completed"
+                    else {}
+                ),
+            }
+
+
+async def process_jobs(bot_client, session_factory=None):
+    session_factory = session_factory or db.Session
+    while True:
+        async with session_factory() as session:
+            async with session.begin():
+                job = await session.scalar(select(Job).where(
+                    Job.status == "pending",
+                    or_(Job.retry_at.is_(None), Job.retry_at <= datetime.now(UTC)),
+                ).order_by(Job.id).with_for_update(skip_locked=True).limit(1))
+                if job:
+                    job.status = "processing"
+                    job.attempts += 1
+                    execution = JobExecution(
+                        job_id=job.id,
+                        bot_id=job.bot_id,
+                        chat_id=job.chat_id,
+                        payload=job.payload,
+                        attempts=job.attempts,
+                    )
+            if job is None:
+                await asyncio.sleep(settings.worker_poll_seconds)
+                continue
+
+            try:
+                handler = _HANDLERS.get(execution.kind)
+                if handler is None:
+                    await _run_plain_text(execution, session, bot_client, session_factory)
+                else:
+                    await handler(execution, session, bot_client, session_factory)
+                await _deliver(execution, session, bot_client)
+            except Exception as exc:  # noqa: BLE001 - any failure must be recorded, not crash the loop
+                outcome = _classify_failure(exc, execution.attempts, execution.user_huid)
+                logger.warning(
+                    "Job %s delivery failed (attempt %d): %r",
+                    execution.job_id, execution.attempts, exc,
+                )
+            else:
+                outcome = JobOutcome("completed")
+                logger.info("Job %s delivered to chat %s", execution.job_id, execution.chat_id)
+
+            if outcome.status == "failed":
+                logger.error(
+                    "Job %s failed permanently after %d attempts",
+                    execution.job_id, execution.attempts,
+                )
+            await _persist(session, execution, outcome)

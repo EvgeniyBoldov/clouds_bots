@@ -14,6 +14,7 @@ from gateway.bots.base import (
 )
 from gateway.bots.echo import EchoBot
 from gateway.bots.kopatych import KopatychBot
+from gateway.runtime import dispatch
 
 
 def request(text: str, command_name: str | None = None) -> HandlerRequest:
@@ -108,7 +109,7 @@ def test_worker_dispatch_uses_selected_template_and_explicit_summary_compatibili
         template_id="echo",
         default_handler="echo",
     )
-    output = asyncio.run(main.dispatch_template_message(record, request("/ping", "/ping")))
+    output = asyncio.run(dispatch.dispatch_template_message(record, request("/ping", "/ping")))
     assert output == "pong"
 
     calls = []
@@ -117,9 +118,9 @@ def test_worker_dispatch_uses_selected_template_and_explicit_summary_compatibili
         calls.append("legacy")
         return "legacy summary"
 
-    monkeypatch.setattr(main, "legacy_summary", legacy)
+    monkeypatch.setattr(dispatch, "legacy_summary", legacy)
     summary_request = request("/summary 7d", "/summary")
-    assert asyncio.run(main.dispatch_template_message(record, summary_request)) == "legacy summary"
+    assert asyncio.run(dispatch.dispatch_template_message(record, summary_request)) == "legacy summary"
     assert calls == ["legacy"]
 
     @register_template("unit-summary-template", name="Summary override")
@@ -130,7 +131,7 @@ def test_worker_dispatch_uses_selected_template_and_explicit_summary_compatibili
 
     try:
         record.template_id = "unit-summary-template"
-        assert asyncio.run(main.dispatch_template_message(record, summary_request)) == "template summary"
+        assert asyncio.run(dispatch.dispatch_template_message(record, summary_request)) == "template summary"
         assert calls == ["legacy"]
         old_summary_job = {
             "kind": "summary",
@@ -139,7 +140,7 @@ def test_worker_dispatch_uses_selected_template_and_explicit_summary_compatibili
             "message_id": "old-summary-job",
             "is_group": True,
         }
-        assert asyncio.run(main.dispatch_queued_message(
+        assert asyncio.run(dispatch.dispatch_queued_message(
             record,
             record.id,
             UUID("123e4567-e89b-12d3-a456-426655440001"),
@@ -151,13 +152,13 @@ def test_worker_dispatch_uses_selected_template_and_explicit_summary_compatibili
         del TEMPLATE_REGISTRY["unit-summary-template"]
 
     record.template_id = "removed-template"
-    unavailable = asyncio.run(main.dispatch_template_message(record, request("/unknown", "/unknown")))
+    unavailable = asyncio.run(dispatch.dispatch_template_message(record, request("/unknown", "/unknown")))
     assert "недоступен" in unavailable
     assert unavailable != "/unknown"
 
 
 def test_template_routes_validate_and_update_binding(monkeypatch):
-    from gateway import main
+    from gateway import db, main
 
     catalog = asyncio.run(main.list_bot_templates())
     assert any(item["id"] == "echo" and {"name", "description"} <= item["commands"][0].keys() for item in catalog)
@@ -196,7 +197,7 @@ def test_template_routes_validate_and_update_binding(monkeypatch):
         name="bound",
         template_id="echo",
     )
-    monkeypatch.setattr(main, "Session", lambda: FakeSession(record))
+    monkeypatch.setattr(db, "Session", lambda: FakeSession(record))
 
     with pytest.raises(HTTPException) as invalid_create:
         asyncio.run(main.create_bot(main.BotCreateRequest(
@@ -225,7 +226,7 @@ def test_template_routes_validate_and_update_binding(monkeypatch):
 def test_create_bot_persists_selected_template_and_updates_runtime_provider(monkeypatch):
     from pybotx import BotAccountKey
 
-    from gateway import main
+    from gateway import db, main
 
     bot_id = UUID("123e4567-e89b-12d3-a456-426655440010")
     record = main.Bot(
@@ -264,7 +265,7 @@ def test_create_bot_persists_selected_template_and_updates_runtime_provider(monk
             return None
 
     invalidated = []
-    monkeypatch.setattr(main, "Session", lambda: FakeSession())
+    monkeypatch.setattr(db, "Session", lambda: FakeSession())
     monkeypatch.setattr(
         main.account_provider,
         "upsert",

@@ -24,6 +24,7 @@ import httpx
 import jwt
 
 from .config import settings
+from .http_activity import observe_http
 
 logger = logging.getLogger(__name__)
 
@@ -135,8 +136,10 @@ class BotXClient:
             logger.debug("BotX request body: %s", _shorten(json.dumps(json_body, ensure_ascii=False)))
         started = time.monotonic()
         try:
-            response = await self._client.request(
-                method, path, params=params, json=json_body, headers=headers
+            response = await observe_http(
+                "botx", method, path,
+                self._client.request(method, path, params=params, json=json_body, headers=headers),
+                bot_id=str(self.bot_id),
             )
         except httpx.TimeoutException as exc:
             elapsed = time.monotonic() - started

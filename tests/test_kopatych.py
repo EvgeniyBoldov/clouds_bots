@@ -11,7 +11,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
-from gateway import main
+from gateway import db, main
 from gateway.backend import assignments
 from gateway.backend.assignments import _poll_run
 from gateway.backend.integrations import HandlerRequest
@@ -39,7 +39,7 @@ async def kopatych_request(internal: InternalBot, bot_id, chat_id, payload: dict
     принимает только команды. Механика поручений вынесена из бота в
     ``gateway.backend.assignments``, поэтому тесты вызывают её напрямую.
     """
-    async with main.Session() as session:
+    async with db.Session() as session:
         system = await session.get(NotificationIntegration, internal.external_system_id)
     return HandlerRequest(
         bot_id=str(bot_id), chat_id=str(chat_id),
@@ -59,7 +59,7 @@ async def test_kopatych_round_trip_and_ack_recovery(monkeypatch, tmp_path):
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    monkeypatch.setattr(main, "Session", sessions)
+    monkeypatch.setattr(db, "Session", sessions)
     monkeypatch.setattr(main.settings, "kopatych_delivery_mode", "poll")
     monkeypatch.setattr(main.settings, "admin_token", "journal-test-admin")
 
@@ -217,7 +217,7 @@ async def test_kopatych_round_trip_and_ack_recovery(monkeypatch, tmp_path):
 async def test_assignment_callback_routes_only_through_the_durable_binding(monkeypatch, tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'push.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    monkeypatch.setattr(main, "Session", sessions)
+    monkeypatch.setattr(db, "Session", sessions)
     monkeypatch.setattr(main.settings, "kopatych_delivery_mode", "push")
     monkeypatch.setattr(main.settings, "worker_poll_seconds", 0.01)
     monkeypatch.setattr(main.settings, "admin_token", "admin-secret")

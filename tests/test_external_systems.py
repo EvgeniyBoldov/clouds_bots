@@ -1,3 +1,4 @@
+import asyncio
 import base64
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -10,7 +11,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
-from gateway import main
+from gateway import db, main
 from gateway.backend import integrations
 from gateway.backend.connectors import RestConnector
 from gateway.backend.models import (
@@ -26,6 +27,7 @@ from gateway.backend.models import (
 )
 from gateway.bots import base
 from gateway.bots.base import BaseBot, command, register_template
+from gateway.runtime import dispatch as dispatch_module
 
 
 @compiles(JSONB, "sqlite")
@@ -44,7 +46,7 @@ async def gateway_client(monkeypatch, tmp_path):
         cursor.close()
 
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    monkeypatch.setattr(main, "Session", sessions)
+    monkeypatch.setattr(db, "Session", sessions)
     monkeypatch.setattr(main.settings, "admin_token", "admin-secret")
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
@@ -183,14 +185,14 @@ async def test_template_requests_use_only_the_linked_external_system(gateway_cli
     bot_id = UUID(bot_response.json()["id"])
     bot_url = f"{bots_url}/{bot_id}"
 
-    async def dispatch():
+    async def run_dispatch():
         async with sessions() as session:
             bot = await session.get(InternalBot, bot_id)
-        return await main.dispatch_queued_message(
+        return await dispatch_module.dispatch_queued_message(
             bot, uuid4(), uuid4(), {"sender_id": "user", "message_id": "1", "text": "/status"},
         )
 
-    assert await dispatch() == "running"
+    assert await run_dispatch() == "running"
     assert str(requests[0].url) == f"{endpoint}/api?format=json&check=status"
     assert requests[0].headers["X-API-Key"] == "external-secret"
     assert "Authorization" not in requests[0].headers
@@ -198,12 +200,12 @@ async def test_template_requests_use_only_the_linked_external_system(gateway_cli
     del basic["outbound_token"]
     assert (await client.put(system_url, json=basic)).status_code == 422
     (await client.put(system_url, json=basic | {"outbound_token": "user:pass word"})).raise_for_status()
-    assert await dispatch() == "running"
+    assert await run_dispatch() == "running"
     assert requests[-1].headers["Authorization"] == "Basic " + base64.b64encode(b"user:pass word").decode()
     assert "X-API-Key" not in requests[-1].headers
     assert (await client.put(bot_url, json=bot_payload)).json()["external_system_id"] == system_id
     assert (await client.put(bot_url, json={**bot_payload, "external_system_id": None})).status_code == 200
-    assert await dispatch() == "unlinked"
+    assert await run_dispatch() == "unlinked"
     assert len(requests) == 2
 
 
@@ -229,7 +231,7 @@ async def test_connection_check_uses_saved_host_and_port(gateway_client, monkeyp
     assert (await client.post(check_url)).status_code == 409
     writer = SimpleNamespace(close=Mock(), wait_closed=AsyncMock())
     connect = AsyncMock(return_value=(None, writer))
-    monkeypatch.setattr(main.asyncio, "open_connection", connect)
+    monkeypatch.setattr(asyncio, "open_connection", connect)
     assert (await client.post(check_url, headers={"X-Admin-Token": "invalid"})).status_code == 401
     for address, port in (
         ("http://remote.example.org/api", 80),
@@ -295,15 +297,15 @@ async def test_inherited_rest_command_resolves_its_slug_on_every_dispatch(gatewa
     async with sessions() as session:
         bot = await session.get(InternalBot, bot_id)
 
-    async def dispatch():
-        return await main.dispatch_queued_message(
+    async def run_dispatch():
+        return await dispatch_module.dispatch_queued_message(
             bot, uuid4(), uuid4(), {"sender_id": "user", "message_id": "1", "text": "/STATUS args"},
         )
 
-    assert "не настроена" in await dispatch()
+    assert "не настроена" in await run_dispatch()
     created = await client.post(systems_url, json=payload)
     system_url = f"{systems_url}/{created.raise_for_status().json()['id']}"
-    assert "не настроена" in await dispatch()
+    assert "не настроена" in await run_dispatch()
     assert not requests
     assert (await client.post(systems_url, json=payload)).status_code == 409
 
@@ -311,14 +313,14 @@ async def test_inherited_rest_command_resolves_its_slug_on_every_dispatch(gatewa
     assert (await client.put(system_url, json=a2a)).status_code == 422
     a2a |= {"outbound_auth_type": "bearer", "outbound_token": "a2a-secret"}
     assert (await client.put(system_url, json=a2a)).status_code == 200
-    assert "не настроена" in await dispatch()
+    assert "не настроена" in await run_dispatch()
 
     first = payload | {
         "outbound_url": "https://status.example.org/api/v1?format=json",
         "outbound_auth_type": "bearer", "outbound_token": "first-secret",
     }
     assert (await client.put(system_url, json=first)).status_code == 200
-    assert await dispatch() == "ok"
+    assert await run_dispatch() == "ok"
     assert str(requests[-1].url) == "https://status.example.org/api/v1/status/?format=json&check=detail"
     assert requests[-1].headers["Authorization"] == "Bearer first-secret"
 
@@ -326,9 +328,9 @@ async def test_inherited_rest_command_resolves_its_slug_on_every_dispatch(gatewa
     # Слаг можно сменить при редактировании; команды, привязанные к старому
     # слагу, перестают находить систему, пока слаг не вернут.
     assert (await client.put(system_url, json=second | {"slug": "renamed"})).status_code == 200
-    assert "не настроена" in await dispatch()
+    assert "не настроена" in await run_dispatch()
     assert (await client.put(system_url, json=second)).status_code == 200
-    assert await dispatch() == "ok"
+    assert await run_dispatch() == "ok"
     assert str(requests[-1].url) == "https://new.example.org/api/status/?check=detail"
     assert requests[-1].headers["Authorization"] == "Bearer rotated-secret"
     assert "rotated-secret" not in (await client.get(systems_url)).text
@@ -388,3 +390,53 @@ async def test_one_external_system_holds_several_a2a_agents(gateway_client):
     listed = (await client.get("/api/v1/admin/notification-integrations")).raise_for_status().json()
     row = next(item for item in listed if item["id"] == system_id)
     assert sorted(target["slug"] for target in row["a2a_agents"]) == ["knowledge", "reports"]
+
+
+async def test_delivery_journal_filters_before_pagination(gateway_client):
+    client, sessions = gateway_client
+    bot_id, chat_id = uuid4(), uuid4()
+    async with sessions.begin() as session:
+        session.add(Bot(id=bot_id, name="BotX"))
+        await session.flush()
+        older = Job(bot_id=bot_id, chat_id=chat_id, status="failed", payload={"kind": "notification"})
+        newer = Job(bot_id=bot_id, chat_id=chat_id, status="completed", payload={"kind": "notification"})
+        session.add_all([older, newer])
+        await session.flush()
+
+    url = f"/api/v1/admin/botx/{bot_id}/logs"
+    page = (await client.get(url, params={"limit": 1})).raise_for_status()
+    assert page.headers["X-Request-ID"]
+    assert page.json()["next_before_id"] == newer.id
+    for params in ({"status": "failed", "kind": "notification"}, {"reference": str(older.id)}):
+        filtered = (await client.get(url, params={"limit": 1, **params})).raise_for_status().json()
+        assert [entry["job_id"] for entry in filtered["entries"]] == [older.id]
+        assert filtered["next_before_id"] is None
+    assert (await client.get(url, params={"reference": str(chat_id)})).raise_for_status().json()["entries"]
+    assert (await client.get(url, params={"since": "2026-01-02T00:00:00Z", "until": "2026-01-01T00:00:00Z"})).status_code == 422
+
+
+async def test_http_diagnostics_use_head_and_hide_credentials(gateway_client, monkeypatch):
+    client, sessions = gateway_client
+    async with sessions.begin() as session:
+        system = NotificationIntegration(
+            name="System", description="HTTP check", outbound_url="https://example.test/private?q=secret-param",
+            outbound_auth_type="bearer", outbound_token="fixture-secret",
+        )
+        session.add(system)
+        await session.flush()
+
+    async def head(self, url, *, headers):
+        assert headers == {"Authorization": "Bearer fixture-secret"}
+        assert url.host == "example.test"
+        return httpx.Response(401)
+
+    monkeypatch.setattr(httpx.AsyncClient, "head", head)
+    request = await client.post(f"/api/v1/admin/notification-integrations/{system.id}/check-http")
+    assert request.raise_for_status().json()["status"] == "unavailable"
+    request_id = request.headers["X-Request-ID"]
+    journal = (await client.get("/api/v1/admin/http-activity", params={
+        "service": "external_check", "reference": request_id,
+    })).raise_for_status()
+    assert "fixture-secret" not in journal.text and "secret-param" not in journal.text and "private" not in journal.text
+    entry, = journal.json()["entries"]
+    assert (entry["method"], entry["http_status"], entry["parent_id"]) == ("HEAD", 401, request_id)

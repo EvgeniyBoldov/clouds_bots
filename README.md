@@ -11,7 +11,7 @@ docker compose up --build
 
 Open `/` for the admin page and sign in with `GATEWAY_ADMIN_TOKEN`. The token must contain at least five characters. If it is empty, the admin API stays disabled. The admin page uses a 12-hour HttpOnly session cookie. Set `GATEWAY_ADMIN_COOKIE_SECURE=true` when HTTPS terminates before this service so browsers send the cookie only over HTTPS; it defaults to `false` for the included HTTP Compose setup. Existing API integrations can continue using `X-Admin-Token`. Health endpoints are `/health/` and `/health/ready`.
 
-The Compose stack binds the admin UI to `127.0.0.1` by default (`GATEWAY_BIND_ADDRESS`, `GATEWAY_HTTP_PORT`). Put it behind a TLS reverse proxy before exposing it to a network. `GATEWAY_BOTX_VERIFY_TLS=true` enables certificate verification for CTS calls. External systems and LLMs use their saved TLS settings by default. An explicit `GATEWAY_BOTX_VERIFY_TLS=false` skips verification for BotX, REST and A2A. `GATEWAY_AGENT_LLM_VERIFY_TLS=false` skips verification for LLMs, including connections with a saved CA bundle. `GET /metrics` returns the Prometheus gauge `gateway_pending_jobs` and requires the same admin credentials.
+The Compose stack binds the admin UI to `127.0.0.1` by default (`GATEWAY_BIND_ADDRESS`, `GATEWAY_HTTP_PORT`). Put it behind a TLS reverse proxy before exposing it to a network. Certificate verification is enabled by default for BotX, REST, A2A and LLMs. Set `GATEWAY_BOTX_VERIFY_TLS=false` explicitly to skip verification for BotX, REST and A2A, and `GATEWAY_AGENT_LLM_VERIFY_TLS=false` for LLMs, including connections with a saved CA bundle. External systems and LLMs otherwise use their saved TLS settings. `GATEWAY_ADMIN_READONLY_TOKEN` allows safe (GET/HEAD) admin calls without granting write access. `GET /metrics` returns the Prometheus gauge `gateway_pending_jobs` and accepts the admin token, the read-only token, or `GATEWAY_METRICS_TOKEN`. Set `GATEWAY_SECRET_ENCRYPTION_KEY` to encrypt stored credentials; see `.env.example`.
 
 `GATEWAY_BOT_ACCOUNTS_JSON` is supported only as a legacy startup import. Add new bot accounts from the admin page with the `bot_id`, `cts_url`, `secret_key`, and name issued when the bot is registered in the eXpress admin console.
 
@@ -25,11 +25,24 @@ The main app mounts the documented pybotx routes and runs a PostgreSQL polling w
 
 ```
 src/gateway/
-├── main.py      — точка входа: FastAPI-приложение, админ-API, воркеры
+├── main.py      — ASGI entry point (uvicorn gateway.main:app) и re-export API
+├── app.py       — composition root: lifespan, подключение роутеров, bootstrap
+├── db.py        — engine и фабрика сессий (без циклических импортов)
+├── security.py  — админ/notification-аутентификация, сессии и throttling
+├── schemas.py   — Pydantic-модели запросов
+├── worker.py    — BaseWorker → SupervisedWorker → JobWorker
+├── routers/     — FastAPI APIRouter по доменам: bots, internal_bots, agents,
+│                  llms, grants, integrations, inbound, messages, system
+├── services/    — доменные операции: bots, identity, integrations, messages
+├── runtime/     — dispatch входящих сообщений и обработка очереди jobs
 ├── backend/     — ядро: модели БД, BotX-клиент, агенты, LLM, поручения ML Portal
 ├── frontend/    — статика админки (admin.html / admin.css / admin.js)
 └── bots/        — шаблоны ботов: base.py (BaseBot), echo, example, kopatych
 ```
+
+`main.py` намеренно остаётся тонкой точкой входа: исторические импорты
+`gateway.main.*` сохранены для uvicorn, деплой-манифестов и тестов, а логика
+живёт в роутерах, сервисах, `runtime` и воркере.
 
 Новых ботов кладут в `src/gateway/bots/` рядом с `example.py` и подключают в `src/gateway/bots/__init__.py`; механика ML Portal (поручения Копатыча) живёт в `src/gateway/backend/assignments.py`.
 
@@ -38,13 +51,23 @@ src/gateway/
 ```sh
 make botx-emulator-up
 make botx-send
-make botx-send CHAT_TYPE=group MESSAGE='/help'
-docker compose --profile botx-emulator logs -f botx-emulator
+make botx-send CHAT_TYPE=group MENTION=0 MESSAGE='/ping'
+make botx-send CHAT_TYPE=group MENTION=0 MESSAGE='Сообщение для истории'
+make botx-send CHAT_TYPE=group MENTION=1 MESSAGE='Привет, бот'
+docker compose --profile botx-emulator logs --tail=50 botx-emulator
 ```
 
-The first command starts the emulator and registers **BotX Emulator**, an Echo bot with a dedicated test user. `make botx-send` sends `/ping` to its personal chat by default. Override `MESSAGE`, `CHAT_TYPE` (`personal` or `group`), `CHAT_ID`, `USER_HUID`, or `BOT_ID` as needed. Group messages include a structured bot mention. To use a different bot or sender, configure an emulator BotX account and grant the sender access in the gateway.
+The first command starts the emulator and registers **BotX Emulator**, an Echo bot with a dedicated test user. `make botx-send` sends `/ping` to its personal chat by default. In a group, `/ping` produces `pong`, plain text is stored in chat history, and a structured mention routes the text to the bot. Echo with no assigned agent replies that it only accepts commands. `202 Accepted` acknowledges the incoming message. Look for `Ответ бота в чат` in the emulator logs to see the outgoing message and its `sync_id`.
 
-The emulator listens at `http://botx-emulator:8085` inside Compose. Its `POST /simulate/message` endpoint accepts JSON with the same fields as the Make target, using lowercase names and `text` for the message. It signs calls to the gateway with the emulator's key and logs message payloads, responses, and delivery callbacks to Docker. The named volume preserves the signing key. Added test chats are held in memory.
+Use the bot's outgoing `sync_id` to simulate a reply in the same group. Leave `MENTION` unset to attach only the reply entity. Other group messages include a bot mention by default. Set `MENTION=0` to send without it.
+
+```sh
+make botx-send CHAT_TYPE=group REPLY_TO='<bot message sync_id>' MESSAGE='Ответ боту'
+```
+
+Override `CHAT_ID`, `USER_HUID`, or `BOT_ID` as needed. The bot must have groups enabled, and the sender needs a `use` grant for text addressed to the bot. The emulator registers this grant for its default test user.
+
+The emulator listens at `http://botx-emulator:8085` inside Compose. Its `POST /simulate/message` endpoint accepts JSON with the same fields as the Make target, using lowercase names, `text` for the message and a boolean `mention`. It signs calls to the gateway with the emulator's key and logs message payloads, responses, and delivery callbacks to Docker. The named volume preserves the signing key. Added test chats are held in memory.
 
 The image runs as an unprivileged user. If the emulator volume was created by an older image that ran as root, hand it over once:
 

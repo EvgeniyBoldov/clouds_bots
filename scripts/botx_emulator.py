@@ -40,6 +40,7 @@ class SimulatedMessage(BaseModel):
     user_huid: UUID = USER_HUID
     chat_type: Literal["personal", "group"] = "personal"
     text: str = Field(min_length=1)
+    mention: bool | None = None
     # Simulate a reply to a bot message (sync_id of the message being answered).
     reply_to: UUID | None = None
 
@@ -139,11 +140,12 @@ async def simulate_message(message: SimulatedMessage):
                 "mentions": [],
             },
         })
-    if not personal:
+    mention_bot = message.mention if message.mention is not None else message.reply_to is None
+    if not personal and mention_bot:
         entities.append({
             "type": "mention",
             "data": {
-                "mention_type": "contact", "mention_id": str(uuid4()),
+                "mention_type": "user", "mention_id": str(uuid4()),
                 "mention_data": {"user_huid": str(message.bot_id), "name": "Bot", "conn_type": "cts"},
             },
         })
@@ -220,7 +222,8 @@ async def user_by_email(request: Request, email: str):
 @app.post("/api/v4/botx/notifications/direct")
 async def notify(request: Request, body: dict, background: BackgroundTasks):
     sync_id = str(uuid4())
-    logger.info("Ответ бота: %r", body.get("notification", {}).get("body"))
+    logger.info("Ответ бота в чат %s (sync_id=%s): %r",
+                body.get("group_chat_id"), sync_id, body.get("notification", {}).get("body"))
     background.add_task(
         post_gateway, "/notification/callback",
         {"sync_id": sync_id, "status": "ok", "result": {}}, request_bot(request),
@@ -275,7 +278,7 @@ def send():
         "text": "BOTX_EMULATOR_MESSAGE", "bot_id": "BOTX_EMULATOR_BOT_ID",
         "chat_id": "BOTX_EMULATOR_CHAT_ID", "user_huid": "BOTX_EMULATOR_USER_HUID",
         "chat_type": "BOTX_EMULATOR_CHAT_TYPE",
-        "reply_to": "BOTX_EMULATOR_REPLY_TO",
+        "mention": "BOTX_EMULATOR_MENTION", "reply_to": "BOTX_EMULATOR_REPLY_TO",
     }
     values = {field: os.environ[var] for field, var in variables.items() if os.getenv(var)}
     values.setdefault("text", "/ping")

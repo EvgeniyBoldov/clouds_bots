@@ -2,6 +2,8 @@ import asyncio
 import uuid
 from types import SimpleNamespace
 
+import httpx
+from pybotx.models.message.incoming_message import BotAPIIncomingMessage
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -9,6 +11,8 @@ from sqlalchemy.ext.compiler import compiles
 
 from gateway.backend.integrations import HandlerRequest
 from gateway.bots.base import BaseBot, command
+from gateway.runtime import dispatch
+from scripts import botx_emulator
 
 
 @compiles(JSONB, "sqlite")
@@ -17,7 +21,7 @@ def sqlite_jsonb(_type, _compiler, **_kw):
 
 
 def test_group_history_and_routing(monkeypatch):
-    from gateway import main
+    from gateway import db
     from gateway.backend.bot import incoming_message
     from gateway.backend.models import (
         Base,
@@ -35,47 +39,67 @@ def test_group_history_and_routing(monkeypatch):
         async with engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
         sessions = async_sessionmaker(engine, expire_on_commit=False)
-        monkeypatch.setattr(main, "Session", sessions)
+        monkeypatch.setattr(db, "Session", sessions)
         bot_id, chat_id, huid = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
         async with sessions.begin() as session:
             session.add(Bot(id=bot_id, name="test", enabled=True))
             await session.flush()
-            internal = InternalBot(botx_id=bot_id, name="test handler")
+            internal = InternalBot(botx_id=bot_id, name="test handler", template_id="echo")
             session.add(internal)
-        def message(body, mention=False, reply=False):
-            return SimpleNamespace(bot=SimpleNamespace(id=bot_id), chat=SimpleNamespace(id=chat_id, type="group_chat"),
-                sender=SimpleNamespace(huid=huid), sync_id=uuid.uuid4(), body=body,
-                mentions=SimpleNamespace(contacts=[SimpleNamespace(entity_id=bot_id)] if mention else []),
-                reply=SimpleNamespace(author_id=bot_id, sync_id=uuid.uuid4(), body="bot message") if reply else None)
-        events = [message("ordinary"), message("/ping"), message("hello", mention=True), message("answer", reply=True)]
-        for event in events:
+        received = []
+        reply_to = uuid.uuid4()
+
+        async def receive(path, payload, sender_bot_id):
+            assert path == "/command" and sender_bot_id == bot_id
+            event = BotAPIIncomingMessage.model_validate(payload).to_domain(payload)
+            received.append(event)
             await incoming_message(event, None)
-        await incoming_message(events[0], None)
+            return 202, {"result": "accepted"}
+
+        monkeypatch.setattr(botx_emulator, "post_gateway", receive)
+        monkeypatch.setattr(botx_emulator, "chats", {})
+        transport = httpx.ASGITransport(app=botx_emulator.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://emulator") as emulator:
+            async def send(text, **entities):
+                response = await emulator.post("/simulate/message", json={
+                    "bot_id": str(bot_id), "chat_id": str(chat_id), "user_huid": str(huid),
+                    "chat_type": "group", "text": text, **entities,
+                })
+                assert response.status_code == 202, response.text
+
+            await send("ordinary", mention=False)
+            await send("/ping", mention=False)
+            await send("hello", mention=True)
+            await send("answer", reply_to=str(reply_to))
+            await incoming_message(received[0], None)
+            async with sessions() as session:
+                assert len((await session.scalars(select(Chat))).all()) == 1
+                # Group history includes addressed text from senders without a grant.
+                assert len((await session.scalars(select(Message))).all()) == 4
+                assert len((await session.scalars(select(InboundEvent))).all()) == 4
+                jobs = (await session.scalars(select(Job).order_by(Job.id))).all()
+                assert [job.payload["command"] for job in jobs] == [None, "/ping"]
+            async with sessions.begin() as session:
+                session.add(UserGrant(internal_bot_id=internal.id, user_id=str(huid), permission="use"))
+            await send("hello", mention=True)
+            await send("answer", reply_to=str(reply_to))
+
         async with sessions() as session:
-            assert len((await session.scalars(select(Chat))).all()) == 1
-            # Group history is stored for every message regardless of grants.
-            assert len((await session.scalars(select(Message))).all()) == 4
-            assert len((await session.scalars(select(InboundEvent))).all()) == 4
             jobs = (await session.scalars(select(Job).order_by(Job.id))).all()
-            # Addressed text (mention or reply) needs a "use" grant; commands and
-            # ordinary group messages do not.
-            assert [(job.payload["command"], job.payload["is_mentioned"], job.payload["is_reply_to_bot"])
-                    for job in jobs] == [(None, False, False), ("/ping", False, False)]
-        async with sessions.begin() as session:
-            session.add(UserGrant(internal_bot_id=internal.id, user_id=str(huid), permission="use"))
-        await incoming_message(message("hello", mention=True), None)
-        await incoming_message(message("answer", reply=True), None)
-        async with sessions() as session:
-            jobs = (await session.scalars(select(Job).order_by(Job.id))).all()
-            assert len(jobs) == 4
-            assert jobs[2].payload["is_mentioned"]
-            assert jobs[3].payload["is_reply_to_bot"]
+            assert [(job.payload["is_mentioned"], job.payload["is_reply_to_bot"]) for job in jobs] == [
+                (False, False), (False, False), (True, False), (False, True),
+            ]
+            assert jobs[3].payload["reply"]["message_id"] == str(reply_to)
+            responses = [await dispatch.dispatch_queued_message(internal, bot_id, chat_id, job.payload, session=session)
+                         for job in jobs]
+            assert responses[:2] == ["", "pong"]
+            assert all(response.startswith("Я принимаю только команды.") for response in responses[2:])
         await engine.dispose()
     asyncio.run(exercise())
 
 
 def test_ingress_keeps_the_sender_name_and_zone(monkeypatch):
-    from gateway import main
+    from gateway import db
     from gateway.backend.bot import incoming_message
     from gateway.backend.models import Base, Bot, InternalBot, Job, Message, UserGrant
 
@@ -84,7 +108,7 @@ def test_ingress_keeps_the_sender_name_and_zone(monkeypatch):
         async with engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
         sessions = async_sessionmaker(engine, expire_on_commit=False)
-        monkeypatch.setattr(main, "Session", sessions)
+        monkeypatch.setattr(db, "Session", sessions)
         bot_id, chat_id, huid = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
         async with sessions.begin() as session:
             session.add(Bot(id=bot_id, name="test", enabled=True))
@@ -113,8 +137,8 @@ def test_ingress_keeps_the_sender_name_and_zone(monkeypatch):
             seen.append(request.metadata)
             return ""
 
-        monkeypatch.setattr(main, "dispatch_internal_bot_message", capture)
-        await main.dispatch_queued_message(internal, bot_id, chat_id, job.payload)
+        monkeypatch.setattr(dispatch, "dispatch_internal_bot_message", capture)
+        await dispatch.dispatch_queued_message(internal, bot_id, chat_id, job.payload)
         assert seen[0]["sender_name"] == name and seen[0]["sender_timezone"] == "Asia/Novosibirsk"
         await engine.dispose()
 

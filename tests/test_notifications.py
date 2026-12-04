@@ -11,8 +11,8 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
-from gateway import main
-from gateway.backend import chats
+from gateway import db, main
+from gateway.backend import botx_client, chats
 from gateway.backend.bot import incoming_message
 from gateway.backend.botx_client import BotXConnectionError, BotXHTTPError
 from gateway.backend.models import (
@@ -27,6 +27,7 @@ from gateway.backend.models import (
     NotificationToken,
     UserGrant,
 )
+from gateway.runtime import dispatch, jobs
 
 
 @compiles(JSONB, "sqlite")
@@ -37,7 +38,7 @@ def sqlite_jsonb(_type, _compiler, **_kw):
 async def test_notifications_are_queued_and_forwarded_after_incoming_jobs(monkeypatch, tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'gateway.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    monkeypatch.setattr(main, "Session", sessions)
+    monkeypatch.setattr(db, "Session", sessions)
     monkeypatch.setattr(main.settings, "notification_token", "notification-secret")
     monkeypatch.setattr(main.settings, "admin_token", "admin-secret")
     monkeypatch.setattr(main.settings, "worker_poll_seconds", 0.01)
@@ -65,11 +66,11 @@ async def test_notifications_are_queued_and_forwarded_after_incoming_jobs(monkey
                 Chat(bot_id=bot_id, chat_id=chat_id, chat_type="personal", user_huid=uuid4()),
                 Chat(bot_id=bot_id, chat_id=uuid4(), chat_type="group"),
             ])
-        monkeypatch.setattr(main, "dispatch_queued_message", AsyncMock(return_value="reply"))
+        monkeypatch.setattr(dispatch, "dispatch_queued_message", AsyncMock(return_value="reply"))
         deliver = AsyncMock(side_effect=[RuntimeError("BotX unavailable"), None] + [
             RuntimeError("BotX unavailable") for _ in range(3)
         ])
-        monkeypatch.setattr(main, "deliver_notification", deliver)
+        monkeypatch.setattr(jobs, "deliver_notification", deliver)
         send = AsyncMock()
 
         transport = httpx.ASGITransport(app=main.app)
@@ -179,9 +180,9 @@ class FakeBotXClient:
 async def test_notification_can_target_a_user(monkeypatch, tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'gateway.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    monkeypatch.setattr(main, "Session", sessions)
+    monkeypatch.setattr(db, "Session", sessions)
     monkeypatch.setattr(main.settings, "notification_token", "notification-secret")
-    monkeypatch.setattr(main, "BotXClient", FakeBotXClient)
+    monkeypatch.setattr(botx_client, "BotXClient", FakeBotXClient)
     monkeypatch.setattr(chats, "BotXClient", FakeBotXClient)
 
     bot_id, user_huid, other_huid = uuid4(), uuid4(), uuid4()
@@ -267,8 +268,8 @@ async def test_notification_can_target_a_user(monkeypatch, tmp_path):
 async def test_user_targeted_notifications_respect_route_allowlists(monkeypatch, tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'gateway.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    monkeypatch.setattr(main, "Session", sessions)
-    monkeypatch.setattr(main, "BotXClient", FakeBotXClient)
+    monkeypatch.setattr(db, "Session", sessions)
+    monkeypatch.setattr(botx_client, "BotXClient", FakeBotXClient)
     monkeypatch.setattr(chats, "BotXClient", FakeBotXClient)
 
     bot_id, user_huid = uuid4(), uuid4()
@@ -333,7 +334,7 @@ async def test_user_targeted_notifications_respect_route_allowlists(monkeypatch,
 async def test_personal_notifications_reuse_inbound_chat_until_cts_removes_it(monkeypatch, tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'chats.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    monkeypatch.setattr(main, "Session", sessions)
+    monkeypatch.setattr(db, "Session", sessions)
     monkeypatch.setattr(main.settings, "notification_token", "notification-secret")
     monkeypatch.setattr(chats, "BotXClient", FakeBotXClient)
     monkeypatch.setattr(FakeBotXClient, "created", [])
@@ -383,7 +384,7 @@ async def test_personal_notifications_reuse_inbound_chat_until_cts_removes_it(mo
 async def test_api_keys_are_scoped_to_their_purpose_and_route(monkeypatch, tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'tokens.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    monkeypatch.setattr(main, "Session", sessions)
+    monkeypatch.setattr(db, "Session", sessions)
     monkeypatch.setattr(main.settings, "admin_token", "admin-secret")
     admin = {"X-Admin-Token": "admin-secret"}
     bot_id, other_bot_id, chat_id = uuid4(), uuid4(), uuid4()
@@ -451,8 +452,8 @@ async def test_one_system_routes_to_several_bots(monkeypatch, tmp_path):
     """
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'routes.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    monkeypatch.setattr(main, "Session", sessions)
-    monkeypatch.setattr(main, "BotXClient", FakeBotXClient)
+    monkeypatch.setattr(db, "Session", sessions)
+    monkeypatch.setattr(botx_client, "BotXClient", FakeBotXClient)
     monkeypatch.setattr(chats, "BotXClient", FakeBotXClient)
 
     alpha_id, beta_id, user_huid = uuid4(), uuid4(), uuid4()
@@ -547,10 +548,10 @@ async def test_admin_botx_notify_button_sends_personal_message(monkeypatch, tmp_
     """Кнопка «Отправить сообщение» на карточке BotX: модалка с почтой и текстом."""
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'notify.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    monkeypatch.setattr(main, "Session", sessions)
+    monkeypatch.setattr(db, "Session", sessions)
     monkeypatch.setattr(main.settings, "admin_token", "admin-secret")
     monkeypatch.setattr(main.settings, "notification_token", "")
-    monkeypatch.setattr(main, "BotXClient", FakeBotXClient)
+    monkeypatch.setattr(botx_client, "BotXClient", FakeBotXClient)
     monkeypatch.setattr(chats, "BotXClient", FakeBotXClient)
 
     bot_id, user_huid = uuid4(), uuid4()
@@ -607,8 +608,8 @@ async def test_run_notifications_go_to_the_author_personal_chat(monkeypatch, tmp
     """run_id адресует автора поручения: уведомление уходит в его личный чат с ботом."""
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'runs.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    monkeypatch.setattr(main, "Session", sessions)
-    monkeypatch.setattr(main, "BotXClient", FakeBotXClient)
+    monkeypatch.setattr(db, "Session", sessions)
+    monkeypatch.setattr(botx_client, "BotXClient", FakeBotXClient)
     monkeypatch.setattr(chats, "BotXClient", FakeBotXClient)
 
     bot_id, source_chat, author, personal_chat, external_run = [uuid4() for _ in range(5)]
@@ -676,10 +677,10 @@ async def test_group_chat_creation_contract(monkeypatch, tmp_path):
     """POST /api/v1/chats: только токен маршрута с внутренним ботом, асинхронно."""
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'chats-create.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    monkeypatch.setattr(main, "Session", sessions)
+    monkeypatch.setattr(db, "Session", sessions)
     monkeypatch.setattr(main.settings, "admin_token", "admin-secret")
     monkeypatch.setattr(main.settings, "worker_poll_seconds", 0.01)
-    monkeypatch.setattr(main, "BotXClient", FakeBotXClient)
+    monkeypatch.setattr(botx_client, "BotXClient", FakeBotXClient)
     monkeypatch.setattr(chats, "BotXClient", FakeBotXClient)
 
     bot_id, handlerless_id, admin_huid, member_huid = uuid4(), uuid4(), uuid4(), uuid4()
@@ -830,9 +831,9 @@ async def test_chat_creation_retries_while_botx_is_unavailable(monkeypatch, tmp_
     """Недоступность BotX — повтор с паузой; авторизация — сразу failed."""
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'chats-retry.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    monkeypatch.setattr(main, "Session", sessions)
+    monkeypatch.setattr(db, "Session", sessions)
     monkeypatch.setattr(main.settings, "worker_poll_seconds", 0.01)
-    monkeypatch.setattr(main, "BotXClient", FakeBotXClient)
+    monkeypatch.setattr(botx_client, "BotXClient", FakeBotXClient)
     monkeypatch.setattr(chats, "BotXClient", FakeBotXClient)
 
     bot_id, user_huid = uuid4(), uuid4()
@@ -925,4 +926,70 @@ async def test_chat_creation_retries_while_botx_is_unavailable(monkeypatch, tmp_
     finally:
         FakeBotXClient.users, FakeBotXClient.created, FakeBotXClient.failure = {}, [], None
         FakeBotXClient.admins, FakeBotXClient.personal = [], {}
+        await engine.dispose()
+
+
+async def test_worker_persists_outcome_when_dispatch_reads_the_session(monkeypatch, tmp_path):
+    """Диспетчер читает сессию воркера (резолв внешней системы), оставляя
+    авто-begin-транзакцию; воркер обязан записать результат задания, а не упасть.
+
+    Регрессия: ``_persist`` вызывал ``session.begin()`` на сессии с уже
+    авто-begin'нутой транзакцией и падал с ``InvalidRequestError``, из-за чего
+    задание навсегда оставалось в ``processing`` и воркер рестартил в цикле.
+    """
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'dispatch-reads.db'}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(db, "Session", sessions)
+    monkeypatch.setattr(main.settings, "worker_poll_seconds", 0.01)
+    bot_id, chat_id = uuid4(), uuid4()
+
+    async def dispatch_with_session_read(bot_record, bid, cid, payload, session=None):
+        # Как _resolve_external_system: чтение в сессии воркера авто-begin'ит
+        # транзакцию, которую никто не коммитит.
+        await session.scalar(select(NotificationIntegration.id).limit(1))
+        return "reply"
+
+    monkeypatch.setattr(dispatch, "dispatch_queued_message", dispatch_with_session_read)
+    send = AsyncMock()
+    worker = None
+
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with sessions.begin() as session:
+            session.add(Bot(
+                id=bot_id, name="test",
+                cts_url="https://cts.example.org", secret_key="bot-secret",
+            ))
+            session.add(InternalBot(botx_id=bot_id, name="test handler"))
+            job = Job(bot_id=bot_id, chat_id=chat_id, payload={
+                "kind": "message", "text": "hi",
+                "sender_id": "user", "message_id": "m-1",
+            })
+            session.add(job)
+            await session.flush()
+            job_id = job.id
+
+        worker = asyncio.create_task(main.process_jobs(SimpleNamespace(send_message=send)))
+        async with asyncio.timeout(5):
+            while True:
+                async with sessions() as session:
+                    job = await session.get(Job, job_id)
+                    if job.status == "completed":
+                        break
+                if worker.done():
+                    await worker  # поверх крах воркера вместо зависания
+                await asyncio.sleep(0.01)
+
+        assert send.await_args_list == [call(bot_id=bot_id, chat_id=chat_id, body="reply")]
+        async with sessions() as session:
+            job = await session.get(Job, job_id)
+            assert job.payload["bot_reply"] is True
+            assert job.payload["delivery_text"] == "reply"
+            assert job.payload["delivery_error"] is None
+    finally:
+        if worker is not None:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
         await engine.dispose()

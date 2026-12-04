@@ -5,7 +5,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
-from gateway import main
+from gateway import db, main
 from gateway.backend.models import Base, Job
 
 
@@ -17,8 +17,9 @@ def sqlite_jsonb(_type, _compiler, **_kw):
 async def test_metrics_reports_pending_job_count(monkeypatch, tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'metrics.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    monkeypatch.setattr(main, "Session", sessions)
+    monkeypatch.setattr(db, "Session", sessions)
     monkeypatch.setattr(main.settings, "admin_token", "metrics-admin")
+    monkeypatch.setattr(main.settings, "metrics_token", "metrics-scraper")
 
     try:
         async with engine.begin() as connection:
@@ -38,5 +39,9 @@ async def test_metrics_reports_pending_job_count(monkeypatch, tmp_path):
             assert response.status_code == 200
             assert response.headers["content-type"].startswith("text/plain")
             assert "gateway_pending_jobs 2" in response.text
+
+            scraper = await client.get("/metrics", headers={"X-Metrics-Token": "metrics-scraper"})
+            assert scraper.status_code == 200
+            assert "gateway_pending_jobs 2" in scraper.text
     finally:
         await engine.dispose()

@@ -19,6 +19,8 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.sql import func
 
+from .secrets import EncryptedText
+
 
 class Base(DeclarativeBase): pass
 
@@ -31,7 +33,7 @@ class Bot(Base):
     default_handler: Mapped[str] = mapped_column(String(100), default="echo")
     template_id: Mapped[str] = mapped_column(String(64), default="echo", server_default="echo")
     cts_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    secret_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    secret_key: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     credential_revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -126,7 +128,7 @@ class NotificationIntegration(Base):
     protocol: Mapped[str | None] = mapped_column(String(4))
     outbound_url: Mapped[str | None] = mapped_column(String(2048))
     outbound_auth_type: Mapped[str] = mapped_column(String(16), default="none", server_default="none")
-    outbound_token: Mapped[str | None] = mapped_column(Text)
+    outbound_token: Mapped[str | None] = mapped_column(EncryptedText)
     verify_tls: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     a2a_source: Mapped[str | None] = mapped_column(String(97))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -144,7 +146,7 @@ class ExternalA2AAgent(Base):
     slug: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # Legacy agents kept their own route; new ones inherit the system's connection.
     endpoint: Mapped[str | None] = mapped_column(String(2048))
-    token: Mapped[str | None] = mapped_column(Text)
+    token: Mapped[str | None] = mapped_column(EncryptedText)
     a2a_source: Mapped[str | None] = mapped_column(String(97))
     __table_args__ = (
         UniqueConstraint("integration_id", "endpoint", name="uq_external_a2a_agent_route"),
@@ -251,7 +253,7 @@ class AgentLLM(Base):
     connector: Mapped[str] = mapped_column(String(32), default="openai_http", server_default="openai_http")
     base_url: Mapped[str] = mapped_column(String(500))
     model: Mapped[str] = mapped_column(String(255))
-    api_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    api_key: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     auth_header_name: Mapped[str | None] = mapped_column(String(128))
     auth_scheme: Mapped[str | None] = mapped_column(String(6))
     verify_tls: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())

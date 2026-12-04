@@ -7,6 +7,7 @@ from typing import Literal, Protocol
 import httpx
 
 from .config import settings
+from .http_activity import observe_http
 
 ExternalAuthType = Literal["none", "bearer", "api_key", "token", "basic"]
 ExternalProtocol = Literal["rest", "a2a"]
@@ -98,7 +99,10 @@ class ExternalSystem:
         async with httpx.AsyncClient(
             timeout=10, follow_redirects=False, verify=self.effective_verify_tls, trust_env=False,
         ) as client:
-            response = await client.request(method, url, headers=headers, json=json)
+            response = await observe_http(
+                self.protocol or "rest", method, "Настроенный маршрут API",
+                client.request(method, url, headers=headers, json=json), integration_id=self.id,
+            )
             return response.raise_for_status()
 
 

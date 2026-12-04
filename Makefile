@@ -1,5 +1,5 @@
 RELEASE_ENV ?= release.env
-.PHONY: release-preview release base-hash test test-delivery botx-emulator-up botx-send
+.PHONY: release-preview release base-hash test test-delivery encrypt-credentials botx-emulator-up botx-send
 release-preview:
 	@./scripts/release.sh preview "$(RELEASE_ENV)"
 release:
@@ -13,6 +13,9 @@ test-delivery:
 	@bash -n scripts/*.sh
 	@python3 -m unittest discover -s scripts/tests -q
 
+encrypt-credentials:
+	@PYTHONPATH=src python3 -m gateway.encrypt_credentials
+
 botx-emulator-up:
 	@docker compose build app
 	@docker compose up -d --no-build --wait botx-emulator nginx
@@ -24,6 +27,7 @@ botx-send: export BOTX_EMULATOR_BOT_ID = $(BOT_ID)
 botx-send: export BOTX_EMULATOR_CHAT_ID = $(CHAT_ID)
 botx-send: export BOTX_EMULATOR_USER_HUID = $(USER_HUID)
 botx-send: export BOTX_EMULATOR_CHAT_TYPE = $(CHAT_TYPE)
+botx-send: export BOTX_EMULATOR_MENTION = $(MENTION)
 botx-send: export BOTX_EMULATOR_REPLY_TO = $(REPLY_TO)
 botx-send:
-	@docker compose --profile botx-emulator exec -T -e BOTX_EMULATOR_MESSAGE -e BOTX_EMULATOR_BOT_ID -e BOTX_EMULATOR_CHAT_ID -e BOTX_EMULATOR_USER_HUID -e BOTX_EMULATOR_CHAT_TYPE -e BOTX_EMULATOR_REPLY_TO botx-emulator python /app/botx_emulator.py send
+	@docker compose --profile botx-emulator exec -T -e BOTX_EMULATOR_MESSAGE -e BOTX_EMULATOR_BOT_ID -e BOTX_EMULATOR_CHAT_ID -e BOTX_EMULATOR_USER_HUID -e BOTX_EMULATOR_CHAT_TYPE -e BOTX_EMULATOR_MENTION -e BOTX_EMULATOR_REPLY_TO botx-emulator python /app/botx_emulator.py send

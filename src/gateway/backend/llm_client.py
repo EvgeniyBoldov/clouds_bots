@@ -35,6 +35,8 @@ from uuid import uuid4
 
 import httpx
 
+from .http_activity import observe_http
+
 logger = logging.getLogger(__name__)
 
 # Older llama.cpp grammar parsers reject repetitions at and above this bound.
@@ -337,7 +339,10 @@ class OpenAICompatibleLLM:
                 len(messages), len(request.content), mode, body.get("max_tokens"), timeout_s,
             )
             stage = "send"
-            response = await self._client.send(request)
+            response = await observe_http(
+                "llm", request.method, "/chat/completions", self._client.send(request),
+                **(log_context or {}),
+            )
             if exchange_id is not None:
                 logger.debug(
                     "LLM HTTP response exchange_id=%s context=%r status=%d reason=%r http_version=%r "

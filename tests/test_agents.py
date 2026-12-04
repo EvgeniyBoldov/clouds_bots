@@ -16,7 +16,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
-from gateway import main
+from gateway import db, main
 from gateway.backend import agents, botx_client, integrations
 from gateway.backend.integrations import ExternalSystem, HandlerRequest
 from gateway.backend.llm_client import LLMErrorCode, LLMProviderError
@@ -38,6 +38,7 @@ from gateway.backend.models import (
     NotificationIntegration,
 )
 from gateway.bots.base import BaseBot
+from gateway.runtime import dispatch
 
 
 @compiles(JSONB, "sqlite")
@@ -227,7 +228,7 @@ async def world(monkeypatch, tmp_path):
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    monkeypatch.setattr(main, "Session", sessions)
+    monkeypatch.setattr(db, "Session", sessions)
     monkeypatch.setattr(main.settings, "admin_token", "admin-secret")
     monkeypatch.setattr(main.settings, "worker_poll_seconds", 0.01)
     monkeypatch.setattr(main.settings, "agent_llm_max_attempts", 3)
@@ -395,7 +396,7 @@ async def test_agent_answers_two_dialogs_delegates_and_wakes_on_all_three_reason
     )
     first_message, second_message = uuid4(), uuid4()
     # Ingress: the registered template records the event and answers nothing immediately.
-    assert await main.dispatch_queued_message(world.internal, world.bot_id, world.chat_a, {
+    assert await dispatch.dispatch_queued_message(world.internal, world.bot_id, world.chat_a, {
         "text": "Сколько VPN-подключений было вчера?", "message_id": str(first_message),
         "sender_id": world.user_a, "sender_ad_login": "alice", "sender_ad_domain": "corp",
     }) == ""
@@ -2000,7 +2001,7 @@ async def test_bot_dialog_attaches_the_agent_brain(world):
             conversation = await one(session, AgentConversation)
             assert conversation.next_wake_at is None and conversation.schedule_version == 2
         # The new brain receives the bot's messages; the unbound one gets nothing.
-        assert await main.dispatch_queued_message(world.internal, world.bot_id, world.chat_b, {
+        assert await dispatch.dispatch_queued_message(world.internal, world.bot_id, world.chat_b, {
             "text": "привет", "message_id": str(uuid4()), "sender_id": world.user_b,
         }) == ""
         async with world.sessions() as session:
@@ -2219,3 +2220,14 @@ async def test_a2a_logs_urls_statuses_bodies_and_transport_failures(monkeypatch,
     assert any("error=ConnectTimeout" in msg for msg in messages)
     assert any(f"Bearer {token}" in msg and "A2A HTTP request" in msg for msg in messages)
     assert all(token not in record.message for record in caplog.records if record.levelno >= logging.INFO)
+
+
+async def test_admin_prompt_history_loads_revision_text_on_demand(world):
+    async with admin_client() as admin:
+        url = f"/api/v1/admin/agents/{world.agent_id}/revisions"
+        entries = (await admin.get(url)).raise_for_status().json()["entries"]
+        assert len(entries) == 1 and entries[0]["revision"] == 1 and "prompt" not in entries[0]
+        saved = (await admin.get(f"{url}/1")).raise_for_status().json()
+        current = (await admin.get(f"/api/v1/admin/agents/{world.agent_id}")).raise_for_status().json()
+        assert saved == {"revision": 1, "prompt": current["prompt"]}
+        assert (await admin.get(f"{url}/999")).status_code == 404

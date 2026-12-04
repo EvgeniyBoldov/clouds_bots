@@ -32,6 +32,7 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from .config import settings
+from .http_activity import observe_http
 from .identity import (
     display_name,
     local_time_facts,
@@ -289,7 +290,13 @@ class A2AClient:
                     )
                 stage = "send"
                 logger.info("A2A request %s %s task_id=%r", method, url, task_id)
-                response = await client.send(request)
+                route = "/api/v1/a2a/tasks" if method == "POST" else "/api/v1/a2a/tasks/{task_id}"
+                if A2A_TASKS_PATH not in request.url.path:
+                    route = "Настроенный маршрут A2A"
+                response = await observe_http(
+                    "a2a", method, route, client.send(request),
+                    integration_id=self.system.id, task_id=task_id,
+                )
         except (httpx.RequestError, httpx.InvalidURL, ValueError, asyncio.CancelledError) as exc:
             logger.warning("A2A request failed %s %s task_id=%r stage=%s error=%s elapsed=%.3fs",
                            method, url, task_id, stage, type(exc).__name__, time.monotonic() - started)
@@ -677,6 +684,7 @@ async def run_pass(session_factory, llm, snapshot: dict) -> tuple[AgentDecision,
             raw = await llm.structured(
                 messages, AgentDecision.model_json_schema(),
                 log_context={"pass_id": snapshot["pass_id"], "agent_id": snapshot["agent_id"],
+                             "event_id": snapshot["event_id"],
                              "llm_id": snapshot["llm_id"], "attempt": attempt},
             )
             decision = AgentDecision.model_validate(raw)
@@ -1350,7 +1358,11 @@ async def retry_action(session, action_id: int) -> AgentAction:
 # --------------------------------------------------------------------------------------
 
 
-async def agent_journal(session, agent_id: int, before_id: int | None = None, limit: int = 50) -> dict:
+async def agent_journal(
+    session, agent_id: int, before_id: int | None = None, limit: int = 50, *,
+    reference: str | None = None, status: str | None = None, kind: str | None = None,
+    since: datetime | None = None, until: datetime | None = None,
+) -> dict:
     """Events with their pass, actions and task: wake reason, dialog, revision, delivery outcome."""
     query = (
         select(AgentEvent, AgentConversation.chat_id)
@@ -1359,6 +1371,28 @@ async def agent_journal(session, agent_id: int, before_id: int | None = None, li
     )
     if before_id is not None:
         query = query.where(AgentEvent.id < before_id)
+    if status:
+        query = query.where(AgentEvent.status == status)
+    if kind:
+        query = query.where(AgentEvent.kind == kind)
+    if since:
+        query = query.where(AgentEvent.created_at >= since)
+    if until:
+        query = query.where(AgentEvent.created_at < until)
+    if reference:
+        task_pass = select(AgentAction.pass_id).where(AgentAction.task_id == reference)
+        matches = [
+            AgentEvent.conversation_id == reference,
+            AgentEvent.payload["task_id"].as_string() == reference,
+            AgentEvent.id.in_(select(AgentPass.event_id).where(AgentPass.id.in_(task_pass))),
+        ]
+        if reference.isascii() and reference.isdecimal() and len(reference) <= 10 and int(reference) <= 2_147_483_647:
+            matches.append(AgentEvent.id == int(reference))
+        try:
+            matches.append(AgentConversation.chat_id == UUID(reference))
+        except ValueError:
+            pass
+        query = query.where(or_(*matches))
     rows = (await session.execute(query.order_by(AgentEvent.id.desc()).limit(limit + 1))).all()
     page = rows[:limit]
     event_ids = [event.id for event, _ in page]
@@ -1413,6 +1447,10 @@ async def agent_journal(session, agent_id: int, before_id: int | None = None, li
                 "task_id": task.task_id, "status": task.status, "text": task.text,
                 "initiator_huid": task.initiator_huid, "result": task.result, "created_at": task.created_at,
                 "a2a_target": target_label(task.a2a_target),
+                "integration_id": task.external_system_id,
+                "bot_id": task.bot_id,
+                "delivered_at": task.delivered_at,
+                "finished_at": task.finished_at,
             },
         })
     return {"entries": entries, "next_before_id": page[-1][0].id if len(rows) > limit else None}
@@ -1572,7 +1610,7 @@ async def handle_agent_text(request: HandlerRequest) -> str | None:
     наследующий базовый класс. Без назначенного агент отвечает, что бот
     принимает только команды.
     """
-    from gateway.main import Session
+    from gateway.db import Session
 
     if request.command is not None or request.text.startswith("/"):
         return "Неизвестная команда. Напишите сообщение без слэша или используйте /help."
