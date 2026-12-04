@@ -2,6 +2,7 @@
 reasons, A2A result handling, delivery across a restart, bounded LLM retries and the admin API."""
 
 import asyncio
+import base64
 import json
 import logging
 from datetime import UTC, datetime, timedelta
@@ -17,7 +18,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
 from gateway import db, main
-from gateway.backend import agents, botx_client, integrations
+from gateway.backend import a2a_run_token, agents, botx_client, integrations
 from gateway.backend.integrations import ExternalSystem, HandlerRequest
 from gateway.backend.llm_client import LLMErrorCode, LLMProviderError
 from gateway.backend.models import (
@@ -33,6 +34,7 @@ from gateway.backend.models import (
     AgentTask,
     Base,
     Bot,
+    Chat,
     ExternalA2AAgent,
     InternalBot,
     NotificationIntegration,
@@ -134,6 +136,8 @@ class FakePortal:
         self.received_paths: list[str] = []
         self.polls: list[str] = []
         self.poll_responses: list[httpx.Response] = []
+        # Decrypted run credentials per accepted task, like the portal's admission boundary.
+        self.run_credentials: list[dict] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path, _, task_id = request.url.path.rpartition("/") if request.method == "GET" else (request.url.path, "", "")
@@ -165,7 +169,7 @@ class FakePortal:
         return httpx.Response(202, json={"task_id": body["task_id"]})
 
     def _refusal(self, body: dict) -> tuple[int, str, str] | None:
-        if set(body) - {"task_id", "conversation_id", "source", "user", "data", "agent"}:
+        if set(body) - {"task_id", "conversation_id", "source", "user", "data", "agent", "credentials"}:
             return 422, "validation_error", "extra fields are forbidden"
         for key in ("task_id", "conversation_id"):
             value = body.get(key)
@@ -179,13 +183,51 @@ class FakePortal:
         text = body["data"].get("text")
         if not isinstance(text, str) or not text.strip() or len(text) > 20000:
             return 422, "validation_error", "data.text must be 1..20000 non-blank symbols"
-        canonical = json.dumps(body, sort_keys=True, ensure_ascii=False)
+        refusal = self._check_credentials(body)
+        if refusal:
+            return refusal
+        # The portal excludes credentials from the stored task identity: a retry
+        # with a refreshed token re-confirms the same task with HTTP 202.
+        canonical = json.dumps(
+            {key: value for key, value in body.items() if key != "credentials"},
+            sort_keys=True, ensure_ascii=False,
+        )
         previous = self.accepted.get(body["task_id"])
         if previous is not None and previous != canonical:
             return 409, "task_conflict", "task_id already used with different content"
         if body["user"]["clouds"] not in self.linked and not body["user"].get("mail"):
             return 403, "identity_not_linked", "initiator mail required"
         self.accepted[body["task_id"]] = canonical
+        return None
+
+    def _check_credentials(self, body: dict) -> tuple[int, str, str] | None:
+        """Decrypt and check the CONTRACT.md credentials field, like the portal's admission."""
+        credentials = body.get("credentials")
+        if credentials is None:
+            return None
+        if self.auth_type != "bearer":
+            return 422, "validation_error", "task credentials require an integration principal"
+        if not isinstance(credentials, list) or not 1 <= len(credentials) <= 16:
+            return 422, "validation_error", "credentials must be a list of 1..16"
+        integration_token = self.routes["/api/v1/a2a/tasks"]
+        seen: set[str] = set()
+        decrypted: list[dict] = []
+        for item in credentials:
+            if not isinstance(item, dict) or set(item) != {"source_slug", "auth_type", "token"}:
+                return 422, "validation_error", "bad credential entry"
+            if item["source_slug"] in seen:
+                return 422, "validation_error", f"duplicate source_slug {item['source_slug']!r}"
+            seen.add(item["source_slug"])
+            try:
+                payload = a2a_run_token.decrypt_run_credential(
+                    integration_token=integration_token, task_id=body["task_id"], blob=item["token"],
+                )
+            except a2a_run_token.RunCredentialError:
+                return 422, "validation_error", "run credential decryption failed"
+            decrypted.append({
+                "source_slug": item["source_slug"], "auth_type": item["auth_type"], "payload": payload,
+            })
+        self.run_credentials.append({"task_id": body["task_id"], "credentials": decrypted})
         return None
 
 
@@ -979,6 +1021,86 @@ async def test_task_submission_retries_transport_failures_with_the_same_key(worl
         assert action.status == "completed" and action.attempts == 3 and action.last_error is None
         stored = await session.get(AgentTask, task.id)
         assert stored.status == "submitted" and stored.delivered_at is not None
+
+
+async def store_run_credential(world, chat_id, *, source_slug="external-system", payload=None):
+    """Save a run credential as chat meta through the same helper the ingress will use."""
+    async with world.sessions.begin() as session:
+        chat = await session.scalar(select(Chat).where(
+            Chat.bot_id == world.bot_id, Chat.chat_id == chat_id,
+        ))
+        if chat is None:
+            chat = Chat(bot_id=world.bot_id, chat_id=chat_id, chat_type="personal")
+            session.add(chat)
+            await session.flush()
+        await agents.set_chat_run_credential(
+            session, bot_id=world.bot_id, chat_id=chat_id,
+            source_slug=source_slug, auth_type="bearer",
+            payload=payload if payload is not None else {"token": "temporary-external-token"},
+        )
+
+
+async def test_task_submission_encrypts_chat_run_credentials(world):
+    await store_run_credential(world, world.chat_a)
+    await delegate(world)
+    await deliver_all(world, world.botx)
+
+    assert len(world.portal.requests) == 1
+    payload = world.portal.requests[0]
+    entry = payload["credentials"][0]
+    assert entry["source_slug"] == "external-system" and entry["auth_type"] == "bearer"
+    # Only the ciphertext blob travels; the token itself never appears in the body.
+    assert "temporary-external-token" not in json.dumps(payload)
+    blob = base64.b64decode(entry["token"])
+    assert blob[0] == 1 and len(blob) == 1 + 12 + 16 + len(b'{"token": "temporary-external-token"}')
+    assert world.portal.run_credentials == [{
+        "task_id": payload["task_id"],
+        "credentials": [{
+            "source_slug": "external-system", "auth_type": "bearer",
+            "payload": {"token": "temporary-external-token"},
+        }],
+    }]
+    async with world.sessions() as session:
+        assert (await one(session, AgentTask)).status == "submitted"
+
+
+async def test_task_submission_retry_uses_the_refreshed_chat_run_credential(world):
+    await store_run_credential(world, world.chat_a, payload={"token": "old-external-token"})
+    world.portal.scripted = [httpx.Response(503, text="unavailable")]
+    _llm, task = await delegate(world)
+    assert await agents.deliver_next_action(world.sessions, world.botx)  # the reply
+    assert await agents.deliver_next_action(world.sessions, world.botx)  # task: 503 → rescheduled
+    # The external system refreshes the chat token while the task waits for a retry.
+    await store_run_credential(world, world.chat_a, payload={"token": "new-external-token"})
+    await make_actions_due(world)
+    assert await agents.deliver_next_action(world.sessions, world.botx)  # task: accepted with the new blob
+    assert [r["task_id"] for r in world.portal.requests] == [task.task_id] * 2
+    assert "old-external-token" not in json.dumps(world.portal.requests[-1])
+    assert world.portal.run_credentials == [{
+        "task_id": task.task_id,
+        "credentials": [{
+            "source_slug": "external-system", "auth_type": "bearer",
+            "payload": {"token": "new-external-token"},
+        }],
+    }]
+
+
+async def test_broken_chat_run_credential_rejects_the_task_without_submission(world):
+    async with world.sessions.begin() as session:
+        session.add(Chat(
+            bot_id=world.bot_id, chat_id=world.chat_a, chat_type="personal",
+            settings={"a2a_run_credentials": [
+                # A stored payload that does not match auth_type=bearer (no token field).
+                {"source_slug": "external-system", "auth_type": "bearer", "payload": json.dumps({"no": "token"})},
+            ]},
+        ))
+    _llm, task = await delegate(world)
+    await deliver_all(world, world.botx)
+    assert not world.portal.requests
+    async with world.sessions() as session:
+        stored = await session.get(AgentTask, task.id)
+        assert stored.status == "delivery_failed" and stored.finished_at is not None
+        assert stored.result["error"]["code"] == "run_credential_invalid"
 
 
 async def test_task_submission_gives_up_after_bounded_attempts_and_wakes_the_agent(world, monkeypatch):

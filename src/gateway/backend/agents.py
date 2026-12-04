@@ -31,6 +31,14 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, m
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
+from .a2a_run_token import (
+    MAX_TASK_CREDENTIALS,
+    RunCredentialError,
+    build_task_credentials,
+    normalize_entry,
+    parse_stored_entry,
+    stored_entry_payload,
+)
 from .config import settings
 from .http_activity import observe_http
 from .identity import (
@@ -61,6 +69,7 @@ from .models import (
     AgentResult,
     AgentTask,
     Bot,
+    Chat,
     ExternalA2AAgent,
     InternalBot,
     NotificationIntegration,
@@ -375,7 +384,9 @@ def _safe_detail(response: httpx.Response) -> str:
     return f"HTTP {response.status_code}"
 
 
-def task_payload(task: AgentTask, source: dict[str, str] | None) -> dict:
+def task_payload(
+    task: AgentTask, source: dict[str, str] | None, *, credentials: list[dict[str, str]] | None = None,
+) -> dict:
     """Build the CONTRACT.md task body from the stored delegation."""
     user: dict[str, Any] = {"clouds": task.initiator_huid}
     # Everything the gateway knows about the initiator travels with the task.
@@ -405,6 +416,10 @@ def task_payload(task: AgentTask, source: dict[str, str] | None) -> dict:
     if agent_slug:
         # Identifies the selected agent inside the external system.
         body["agent"] = agent_slug
+    if credentials:
+        # CONTRACT.md run-scoped credentials: ciphertext blobs bound to this
+        # task, decryptable at the portal admission boundary only.
+        body["credentials"] = credentials
     return body
 
 
@@ -427,6 +442,67 @@ async def resolve_identity_mail(session_factory, task: AgentTask) -> str | None:
         return None
     email = record.get("email")
     return email.strip() if isinstance(email, str) and "@" in email else None
+
+
+# --------------------------------------------------------------------------------------
+# Run-scoped credentials stored as chat meta
+# --------------------------------------------------------------------------------------
+
+CHAT_RUN_CREDENTIALS_KEY = "a2a_run_credentials"
+
+
+def chat_run_credential_entries(settings: dict) -> list[dict] | None:
+    """Run-credential entries from the chat meta; None when the chat carries none."""
+    stored = settings.get(CHAT_RUN_CREDENTIALS_KEY)
+    if stored is None:
+        return None
+    if not isinstance(stored, list):
+        raise RunCredentialError("Chat run credentials must be a list")
+    return [parse_stored_entry(entry) for entry in stored]
+
+
+async def set_chat_run_credential(
+    session, *, bot_id: UUID, chat_id: UUID, source_slug: str, auth_type: str, payload: dict,
+) -> None:
+    """Store one run credential as chat meta, encrypted at rest.
+
+    An entry with the same ``source_slug`` is replaced, so an external system can
+    refresh a chat's temporary token at any time; the next submission (including
+    a retry of an already queued task) picks the refreshed value up.
+    """
+    try:
+        entry = normalize_entry({"source_slug": source_slug, "auth_type": auth_type, "payload": payload})
+    except RunCredentialError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    chat = await session.scalar(select(Chat).where(
+        Chat.bot_id == bot_id, Chat.chat_id == chat_id,
+    ).with_for_update())
+    if chat is None:
+        raise HTTPException(404, "Чат не найден.")
+    settings = dict(chat.settings or {})
+    stored = settings.get(CHAT_RUN_CREDENTIALS_KEY)
+    try:
+        if stored is None:
+            entries: list[dict] = []
+        elif isinstance(stored, list):
+            entries = [parse_stored_entry(item) for item in stored]
+        else:
+            raise RunCredentialError("Chat run credentials must be a list")
+    except RunCredentialError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    entries = [item for item in entries if item["source_slug"] != entry["source_slug"]]
+    entries.append(entry)
+    if len(entries) > MAX_TASK_CREDENTIALS:
+        raise HTTPException(422, f"Чат допускает не более {MAX_TASK_CREDENTIALS} креденшелов.")
+    settings[CHAT_RUN_CREDENTIALS_KEY] = [
+        {
+            "source_slug": item["source_slug"],
+            "auth_type": item["auth_type"],
+            "payload": stored_entry_payload(item["payload"]),
+        }
+        for item in entries
+    ]
+    chat.settings = settings
 
 
 # --------------------------------------------------------------------------------------
@@ -1149,14 +1225,45 @@ async def _task_client(session_factory, task_id: str, endpoint: str | None = Non
     return task, client
 
 
+async def _run_credentials_for_task(
+    session_factory, task: AgentTask, client: A2AClient,
+) -> list[dict[str, str]] | None:
+    """Build the CONTRACT.md credentials field from the chat meta, when the chat carries one.
+
+    The blobs are re-encrypted on every attempt, so a refreshed chat token
+    reaches even a retried submission of the same task (CONTRACT.md keeps
+    ``credentials`` out of the task identity).
+    """
+    if task.bot_id is None:
+        return None
+    async with session_factory() as session:
+        chat = await session.scalar(select(Chat).where(
+            Chat.bot_id == task.bot_id, Chat.chat_id == task.chat_id,
+        ))
+    if chat is None:
+        return None
+    entries = chat_run_credential_entries(chat.settings or {})
+    if entries is None:
+        return None
+    integration_token = client.system.token
+    if client.system.auth_type != "bearer" or not integration_token:
+        # The blob key is the token the portal sees in Authorization: Bearer.
+        raise RunCredentialError("Run credentials require a Bearer token on the A2A connection.")
+    return build_task_credentials(
+        integration_token=integration_token, task_id=task.task_id, entries=entries,
+    )
+
+
 async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
     logger.info("A2A submission started pass_id=%s action_id=%s task_id=%r attempt=%s",
                 snapshot["pass_id"], snapshot["id"], snapshot["task_id"], snapshot["attempts"])
     stage = "resolve_connection"
     try:
         task, client = await _task_client(session_factory, snapshot["task_id"])
+        stage = "prepare_credentials"
+        credentials = await _run_credentials_for_task(session_factory, task, client)
         stage = "prepare_payload"
-        body = task_payload(task, client.source)
+        body = task_payload(task, client.source, credentials=credentials)
         recovered = False
         if snapshot["payload"].get("recover_before_polling"):
             stage = "recover_poll"
@@ -1191,6 +1298,12 @@ async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
                        snapshot["pass_id"], snapshot["id"], snapshot["task_id"], stage, http_status, exc.code)
         logger.debug("A2A rejection detail task_id=%r detail=%r", snapshot["task_id"], exc.message, exc_info=True)
         return await _reject_task(session_factory, snapshot, token, exc.code, exc.message)
+    except RunCredentialError as exc:
+        # Broken chat meta or connection cannot heal on a retry; the task fails terminally.
+        logger.warning("A2A submission rejected pass_id=%s action_id=%s task_id=%r stage=%s "
+                       "code='run_credential_invalid' error=%s",
+                       snapshot["pass_id"], snapshot["id"], snapshot["task_id"], stage, exc)
+        return await _reject_task(session_factory, snapshot, token, "run_credential_invalid", str(exc))
     except Exception as exc:
         logger.debug("A2A submission failed action_id=%s task_id=%r error=%r",
                      snapshot["id"], snapshot["task_id"], exc, exc_info=True)
