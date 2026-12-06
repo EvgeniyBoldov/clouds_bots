@@ -35,6 +35,8 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from .secrets import decrypt as decrypt_at_rest
 from .secrets import encrypt as encrypt_at_rest
 
+CHAT_RUN_CREDENTIALS_KEY = "a2a_run_credentials"
+
 _VERSION = b"\x01"
 _SALT = b"ml-portal-a2a-run-credential"
 _INFO = b"a2a-run-credential-v1"

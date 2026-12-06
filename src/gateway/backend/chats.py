@@ -6,12 +6,20 @@ from uuid import UUID
 
 from sqlalchemy import or_, select, text, update
 
+from .a2a_run_token import CHAT_RUN_CREDENTIALS_KEY
 from .botx_client import BotXClient, BotXResponseError
 from .config import settings
 from .models import Bot, Chat
 
 logger = logging.getLogger(__name__)
 PERSONAL_TYPES = {"chat", "personal", "personal_chat", "chattypes.personal_chat"}
+
+
+def template_chat_settings(settings: dict | None) -> dict | None:
+    """Expose chat metadata without the legacy runtime-only credential field."""
+    if settings is None:
+        return None
+    return {key: value for key, value in settings.items() if key != CHAT_RUN_CREDENTIALS_KEY}
 
 
 async def lock_chat(session, bot_id: UUID, address: UUID) -> None:

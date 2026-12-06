@@ -358,3 +358,19 @@ class UserLookupRequest(BaseModel):
         elif not self.ad_login or not self.ad_domain:
             raise ValueError("Specify email or both ad_login and ad_domain")
         return self
+
+
+class WorkCredentialInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_slug: str = Field(min_length=1, max_length=255)
+    auth_type: Literal["token", "bearer", "basic", "api_key"]
+    payload: dict = Field(repr=False)
+
+
+class StartWorkRequest(CreateChatRequest):
+    model_config = ConfigDict(extra="forbid")
+
+    launch_key: str = Field(min_length=1, max_length=255)
+    external_id: str = Field(min_length=1, max_length=255)
+    credentials: list[WorkCredentialInput] = Field(min_length=1, max_length=16, repr=False)

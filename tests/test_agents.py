@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from cryptography.fernet import Fernet
 from pybotx import CallbackNotReceivedError, InvalidBotXStatusCodeError
 from sqlalchemy import event, select, update
 from sqlalchemy.dialects.postgresql import JSONB
@@ -37,10 +38,14 @@ from gateway.backend.models import (
     Chat,
     ExternalA2AAgent,
     InternalBot,
+    Job,
     NotificationIntegration,
+    NotificationRoute,
+    NotificationToken,
+    WorkRequest,
 )
 from gateway.bots.base import BaseBot
-from gateway.runtime import dispatch
+from gateway.runtime import dispatch, jobs
 
 
 @compiles(JSONB, "sqlite")
@@ -2299,7 +2304,7 @@ async def test_a2a_transport_uses_connection_tls_settings(monkeypatch, override)
         assert seen["verify"] is effective and seen["trust_env"] is False
 
 
-async def test_a2a_logs_urls_statuses_bodies_and_transport_failures(monkeypatch, caplog):
+async def test_a2a_logs_statuses_and_transport_failures_without_secrets(monkeypatch, caplog):
     token = "private-a2a-token"
     url = "https://portal.test/api/v1/a2a/tasks"
     bad_response = f"<html>{'x' * 70_000} Portal frontend {token}</html>"
@@ -2335,13 +2340,12 @@ async def test_a2a_logs_urls_statuses_bodies_and_transport_failures(monkeypatch,
     assert f"A2A request POST {url} task_id='task-1'" in messages
     assert any(f"POST {url} task_id='task-1' status=202 content_type='application/json'" in msg for msg in messages)
     assert any(f"GET {url}/task-1 task_id='task-1' status=200" in msg for msg in messages)
-    assert any(msg.startswith("A2A HTTP response") and '"status":"queued"' in msg for msg in messages)
-    submit_log = next(record for record in caplog.records if record.message.startswith("A2A HTTP request"))
-    assert json.loads(submit_log.args[-1]) == payload
-    assert any(f"body={bad_response!r}" in msg and "proxy-response" in msg for msg in messages)
+    assert any(msg.startswith("A2A HTTP response") and "bytes=" in msg for msg in messages)
+    assert any(msg.startswith("A2A HTTP request") and "bytes=" in msg for msg in messages)
     assert any("error=ConnectTimeout" in msg for msg in messages)
-    assert any(f"Bearer {token}" in msg and "A2A HTTP request" in msg for msg in messages)
-    assert all(token not in record.message for record in caplog.records if record.levelno >= logging.INFO)
+    assert token not in caplog.text
+    assert "диагностика" not in caplog.text
+    assert "Portal frontend" not in caplog.text
 
 
 async def test_admin_prompt_history_loads_revision_text_on_demand(world):
@@ -2353,3 +2357,113 @@ async def test_admin_prompt_history_loads_revision_text_on_demand(world):
         current = (await admin.get(f"/api/v1/admin/agents/{world.agent_id}")).raise_for_status().json()
         assert saved == {"revision": 1, "prompt": current["prompt"]}
         assert (await admin.get(f"{url}/999")).status_code == 404
+
+
+@pytest.mark.parametrize("template_id", ["change-management", "example"])
+async def test_external_work_scopes_a2a_credentials_and_blocks_queued_retry_after_close(
+    world, monkeypatch, template_id,
+):
+    class WorkCTS(FakeCTS):
+        async def find_user_by_email(self, mail):
+            return {"user_huid": world.user_a if mail.startswith("admin") else world.user_b}
+
+        async def create_chat(self, name, chat_type, members):
+            assert len(members) == 2
+            return world.chat_a
+
+        async def add_chat_admins(self, chat_id, user_huids):
+            assert [str(user) for user in user_huids] == [world.user_a]
+
+    monkeypatch.setattr(botx_client, "BotXClient", WorkCTS)
+    monkeypatch.setattr(main.settings, "secret_encryption_key", Fernet.generate_key().decode())
+    monkeypatch.setattr(main.settings, "botx_verify_tls", True)
+    api_key = "ntf_work-test"
+    async with world.sessions.begin() as session:
+        internal = await session.get(InternalBot, world.internal.id)
+        internal.template_id = template_id
+        system = await session.get(NotificationIntegration, world.system_id)
+        system.protocol = "a2a"
+        session.add(NotificationRoute(integration_id=system.id, bot_id=world.bot_id, chat_ids=[]))
+        await session.flush()
+        session.add(NotificationToken(
+            integration_id=system.id, bot_id=world.bot_id, digest=main.notification_token_digest(api_key),
+            prefix="ntf_work",
+        ))
+
+    world.internal.template_id = template_id
+    raw_token = "temporary-work-token"
+    body = {
+        "launch_key": "launch-1", "external_id": "CHG-42", "chat_name": "Работы CHG-42",
+        "users": [{"mail": "admin@example.org", "role": "admin"}, {"mail": "member@example.org"}],
+        "credentials": [{
+            "source_slug": "external-system", "auth_type": "bearer", "payload": {"token": raw_token},
+        }],
+    }
+    endpoint = "/api/v1/work-requests"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=main.app), base_url="http://test",
+        headers={"X-API-Key": api_key},
+    ) as client:
+        invalid = await client.post(endpoint, json={**body, "credentials": raw_token})
+        assert invalid.status_code == 422 and raw_token not in invalid.text
+        response = await client.post(endpoint, json=body)
+        assert response.status_code == 202, response.text
+        created = response.json()
+        assert created["status"] == "pending" and created["chat_id"] is None
+        assert (await client.post(endpoint, json=body)).json() == created
+        assert (await client.post(endpoint, json={**body, "external_id": "CHG-43"})).status_code == 409
+
+        async with world.sessions() as session:
+            job = await one(session, Job)
+            assert raw_token not in json.dumps(job.payload) and "credentials" not in job.payload["request"]
+
+        worker = asyncio.create_task(jobs.process_jobs(world.botx, world.sessions))
+        try:
+            async with asyncio.timeout(5):
+                while True:
+                    status = (await client.get(f"{endpoint}/{created['request_id']}")).raise_for_status().json()
+                    if status["status"] != "pending":
+                        break
+                    await asyncio.sleep(0)
+        finally:
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+        assert status["status"] == "active" and status["chat_id"] == str(world.chat_a)
+
+        async def command_from(user, text):
+            return await dispatch.dispatch_queued_message(world.internal, world.bot_id, world.chat_a, {
+                "kind": "message", "is_group": True, "sender_id": user,
+                "message_id": str(uuid4()), "text": text, "command": text.split()[0],
+            })
+
+        assert "нет права" in await command_from(world.user_b, "/work Измени заявку")
+        assert await command_from(world.user_a, "/work Проверь заявку") == ""
+        llm = ScriptedLLM(
+            {"task": {"text": "Проверь заявку"}},
+            {"task": {"text": "Измени заявку"}},
+        )
+        await process(world, llm, world.botx)
+        first = world.portal.requests[0]
+        assert llm.envelope(0)["work"] == {"external_id": "CHG-42", "status": "active"}
+        assert first["data"]["referenced_context"]["external_id"] == "CHG-42"
+        assert world.portal.run_credentials[0]["credentials"][0]["payload"] == {"token": raw_token}
+        assert raw_token not in json.dumps(first)
+
+        assert await command_from(world.user_a, "/work Измени заявку") == ""
+        world.portal.scripted = [httpx.Response(503)]
+        await process(world, llm, world.botx)
+        assert len(world.portal.requests) == 2
+        assert "только уполномоченный" in await command_from(world.user_b, "/close")
+        assert await command_from(world.user_a, "/close") == "Работы закрыты."
+        assert (await client.get(f"{endpoint}/{created['request_id']}")).json()["status"] == "closed"
+
+        await make_actions_due(world)
+        await deliver_all(world, world.botx)
+        assert len(world.portal.requests) == 2
+        async with world.sessions() as session:
+            task = await one(session, AgentTask, AgentTask.task_id == world.portal.requests[-1]["task_id"])
+            assert task.work_request_id == UUID(created["request_id"])
+            assert task.status == "delivery_failed"
+            work = await session.scalar(select(WorkRequest.credentials))
+            assert work.startswith("fernet:") and raw_token not in work

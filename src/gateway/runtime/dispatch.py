@@ -7,10 +7,17 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select
 
 from .. import db
+from ..backend.chats import template_chat_settings
 from ..backend.config import settings
-from ..backend.integrations import EchoHandler, ExternalSystem, HandlerRequest, HttpHandler
+from ..backend.integrations import (
+    EchoHandler,
+    ExternalSystem,
+    HandlerRequest,
+    HandlerResult,
+    HttpHandler,
+)
 from ..backend.models import Bot, Chat, InternalBot, Message, NotificationIntegration
-from ..bots.base import BaseBot, get_template, message_command
+from ..bots.base import BaseBot, get_template
 
 _config_cache: tuple[str, dict] | None = None
 
@@ -119,8 +126,8 @@ async def dispatch_template_message(
         )
 
     template_class = registration.bot_class
-    command_name = request.command.lower() if request.command else None
-    command_info = template_class.command_info(template_class.command_name(request))
+    command_name = template_class.command_name(request)
+    command_info = template_class.command_info(command_name)
     if (
         template_class.legacy_summary
         and command_name == "/summary"
@@ -160,6 +167,10 @@ async def dispatch_template_message(
         if connection is not None:
             request = replace(request, external_system=connection)
         result = await template_class().dispatch(request)
+    return _reply_text(result)
+
+
+def _reply_text(result: HandlerResult) -> str:
     if result.status != "completed" or result.error:
         raise RuntimeError(result.error or "bot template handler failed")
     return result.text or ""
@@ -168,9 +179,10 @@ async def dispatch_template_message(
 async def dispatch_internal_bot_message(
     bot_record: InternalBot, request: HandlerRequest, session=None
 ) -> str:
-    command_name = request.command or message_command(request.text)
+    backend = get_template(bot_record.template_id)
+    handler_class = backend.bot_class if backend else BaseBot
+    command_name = handler_class.command_name(request)
     if command_name:
-        backend = get_template(bot_record.template_id)
         if not backend or not (
             backend.bot_class.has_command(command_name)
             or (command_name == "/summary" and backend.bot_class.legacy_summary)
@@ -180,16 +192,7 @@ async def dispatch_internal_bot_message(
         if session is None:
             return await dispatch_template_message(bot_record, dispatched)
         return await dispatch_template_message(bot_record, dispatched, session=session)
-    if request.chat_type == "group" and not (
-        request.metadata.get("is_mentioned") or request.metadata.get("is_reply_to_bot")
-    ):
-        return ""
-    # Обычный текст обрабатывает шаблон бота: BaseBot.on_message направляет его
-    # назначенному агенту, подклассы могут определить своё поведение.
-    backend = get_template(bot_record.template_id)
-    handler_class = backend.bot_class if backend else BaseBot
-    result = await handler_class().dispatch(request)
-    return result.text or ""
+    return _reply_text(await handler_class().dispatch(request))
 
 
 def system_connection(system: NotificationIntegration | None) -> ExternalSystem | None:
@@ -237,7 +240,7 @@ async def dispatch_queued_message(
             "sender_ad_domain": payload.get("sender_ad_domain"),
             # Сохранённые данные чата: для созданных через API чатов —
             # полный запрос создания (create_request/create_members).
-            "chat_settings": payload.get("chat_settings"),
+            "chat_settings": template_chat_settings(payload.get("chat_settings")),
         },
         internal_bot_id=str(bot_record.id),
     )

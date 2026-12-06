@@ -44,18 +44,12 @@ class ServiceStatusBot(BaseBot):
         return f"Состояние сервиса — {await connector.get_status()}"
 ```
 
-Подключите модуль в `src/gateway/bots/__init__.py` рядом с остальными: `from . import echo, example, kopatych, status_bot`. После развёртывания выберите шаблон **Статус сервиса** в разделе **Внутренние боты** и подключите его к BotX.
+Подключите модуль в `src/gateway/bots/__init__.py` рядом с остальными: `from . import change_management, echo, example, kopatych, status_bot`. После развёртывания выберите шаблон **Статус сервиса** в разделе **Внутренние боты** и подключите его к BotX.
 
 `BaseBot` разбирает команды, вызывает нужный обработчик и приводит `str`, `HandlerResult` или `None` к `HandlerResult`. Обычный текст `BaseBot.on_message` направляет агенту, назначенному боту (бот без агента отвечает, что принимает только команды); шаблон может переопределить `on_message`. Подклассы наследуют команды и могут переопределять обработчики. Декоратор `@command` добавляет команду в каталог шаблона, а `external_system` объявляет её зависимость. Для команд с A2A можно указать `protocol="a2a"`; по умолчанию ожидается REST.
 
-Команда `/ping` в примере ниже обрабатывается через `on_message` без декоратора и отвечает даже до настройки REST-подключения:
-
-```python
-    async def on_message(self, request: HandlerRequest) -> str:
-        if self.command_name(request) == "/ping":
-            return "pong"
-        return "Отправьте /ping для проверки бота или /status для проверки сервиса."
-```
+Команды, доступные в BotX, объявляйте через `@command`. Для примеров REST,
+адресованного текста и передачи поручений агенту см. [руководство по фреймворку](bot-framework/README.md).
 
 ## 3. Настройте подключение и проверьте команду
 

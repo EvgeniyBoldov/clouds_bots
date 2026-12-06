@@ -1,7 +1,8 @@
 """Notification, chat and user-facing message endpoints."""
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
+from pydantic import ValidationError
 from sqlalchemy import select
 
 from .. import db
@@ -13,15 +14,18 @@ from ..backend.models import (
     Job,
     Message,
     NotificationToken,
+    WorkRequest,
 )
 from ..schemas import (
     BotXNotifyRequest,
     ChatMessageRequest,
     CreateChatRequest,
     SendMessageRequest,
+    StartWorkRequest,
     UserLookupRequest,
 )
 from ..security import authorized, authorized_notification
+from ..services import work_requests
 from ..services.messages import (
     allows_notification,
     authorize_run,
@@ -254,3 +258,37 @@ async def search_user(
     except botx_client.BotXClientError as exc:
         raise HTTPException(502, "Could not search user through BotX") from exc
     return {"user": result}
+
+
+@router.post(
+    "/api/v1/work-requests", status_code=202,
+    openapi_extra={"requestBody": {"required": True, "content": {"application/json": {
+        "schema": StartWorkRequest.model_json_schema(ref_template="#/paths/~1api~1v1~1work-requests/post/requestBody/content/application~1json/schema/$defs/{model}"),
+    }}}},
+)
+async def start_work(
+    request: Request,
+    token: NotificationToken | None = Depends(authorized_notification),  # noqa: B008
+):
+    # FastAPI's default validation errors can include raw submitted input.
+    try:
+        data = StartWorkRequest.model_validate_json(await request.body())
+    except ValidationError:
+        raise HTTPException(422, "Invalid work request") from None
+    return await work_requests.start(data, token)
+
+
+@router.get("/api/v1/work-requests/{request_id}")
+async def get_work(
+    request_id: uuid.UUID,
+    token: NotificationToken | None = Depends(authorized_notification),  # noqa: B008
+):
+    if token is None:
+        raise HTTPException(401, "Integration token required")
+    async with db.Session() as session:
+        work = await session.get(WorkRequest, request_id)
+        if not work or work.integration_id != token.integration_id or not await allows_notification(
+            session, token, work.bot_id, work.chat_id, user_targeted=work.chat_id is None,
+        ):
+            raise HTTPException(404, "Work request not found")
+        return work_requests.public_status(work)

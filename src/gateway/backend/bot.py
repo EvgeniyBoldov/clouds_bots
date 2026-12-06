@@ -117,7 +117,7 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
     )
     reply = message.reply
     is_reply_to_bot = bool(reply and str(reply.author_id) == str(bot_id))
-    from .chats import PERSONAL_TYPES, lock_chat, record_chat
+    from .chats import PERSONAL_TYPES, lock_chat, record_chat, template_chat_settings
 
     raw_chat_type = str(getattr(message.chat, "type", "unknown")).lower()
     personal = raw_chat_type in PERSONAL_TYPES
@@ -186,7 +186,7 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
                     "command": command,
                     # Данные чата (например, запрос создания чата) — бот читает
                     # их из metadata["chat_settings"] будущих сообщений.
-                    "chat_settings": chat.settings,
+                    "chat_settings": template_chat_settings(chat.settings),
                     **({"sender_ad_login": getattr(message.sender, "ad_login", None),
                         "sender_ad_domain": getattr(message.sender, "ad_domain", None)}
                         if not command or (template_class and template_class.needs_sender_identity) else {}),

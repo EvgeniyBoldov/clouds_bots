@@ -386,6 +386,32 @@ class AgentMessage(Base):
     __table_args__ = (Index("ix_agent_messages_dialog", "conversation_id", "id"),)
 
 
+class WorkRequest(Base):
+    __tablename__ = "work_requests"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    integration_id: Mapped[int] = mapped_column(ForeignKey("notification_integrations.id", ondelete="CASCADE"))
+    internal_bot_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("internal_bots.id", ondelete="CASCADE"))
+    bot_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("bots.id", ondelete="CASCADE"))
+    launch_key: Mapped[str] = mapped_column(String(255))
+    external_id: Mapped[str] = mapped_column(String(255))
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    chat_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    a2a_system_id: Mapped[int] = mapped_column(Integer)
+    a2a_url: Mapped[str] = mapped_column(Text)
+    parameters: Mapped[dict] = mapped_column(JSONB)
+    members: Mapped[list[dict]] = mapped_column(JSONB, default=list)
+    credentials: Mapped[str] = mapped_column(Text, deferred=True, deferred_raiseload=True)
+    error: Mapped[str | None] = mapped_column(String(100))
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("integration_id", "launch_key", name="uq_work_requests_launch"),
+        UniqueConstraint("bot_id", "chat_id", name="uq_work_requests_chat"),
+    )
+
+
 class AgentTask(Base):
     """A delegation to Pochemuchka; ``task_id`` is assigned once and used as the idempotency key."""
     __tablename__ = "agent_tasks"
@@ -404,6 +430,8 @@ class AgentTask(Base):
     pass_id: Mapped[int | None] = mapped_column(ForeignKey("agent_passes.id", ondelete="SET NULL"), nullable=True)
     external_system_id: Mapped[int | None] = mapped_column(ForeignKey("notification_integrations.id", ondelete="SET NULL"), nullable=True)
     a2a_target: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    # Keep the scope identifier if its request is removed so submission fails closed.
+    work_request_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     text: Mapped[str] = mapped_column(Text)
     referenced_context: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     status: Mapped[str] = mapped_column(String(24), default="pending", server_default="pending")

@@ -15,6 +15,6 @@
 Пример внешнего REST-коннектора для команды — в docs/bot-connectors.md.
 """
 
-from . import echo, example, kopatych  # импорт = регистрация шаблона
+from . import change_management, echo, example, kopatych  # импорт = регистрация шаблона
 
-__all__ = ["echo", "example", "kopatych"]
+__all__ = ["change_management", "echo", "example", "kopatych"]

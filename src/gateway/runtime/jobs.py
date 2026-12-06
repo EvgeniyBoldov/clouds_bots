@@ -17,7 +17,7 @@ from .. import db
 from ..backend import assignments, botx_client
 from ..backend.chats import personal_chat_for_user, record_chat
 from ..backend.config import settings
-from ..backend.models import Bot, BotTestChat, Chat, InternalBot, Job
+from ..backend.models import Bot, BotTestChat, Chat, InternalBot, Job, WorkRequest
 from ..backend.test_chat import save_reply
 from ..services.identity import botx_user_huid
 from . import dispatch
@@ -91,24 +91,39 @@ async def process_create_chat_job(
         bot = await session.get(Bot, bot_id)
         if not bot or not bot.enabled or not bot.cts_url or not bot.secret_key:
             raise ValueError("Chat-creation BotX is unavailable")
+    work_id = uuid.UUID(payload["work_request_id"]) if payload.get("work_request_id") else None
+    chat_id = None
     members: list[dict] = []
+    if work_id:
+        async with session_factory() as session:
+            work = await session.get(WorkRequest, work_id)
+            if not work or work.status != "pending" or work.bot_id != bot_id:
+                raise ValueError("Work request is unavailable")
+            chat_id, members = work.chat_id, work.members
     async with botx_client.BotXClient(
         bot_id=bot_id, cts_url=bot.cts_url, secret_key=bot.secret_key
     ) as client:
-        for user in request["users"]:
-            resolved = await client.find_user_by_email(user["mail"])
-            if resolved is None:
-                raise ValueError(f"User {user['mail']} was not found on this eXpress server")
-            members.append({
-                "mail": user["mail"],
-                "user_huid": str(botx_user_huid(resolved)),
-                "role": user["role"],
-            })
-        chat_id = await client.create_chat(
-            request["chat_name"],
-            "group_chat",
-            [uuid.UUID(member["user_huid"]) for member in members],
-        )
+        if chat_id is None:
+            for user in request["users"]:
+                resolved = await client.find_user_by_email(user["mail"])
+                if resolved is None:
+                    raise ValueError(f"User {user['mail']} was not found on this eXpress server")
+                members.append({
+                    "mail": user["mail"],
+                    "user_huid": str(botx_user_huid(resolved)),
+                    "role": user["role"],
+                })
+            chat_id = await client.create_chat(
+                request["chat_name"], "group_chat",
+                [uuid.UUID(member["user_huid"]) for member in members],
+            )
+            if work_id:
+                # Resume administrator setup on this chat after a recoverable BotX error.
+                async with session_factory.begin() as session:
+                    work = await session.get(WorkRequest, work_id, with_for_update=True)
+                    if not work or work.status != "pending":
+                        raise ValueError("Work request is unavailable")
+                    work.chat_id, work.members = chat_id, members
         admins = [uuid.UUID(member["user_huid"]) for member in members if member["role"] == "admin"]
         if admins:
             await client.add_chat_admins(chat_id, admins)
@@ -317,6 +332,13 @@ async def _persist(
         if execution.kind == "notification":
             record.chat_id = execution.chat_id
         if execution.kind == "create_chat":
+            if work_id := execution.payload.get("work_request_id"):
+                work = await session.get(WorkRequest, uuid.UUID(work_id), with_for_update=True)
+                if work and work.status == "pending":
+                    if outcome.status == "completed":
+                        work.status = "active"
+                    elif outcome.status == "failed":
+                        work.status, work.error = "failed", outcome.delivery_error
             if execution.created_chat_id is not None:
                 record.chat_id = execution.created_chat_id
             record.payload = {

@@ -32,6 +32,7 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from .a2a_run_token import (
+    CHAT_RUN_CREDENTIALS_KEY,
     MAX_TASK_CREDENTIALS,
     RunCredentialError,
     build_task_credentials,
@@ -292,10 +293,10 @@ class A2AClient:
                     logger.debug(
                         "A2A HTTP request exchange_id=%s task_id=%r integration_id=%s system=%r "
                         "method=%s url=%r auth_type=%r timeout=%r verify_tls=%r saved_verify_tls=%r "
-                        "trust_env=False headers=%r body=%r",
+                        "trust_env=False bytes=%d",
                         exchange_id, task_id, self.system.id, self.system.name, request.method, str(request.url),
                         self.system.auth_type, request.extensions.get("timeout"), verify_tls, self.system.verify_tls,
-                        request.headers.raw, request.content.decode("utf-8"),
+                        len(request.content),
                     )
                 stage = "send"
                 logger.info("A2A request %s %s task_id=%r", method, url, task_id)
@@ -318,9 +319,9 @@ class A2AClient:
         if exchange_id is not None:
             logger.debug(
                 "A2A HTTP response exchange_id=%s task_id=%r status=%d reason=%r http_version=%r "
-                "elapsed=%.3fs headers=%r body=%r",
+                "elapsed=%.3fs bytes=%d",
                 exchange_id, task_id, response.status_code, response.reason_phrase, response.http_version,
-                time.monotonic() - started, response.headers.raw, response.text,
+                time.monotonic() - started, len(response.content),
             )
         return response
 
@@ -347,7 +348,11 @@ class A2AClient:
             response.status_code == 503 and code == "a2a_result_route_unavailable"
         )
         if permanent:
-            raise TaskSubmissionRejected(code or "rejected", _safe_detail(response), response.status_code)
+            detail = (
+                f"Исполнитель A2A отклонил поручение (HTTP {response.status_code})."
+                if "credentials" in payload else _safe_detail(response)
+            )
+            raise TaskSubmissionRejected(code or "rejected", detail, response.status_code)
         response.raise_for_status()
 
     async def poll(self, task_id: str, conversation_id: str) -> A2ATaskOutcome | None:
@@ -447,9 +452,6 @@ async def resolve_identity_mail(session_factory, task: AgentTask) -> str | None:
 # --------------------------------------------------------------------------------------
 # Run-scoped credentials stored as chat meta
 # --------------------------------------------------------------------------------------
-
-CHAT_RUN_CREDENTIALS_KEY = "a2a_run_credentials"
-
 
 def chat_run_credential_entries(settings: dict) -> list[dict] | None:
     """Run-credential entries from the chat meta; None when the chat carries none."""
@@ -694,14 +696,25 @@ async def process_next_event(session_factory, llm) -> bool:
         # A retried pass keeps the revision it started with; attempts count every model call.
         current.status, current.error, current.finished_at = "processing", None, None
         await session.flush()
-        targets = None
-        if agent.a2a_targets_configured:
+        work = None
+        if conversation.bot_id is not None:
+            from ..services.work_requests import find_chat_work
+
+            work = await find_chat_work(session, conversation.bot_id, conversation.chat_id)
+        targets = [] if work is not None and work.status != "active" else None
+        if agent.a2a_targets_configured and targets is None:
+            allowed = (
+                select(ExternalA2AAgent).join(AgentA2ATarget)
+                .where(AgentA2ATarget.agent_id == agent.id).order_by(ExternalA2AAgent.id)
+            )
+            if work is not None:
+                allowed = allowed.where(
+                    ExternalA2AAgent.integration_id == work.a2a_system_id,
+                    ExternalA2AAgent.endpoint.is_(None),
+                )
             targets = [
                 {"id": target.id, "name": target.name, "description": target.description}
-                for target in await session.scalars(
-                    select(ExternalA2AAgent).join(AgentA2ATarget)
-                    .where(AgentA2ATarget.agent_id == agent.id).order_by(ExternalA2AAgent.id),
-                )
+                for target in await session.scalars(allowed)
             ]
         snapshot = {
             "event_id": event.id, "pass_id": current.id, "revision": current.prompt_revision,
@@ -711,6 +724,7 @@ async def process_next_event(session_factory, llm) -> bool:
             "chat_id": conversation.chat_id, "reply_to_message_id": conversation.reply_to_message_id,
             "initiator_huid": conversation.initiator_huid, "initiator_name": conversation.initiator_name,
             "timezone": conversation.timezone, "llm_id": agent.llm_id, "a2a_targets": targets,
+            "work": {"external_id": work.external_id, "status": work.status} if work else None,
         }
     try:
         client = await llm.client_for(snapshot["llm_id"]) if isinstance(llm, LLMRegistry) else llm
@@ -872,6 +886,7 @@ def build_messages(prompt: str, *, snapshot: dict, transcript: list[AgentMessage
     envelope = {
         "wake": wake,
         "now": now.isoformat(),
+        **({"work": snapshot["work"]} if snapshot.get("work") else {}),
         "now_local": local_time_facts(now, safe_timezone(snapshot.get("timezone"), settings.kopatych_timezone)),
         **({"sender": sender} if sender else {}),
         "tasks": [
@@ -967,6 +982,24 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
         initiator = _initiator(snapshot, conversation)
         a2a_target = None
         system_id = None
+        work = None
+        if decision.task is not None and conversation.bot_id is not None:
+            from ..services.work_requests import find_chat_work
+
+            work = await find_chat_work(session, conversation.bot_id, conversation.chat_id)
+        if work is not None and decision.task is not None:
+            from ..bots.base import get_template
+
+            internal = await session.get(InternalBot, conversation.internal_bot_id)
+            registration = get_template(internal.template_id) if internal else None
+            if (
+                work.status != "active" or work.internal_bot_id != conversation.internal_bot_id
+                or initiator is None or registration is None
+                or not registration.bot_class().can_manage_work(work.members, initiator)
+            ):
+                decision = decision.model_copy(update={
+                    "task": None, "message": "Поручение недоступно в рамках этих работ.",
+                })
         if decision.task is not None and initiator is not None:
             if agent is None or agent.internal_bot_id != conversation.internal_bot_id:
                 raise LLMOutputError("Бот больше не связан с этим агентом.")
@@ -1039,7 +1072,11 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
                     initiator_timezone=_initiator_timezone(snapshot, conversation),
                     initiator_identity=event.payload.get("identity") or None,
                     pass_id=pass_.id, external_system_id=system_id, a2a_target=a2a_target, text=decision.task.text,
-                    referenced_context=event.payload.get("referenced_context") or None,
+                    work_request_id=work.id if work else None,
+                    referenced_context=(
+                        {**(event.payload.get("referenced_context") or {}), "external_id": work.external_id}
+                        if work else event.payload.get("referenced_context") or None
+                    ),
                 )
                 session.add(task)
                 await session.flush()
@@ -1228,12 +1265,19 @@ async def _task_client(session_factory, task_id: str, endpoint: str | None = Non
 async def _run_credentials_for_task(
     session_factory, task: AgentTask, client: A2AClient,
 ) -> list[dict[str, str]] | None:
-    """Build the CONTRACT.md credentials field from the chat meta, when the chat carries one.
+    """Build credentials for this submission attempt using the task's stored scope."""
+    if task.work_request_id is not None:
+        from ..services.work_requests import credentials_for_submission
 
-    The blobs are re-encrypted on every attempt, so a refreshed chat token
-    reaches even a retried submission of the same task (CONTRACT.md keeps
-    ``credentials`` out of the task identity).
-    """
+        entries = await credentials_for_submission(session_factory, task, client.system.id, client.url)
+        if (
+            client.system.auth_type != "bearer" or not client.system.token
+            or not client.url.startswith("https://") or not client.system.effective_verify_tls
+        ):
+            raise RunCredentialError("Work credentials require a verified HTTPS Bearer A2A connection.")
+        return build_task_credentials(
+            integration_token=client.system.token, task_id=task.task_id, entries=entries,
+        )
     if task.bot_id is None:
         return None
     async with session_factory() as session:
@@ -1260,10 +1304,6 @@ async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
     stage = "resolve_connection"
     try:
         task, client = await _task_client(session_factory, snapshot["task_id"])
-        stage = "prepare_credentials"
-        credentials = await _run_credentials_for_task(session_factory, task, client)
-        stage = "prepare_payload"
-        body = task_payload(task, client.source, credentials=credentials)
         recovered = False
         if snapshot["payload"].get("recover_before_polling"):
             stage = "recover_poll"
@@ -1274,6 +1314,9 @@ async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
                 if exc.status_code != 404:
                     raise
         if not recovered:
+            stage = "prepare_credentials"
+            credentials = await _run_credentials_for_task(session_factory, task, client)
+            body = task_payload(task, client.source, credentials=credentials)
             stage = "submit"
             try:
                 await client.submit(body)
@@ -1290,6 +1333,10 @@ async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
                     if stored is not None:
                         stored.initiator_mail = mail
                 body["user"]["mail"] = mail
+                if task.work_request_id is not None:
+                    stage = "prepare_credentials"
+                    body["credentials"] = await _run_credentials_for_task(session_factory, task, client)
+                    stage = "submit"
                 await client.submit(body)
     except TaskSubmissionRejected as exc:
         http_status = exc.status_code if stage in {"submit", "recover_poll"} else None
@@ -1716,7 +1763,7 @@ async def run_agent_worker(session_factory, bot_client) -> None:
 # --------------------------------------------------------------------------------------
 
 
-async def handle_agent_text(request: HandlerRequest) -> str | None:
+async def handle_agent_text(request: HandlerRequest, *, text: str | None = None) -> str | None:
     """Обычный текст: записать событие диалога для агента, назначенного боту.
 
     Вызывается из ``BaseBot.on_message``, поэтому текст обрабатывает любой бот,
@@ -1725,13 +1772,15 @@ async def handle_agent_text(request: HandlerRequest) -> str | None:
     """
     from gateway.db import Session
 
-    if request.command is not None or request.text.startswith("/"):
-        return "Неизвестная команда. Напишите сообщение без слэша или используйте /help."
-    if request.chat_type == "group" and not (
-        request.metadata.get("is_mentioned") or request.metadata.get("is_reply_to_bot")
-    ):
-        return None
-    text = request.text.strip()
+    if text is None:
+        if request.command is not None or request.text.startswith("/"):
+            return "Неизвестная команда. Напишите сообщение без слэша или используйте /help."
+        if request.chat_type == "group" and not (
+            request.metadata.get("is_mentioned") or request.metadata.get("is_reply_to_bot")
+        ):
+            return None
+        text = request.text
+    text = text.strip()
     if not text or request.internal_bot_id is None:
         return None
     async with Session() as session:

@@ -34,7 +34,7 @@ def test_echo_template_catalog_and_commands():
     assert entry is not None
     assert {item.name for item in entry.bot_class.command_catalog()} == {"/help", "/ping"}
     # "agent" is no longer a template: bots get a command backend plus an agent brain.
-    assert {item["id"] for item in template_catalog()} == {"echo", "example", "kopatych"}
+    assert {item["id"] for item in template_catalog()} == {"echo", "example", "kopatych", "change-management"}
     assert get_template("kopatych").bot_class is KopatychBot
 
     assert asyncio.run(EchoBot().dispatch(request("/ping", "/ping"))).text == "pong"
@@ -286,3 +286,87 @@ def test_create_bot_persists_selected_template_and_updates_runtime_provider(monk
     assert result["template_status"] == "available"
     assert "secret_key" not in result
     assert invalidated == [BotAccountKey(server_id="cts.example.org", bot_id=bot_id)]
+
+
+async def test_queued_example_routes_all_text_hooks_and_hides_legacy_credentials(monkeypatch):
+    from dataclasses import replace
+
+    from gateway.backend.models import InternalBot
+    from gateway.bots.example import ExampleBot
+
+    async def check_group_hook(self, request):
+        if request.text == "пример: пинг":
+            assert request.metadata["chat_settings"] == {"create_request": {"chat_name": "Group"}}
+        return await original(self, request)
+
+    original = ExampleBot.on_group_message
+    monkeypatch.setattr(ExampleBot, "on_group_message", check_group_hook)
+    bot = InternalBot(
+        id=UUID("123e4567-e89b-12d3-a456-426655440003"),
+        name="Example",
+        template_id="example",
+    )
+    message = request("пример: пинг")
+    payload = {
+        "kind": "message", "is_group": True, "sender_id": message.user_id,
+        "message_id": message.message_id, "text": message.text,
+        "chat_settings": {
+            "create_request": {"chat_name": "Group"},
+            "a2a_run_credentials": [{"payload": "internal"}],
+        },
+    }
+    output = await dispatch.dispatch_queued_message(
+        bot, UUID(message.bot_id), UUID(message.chat_id), payload,
+    )
+    assert "обычное сообщение группы" in output
+    assert await dispatch.dispatch_internal_bot_message(bot, replace(message, text="обычный текст")) == ""
+    assert "вижу упоминание" in (await dispatch.dispatch_internal_bot_message(
+        bot, replace(message, metadata={"is_mentioned": True}),
+    )).lower()
+    assert "вижу ответ" in (await dispatch.dispatch_internal_bot_message(
+        bot, replace(message, metadata={"is_reply_to_bot": True, "is_mentioned": True}),
+    )).lower()
+    assert "/ask" in await dispatch.dispatch_internal_bot_message(bot, replace(message, chat_type="personal"))
+    assert await dispatch.dispatch_internal_bot_message(bot, replace(message, text="/unknown")) == ""
+
+
+async def test_queued_text_handler_failure_reaches_worker(monkeypatch):
+    from gateway.backend.models import InternalBot
+    from gateway.bots.example import ExampleBot
+
+    async def fail(self, request):
+        return HandlerResult(status="failed", error="handler failure")
+
+    monkeypatch.setattr(ExampleBot, "on_group_message", fail)
+    with pytest.raises(RuntimeError, match="handler failure"):
+        await dispatch.dispatch_internal_bot_message(InternalBot(template_id="example"), request("group"))
+
+
+async def test_example_rest_command_and_explicit_agent_text(monkeypatch):
+    from dataclasses import replace
+
+    import httpx
+
+    from gateway.backend import agents
+    from gateway.backend.integrations import ExternalSystem
+    from gateway.bots.example import ExampleBot
+
+    async def call(self, method, **kwargs):
+        assert method == "GET"
+        assert self.url == "https://status.example.org/api/v1/status"
+        return httpx.Response(200, json={"status": "ok"})
+
+    async def queue(message, *, text=None):
+        assert message.command == "/ask"
+        assert not message.metadata.get("is_mentioned")
+        assert text == "Проверь статус"
+
+    monkeypatch.setattr(ExternalSystem, "request", call)
+    monkeypatch.setattr(agents, "handle_agent_text", queue)
+    bot = ExampleBot()
+    status = replace(request("/status", "/status"), external_system=ExternalSystem(
+        1, "Status", "https://status.example.org/api/v1", "none", None, "status-api", "rest",
+    ))
+    assert (await bot.dispatch(status)).text == "Состояние сервиса — ok"
+    ask = replace(request("/ask Проверь статус", "/ask"), chat_type="personal")
+    assert (await bot.dispatch(ask)).text is None

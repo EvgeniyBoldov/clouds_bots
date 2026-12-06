@@ -46,6 +46,10 @@ def test_group_history_and_routing(monkeypatch):
             await session.flush()
             internal = InternalBot(botx_id=bot_id, name="test handler", template_id="echo")
             session.add(internal)
+            session.add(Chat(
+                bot_id=bot_id, chat_id=chat_id, chat_type="group",
+                settings={"a2a_run_credentials": [{"payload": "internal"}], "general": "visible"},
+            ))
         received = []
         reply_to = uuid.uuid4()
 
@@ -79,6 +83,7 @@ def test_group_history_and_routing(monkeypatch):
                 assert len((await session.scalars(select(InboundEvent))).all()) == 4
                 jobs = (await session.scalars(select(Job).order_by(Job.id))).all()
                 assert [job.payload["command"] for job in jobs] == [None, "/ping"]
+                assert all(job.payload["chat_settings"] == {"general": "visible"} for job in jobs)
             async with sessions.begin() as session:
                 session.add(UserGrant(internal_bot_id=internal.id, user_id=str(huid), permission="use"))
             await send("hello", mention=True)

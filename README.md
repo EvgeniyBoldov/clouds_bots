@@ -17,7 +17,7 @@ The Compose stack binds the admin UI to `127.0.0.1` by default (`GATEWAY_BIND_AD
 
 ## pybotx integration status
 
-`src/gateway/backend/bot.py` uses pybotx's `BotAccountProvider` snapshot so newly registered credentials apply without restarting the process. It persists authorized personal messages, deduplicates events, answers personal chats, and routes group messages to the selected template, with default replies for structured contact mentions, replies to the bot, and slash commands. Group calls are open to all users. Use `allowed_data=all` in eXpress admin.
+`src/gateway/backend/bot.py` uses pybotx's `BotAccountProvider` snapshot so newly registered credentials apply without restarting the process. It persists authorized personal messages, deduplicates events, answers personal chats, and routes group messages to the selected template, with default replies for structured contact mentions, replies to the bot, and slash commands. Personal messages and text addressed to the bot in a group require the user's `use` grant. A template can require the same grant for its group commands. Use `allowed_data=all` in eXpress admin.
 
 The main app mounts the documented pybotx routes and runs a PostgreSQL polling worker that sends queued notification messages through the gateway's own BotX client (`src/gateway/backend/botx_client.py`); message and summary replies still go through pybotx's `Bot.send_message`. `gateway.backend.bot` supplies the shared collector and Bot instance.
 
@@ -37,7 +37,7 @@ src/gateway/
 ├── runtime/     — dispatch входящих сообщений и обработка очереди jobs
 ├── backend/     — ядро: модели БД, BotX-клиент, агенты, LLM, поручения ML Portal
 ├── frontend/    — статика админки (admin.html / admin.css / admin.js)
-└── bots/        — шаблоны ботов: base.py (BaseBot), echo, example, kopatych
+└── bots/        — шаблоны ботов и BaseBot (echo, example, kopatych, change-management)
 ```
 
 `main.py` намеренно остаётся тонкой точкой входа: исторические импорты
@@ -121,6 +121,8 @@ Existing templates that use a per-bot external-system link can continue reading 
 
 ## Bot behavior templates
 
+See the [bot framework guide](docs/bot-framework/README.md) for the architecture, template API, access rules and development workflow.
+
 Each internal bot stores a `template_id`. Create the bot and select its BotX connection under **Внутренние боты**. Grant users personal chat access in the same section. A connection without a handler can send messages through outbound routes. The incoming BotX request is authenticated by pybotx; the worker uses the verified BotX id to find the linked internal bot and dispatch the message to its template. The admin API accepts only a registered template id and cannot import arbitrary Python modules.
 
 The built-in `echo` template provides `/help` and answers `/ping` with `pong`; `example` in `src/gateway/bots/example.py` is a documented reference bot. Ordinary text is handled by `BaseBot.on_message`: it routes the message to the bot's assigned agent (see the AI section) and answers that it only takes commands when no agent is assigned. A template can override `on_message` to process text itself. To add a new bot, create `src/gateway/bots/welcome.py`:
@@ -145,10 +147,10 @@ class WelcomeBot(BaseBot):
 Connect the module in `src/gateway/bots/__init__.py` so the registration runs at import:
 
 ```python
-from . import echo, example, kopatych, welcome  # import = template registration
+from . import change_management, echo, example, kopatych, welcome  # import = template registration
 ```
 
-Then rebuild/redeploy the app. The registered class and commands appear in `GET /api/v1/admin/bot-templates`; select the template on a BotX account in the admin page. Template IDs are stable bindings stored in PostgreSQL, while the code implementation comes from the currently deployed registry. If a selected id is missing after deployment, the bot list reports `template_status: "unavailable"` and messages receive an explicit unavailable response until an administrator selects an available template.
+Then rebuild/redeploy the app. The registered class and commands appear in `GET /api/v1/admin/bot-templates`; select the template on a BotX account in the admin page. Template IDs are stable bindings stored in PostgreSQL, while the code implementation comes from the currently deployed registry. If a selected id is missing after deployment, the bot list reports `template_status: "unavailable"`. The worker skips commands and handles ordinary text with the base hooks until an administrator selects an available template.
 
 Commands inherit from base classes. A decorated method with the same command name replaces the inherited command; an ordinary Python method override can replace its inherited implementation. `/summary` keeps the legacy history summary behavior when the selected template does not declare that command. A template that explicitly declares `/summary` takes precedence; the legacy fallback remains group-only and honors the chat history setting.
 
@@ -278,7 +280,7 @@ Gateway сохраняет событие и ставит отправку в и
 `GATEWAY_AGENT_TASK_POLL_SECONDS` (по умолчанию 5 секунд). Ошибка опроса видна
 в журнале. Повтор действия возобновляет GET по тому же task_id.
 
-Если чат несёт временный креденшел внешней системы, шлюз передаёт его в теле поручения
+Для чатов со старой настройкой временных креденшелов шлюз передаёт их в теле поручения
 полем `credentials` — только шифротекстом. Креденшел хранится в мете чата
 (`chats.settings.a2a_run_credentials`) и зашифрован ключом `GATEWAY_SECRET_ENCRYPTION_KEY`;
 при каждой отправке (включая повтор того же `task_id`) он заново шифруется ключом,
@@ -292,9 +294,10 @@ Bearer-токена завершают поручение ошибкой `run_cr
 Дальше `A2A submission started` отмечает запуск доставки, `A2A request POST` — передачу
 собранного HTTP-запроса клиенту, а `A2A submission recorded` — запись исхода в БД.
 Ошибка настройки подключения помечается `stage=resolve_connection` и `http_status=None`.
-С `GATEWAY_LOG_LEVEL=DEBUG` записи `LLM HTTP` и `A2A HTTP` содержат полные заголовки и тела
-запросов и ответов, включая ключи, токены, промпты и данные пользователей. Поле `exchange_id`
-связывает HTTP-запрос и ответ, `pass_id` связывает проход модели с постановкой поручения.
+С `GATEWAY_LOG_LEVEL=DEBUG` записи `A2A HTTP` показывают параметры транспорта и размер
+сообщений. Записи `LLM HTTP` могут содержать заголовки и тела запросов и ответов.
+Поле `exchange_id` связывает HTTP-запрос и ответ, `pass_id` связывает проход модели
+с постановкой поручения.
 
 Через API добавление исполнителя выполняется через
 `POST /api/v1/admin/notification-integrations/{id}/a2a-agents`, а список разрешённых
@@ -315,3 +318,47 @@ Bearer-токена завершают поручение ошибкой `run_cr
 неподтверждённым результатом помечается как «Не подтверждено» и не повторяется
 автоматически: повтор может дублировать сообщение. Поручение Почемучке идемпотентно по
 `task_id`, поэтому при сбое оно отправляется повторно без дублирования работы.
+
+
+### Запуск работ из ченжменеджмента
+
+Примените миграцию `0021_work_requests`, задайте `GATEWAY_SECRET_ENCRYPTION_KEY` и
+выберите шаблон **Ченжменеджмент** для внутреннего бота с включёнными группами.
+Назначьте боту локального агента и настройте для него или бота подключение к Почемучке
+по HTTPS с проверкой сертификата и авторизацией Bearer. Если у агента настроен список
+исполнителей, для работ доступны исполнители, наследующие это подключение.
+Для входящего вызова выпустите
+`X-API-Key` на маршрут бота без списка разрешённых чатов.
+
+`POST /api/v1/work-requests` принимает такой JSON.
+
+```json
+{
+  "launch_key": "CHG-42-execution-1",
+  "external_id": "CHG-42",
+  "chat_name": "Работы по CHG-42",
+  "users": [
+    {"mail": "owner@example.org", "role": "admin"},
+    {"mail": "observer@example.org", "role": "user"}
+  ],
+  "credentials": [
+    {"source_slug": "change-management", "auth_type": "bearer", "payload": {"token": "<temporary-token>"}}
+  ]
+}
+```
+
+`external_id` — идентификатор заявки. `launch_key` — идентификатор одного запуска в
+пределах интеграции. Повтор с тем же ключом и теми же параметрами запуска возвращает
+существующий запрос. Новый запуск по той же заявке требует нового ключа.
+`source_slug` должен совпадать со слагом источника данных на стороне Почемучки.
+
+Ответ `202` и `GET /api/v1/work-requests/{request_id}` возвращают `request_id`,
+`status`, `chat_id` и `error`. После создания чата и назначения администраторов
+статус становится `active`. При окончательной ошибке запуска статус становится `failed`.
+
+Администратор работ может написать `/work Проверь статус заявки` или обратиться к боту
+через упоминание с обычным разрешением `use`. Бот передаёт поручение назначенному
+агенту. Воркер добавляет зашифрованные креды при отправке в Почемучку. Команда `/close`
+переводит запрос в `closed` и блокирует последующие выдачи секрета, в том числе при
+повторах. Зашифрованные креды остаются в БД. Внешняя система отзывает токен, в том
+числе для уже запущенных ранов.

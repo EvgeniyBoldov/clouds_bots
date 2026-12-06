@@ -13,7 +13,11 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
+
+if TYPE_CHECKING:
+    from gateway.schemas import CreateChatRequest
+    from gateway.services.work_requests import WorkContext
 
 from gateway.backend.integrations import (
     EXTERNAL_SLUG_PATTERN,
@@ -66,19 +70,60 @@ class BaseBot:
     """Base class for one bot behavior template.
 
     Subclasses may override inherited command methods or register another
-    method for an inherited command name. Unmatched input goes to on_message.
+    method for an inherited command name. Text is routed by its chat context.
     Commands may declare an external system by slug via the command decorator.
 
     Class flags let the ingress adapt without knowing template ids:
     ``requires_grant_in_groups`` extends the personal-chat ``use`` grant to group
-    messages, ``needs_sender_identity`` asks the ingress to carry the sender's AD
-    login and domain, and ``legacy_summary`` enables the built-in ``/summary``.
+    commands. ``needs_sender_identity`` includes sender AD details for commands.
+    ``legacy_summary`` enables the built-in ``/summary``. ``supports_work`` enables
+    launches through the work requests API.
     """
 
     template_id = ""
     requires_grant_in_groups = False
     needs_sender_identity = False
     legacy_summary = True
+    supports_work = False
+
+    def prepare_work_chat(self, external_id: str, chat: CreateChatRequest) -> CreateChatRequest:
+        """Choose the chat parameters for an external launch."""
+        return chat
+
+    def can_manage_work(self, members: list[dict], user_id: str) -> bool:
+        """Implement the scenario's policy for using and closing work."""
+        return False
+
+    async def work_for_message(self, request: HandlerRequest) -> WorkContext | None:
+        """Look up the work bound to this bot and group chat."""
+        from gateway.services.work_requests import context_for_message
+
+        return await context_for_message(request)
+
+    async def submit_agent_message(
+        self, request: HandlerRequest, *, text: str | None = None,
+    ) -> str | None:
+        """Queue message text or a command's explicit text for the assigned agent."""
+        from gateway.backend.agents import handle_agent_text
+
+        return await handle_agent_text(request, text=text)
+
+    async def submit_work_message(
+        self, request: HandlerRequest, *, text: str | None = None,
+    ) -> str | None:
+        """Check the work and authorization before queueing a message for its agent."""
+        work = await self.work_for_message(request)
+        if work is None or work.status != "active":
+            return "В этом чате нет активных работ."
+        if not self.can_manage_work(work.members, request.user_id):
+            return "У вас нет права давать поручения по этим работам."
+        return await self.submit_agent_message(request, text=text)
+
+    async def close_work(self, request: HandlerRequest) -> str:
+        """Apply the template's policy and close the work bound to this chat."""
+        from gateway.services.work_requests import close
+
+        return await close(request, self.can_manage_work)
 
     @classmethod
     def _commands(cls) -> dict[str, _Command]:
@@ -117,17 +162,8 @@ class BaseBot:
         return definition.info if definition else None
 
     async def on_message(self, request: HandlerRequest) -> HandlerResult | str | None:
-        """Обычный текст: направить сообщение агенту, назначенному боту.
-
-        Логика живёт в ``gateway.backend.agents.handle_agent_text``; импорт
-        отложен, чтобы фреймворк ботов не тянул машинерию агентов при загрузке.
-        Если агент не назначен, пользователь получает ответ, что бот принимает
-        только команды. Подклассы могут переопределить этот метод и обрабатывать
-        текст самостоятельно.
-        """
-        from gateway.backend.agents import handle_agent_text
-
-        return await handle_agent_text(request)
+        """Route ordinary text to the assigned agent by default."""
+        return await self.submit_agent_message(request)
 
     async def on_group_message(self, request: HandlerRequest) -> HandlerResult | str | None:
         """Observe other group messages without replying by default."""
