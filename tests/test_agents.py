@@ -19,9 +19,21 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
 from gateway import db, main
-from gateway.backend import a2a_run_token, agents, botx_client, integrations
+from gateway.backend import (
+    a2a,
+    a2a_run_token,
+    agent_delivery,
+    agent_events,
+    agent_llm,
+    agent_passes,
+    agent_worker,
+    agents,
+    botx_client,
+    http_clients,
+    integrations,
+)
 from gateway.backend.integrations import ExternalSystem, HandlerRequest
-from gateway.backend.llm_client import LLMErrorCode, LLMProviderError
+from gateway.backend.llm_client import LLMErrorCode, LLMOutputError, LLMProviderError
 from gateway.backend.models import (
     Agent,
     AgentAction,
@@ -947,6 +959,17 @@ async def test_llm_errors_retry_within_bounds_and_fail_before_any_action(world):
     assert not await agents.deliver_next_action(world.sessions, world.botx)
 
 
+async def test_llm_output_errors_are_retried_like_validation_errors(world):
+    # An invalid JSON answer and a bad decision both heal on a repeated call.
+    llm = ScriptedLLM(LLMOutputError("модель вернула не-JSON"), {"message": "ок"})
+    assert await message(world, world.chat_a, "вопрос")
+    assert await agents.process_next_event(world.sessions, llm)
+    assert len(llm.calls) == 2
+    async with world.sessions() as session:
+        passed = await one(session, AgentPass)
+        assert passed.status == "decision_saved" and passed.attempts == 2
+
+
 @pytest.mark.parametrize(
     "decision",
     [
@@ -1471,6 +1494,13 @@ async def test_a2a_uses_saved_auth_without_a_source_override(world, auth_type, t
     assert world.portal.polls == [task.task_id]
 
 
+def reload_agent_settings(monkeypatch):
+    """Apply a fresh Settings object to every module of the split agent runtime."""
+    fresh = type(main.settings)(_env_file=None)
+    for module in (a2a, agent_delivery, agent_events, agent_llm, agent_passes, agent_worker):
+        monkeypatch.setattr(module, "settings", fresh)
+
+
 @pytest.fixture(params=["absent", "broken", "plausible"])
 def connection_environment(request, monkeypatch):
     legacy_settings = {
@@ -1491,7 +1521,7 @@ def connection_environment(request, monkeypatch):
         monkeypatch.delenv(name, raising=False)
         if request.param != "absent":
             monkeypatch.setenv(name, broken if request.param == "broken" else plausible)
-    monkeypatch.setattr(agents, "settings", type(main.settings)(_env_file=None))
+    reload_agent_settings(monkeypatch)
 
 
 @pytest.mark.usefixtures("connection_environment")
@@ -1638,6 +1668,28 @@ async def test_llm_corrupted_db_configuration_does_not_fallback(world, damage, e
             assert (await one(session, AgentPass)).status == "decision_saved"
     finally:
         await registry.aclose()
+
+
+async def test_exhausted_event_attempts_land_in_the_dead_letter_queue(world, monkeypatch):
+    monkeypatch.setattr(main.settings, "agent_event_max_attempts", 2)
+    assert await message(world, world.chat_a, "зацикленный вопрос")
+    async with world.sessions.begin() as session:
+        event = await one(session, AgentEvent)
+        event.attempts = 2
+        event.not_before = datetime.now(UTC) - timedelta(seconds=1)
+        event_id = event.id
+
+    # The exhausted event is retired instead of being claimed again forever.
+    assert await agents.process_next_event(world.sessions, None) is False
+    async with world.sessions() as session:
+        event = await session.get(AgentEvent, event_id)
+        assert event.status == "dead" and event.error == "attempts_exhausted"
+        assert event.processed_at is not None
+
+    # An operator can revive it; the attempt budget starts over.
+    async with world.sessions.begin() as session:
+        revived = await agents.retry_event(session, event_id)
+        assert revived.status == "pending" and revived.attempts == 0 and revived.error is None
 
 
 async def test_a2a_agents_exist_only_on_a2a_systems_and_inherit_the_connection(world):
@@ -2072,7 +2124,7 @@ async def test_agent_on_its_own_llm_connection_follows_edits_without_restart(wor
     monkeypatch.setenv("GATEWAY_AGENT_LLM_BASE_URL", "https://llm.test/ignored")
     monkeypatch.setenv("GATEWAY_AGENT_LLM_MODEL", "ignored")
     monkeypatch.setenv("GATEWAY_AGENT_LLM_API_KEY", "ignored")
-    monkeypatch.setattr(agents, "settings", type(main.settings)(_env_file=None))
+    reload_agent_settings(monkeypatch)
     request_count = len(world.llm_endpoint.requests)
     registry = agents.LLMRegistry(world.sessions)
     try:
@@ -2274,10 +2326,11 @@ async def test_name_is_fetched_from_cts_when_the_callback_had_none(world, monkey
 
 @pytest.mark.parametrize("override", [None, "true", "false"])
 async def test_a2a_transport_uses_connection_tls_settings(monkeypatch, override):
-    monkeypatch.delenv("GATEWAY_BOTX_VERIFY_TLS", raising=False)
+    monkeypatch.delenv("GATEWAY_EXTERNAL_VERIFY_TLS", raising=False)
     if override is not None:
-        monkeypatch.setenv("GATEWAY_BOTX_VERIFY_TLS", override)
-    monkeypatch.setattr(integrations, "settings", type(main.settings)(_env_file=None))
+        monkeypatch.setenv("GATEWAY_EXTERNAL_VERIFY_TLS", override)
+    # BotX verification is unrelated: disabling it must not weaken A2A.
+    monkeypatch.setattr(integrations, "settings", type(main.settings)(_env_file=None, botx_verify_tls=False))
     seen = {}
 
     def respond(request):
@@ -2286,12 +2339,13 @@ async def test_a2a_transport_uses_connection_tls_settings(monkeypatch, override)
         return httpx.Response(200, json={"task_id": "task-1", "conversation_id": "conv-1", "status": "queued"})
 
     http_client = httpx.AsyncClient
+    seen = {}
 
     def capture_client(**kwargs):
         seen.update(kwargs)
         return http_client(transport=httpx.MockTransport(respond), **kwargs)
 
-    monkeypatch.setattr(httpx, "AsyncClient", capture_client)
+    monkeypatch.setattr(http_clients, "get_client", capture_client)
     for verify in (False, True):
         system = ExternalSystem(
             1, "Portal", "https://portal.test/api/v1/a2a/tasks", "bearer", "secret", verify_tls=verify,

@@ -109,18 +109,22 @@ def test_worker_dispatch_uses_selected_template_and_explicit_summary_compatibili
         template_id="echo",
         default_handler="echo",
     )
-    output = asyncio.run(dispatch.dispatch_template_message(record, request("/ping", "/ping")))
+    output = asyncio.run(dispatch.dispatch_template_message(
+        record, request("/ping", "/ping"), session=None,
+    ))
     assert output == "pong"
 
     calls = []
 
-    async def legacy(*_args):
+    async def legacy(*_args, **_kwargs):
         calls.append("legacy")
         return "legacy summary"
 
     monkeypatch.setattr(dispatch, "legacy_summary", legacy)
     summary_request = request("/summary 7d", "/summary")
-    assert asyncio.run(dispatch.dispatch_template_message(record, summary_request)) == "legacy summary"
+    assert asyncio.run(dispatch.dispatch_template_message(
+        record, summary_request, session=None,
+    )) == "legacy summary"
     assert calls == ["legacy"]
 
     @register_template("unit-summary-template", name="Summary override")
@@ -131,7 +135,9 @@ def test_worker_dispatch_uses_selected_template_and_explicit_summary_compatibili
 
     try:
         record.template_id = "unit-summary-template"
-        assert asyncio.run(dispatch.dispatch_template_message(record, summary_request)) == "template summary"
+        assert asyncio.run(dispatch.dispatch_template_message(
+            record, summary_request, session=None,
+        )) == "template summary"
         assert calls == ["legacy"]
         old_summary_job = {
             "kind": "summary",
@@ -152,7 +158,9 @@ def test_worker_dispatch_uses_selected_template_and_explicit_summary_compatibili
         del TEMPLATE_REGISTRY["unit-summary-template"]
 
     record.template_id = "removed-template"
-    unavailable = asyncio.run(dispatch.dispatch_template_message(record, request("/unknown", "/unknown")))
+    unavailable = asyncio.run(dispatch.dispatch_template_message(
+        record, request("/unknown", "/unknown"), session=None,
+    ))
     assert "недоступен" in unavailable
     assert unavailable != "/unknown"
 
@@ -319,15 +327,22 @@ async def test_queued_example_routes_all_text_hooks_and_hides_legacy_credentials
         bot, UUID(message.bot_id), UUID(message.chat_id), payload,
     )
     assert "обычное сообщение группы" in output
-    assert await dispatch.dispatch_internal_bot_message(bot, replace(message, text="обычный текст")) == ""
+    assert await dispatch.dispatch_internal_bot_message(
+        bot, replace(message, text="обычный текст"), session=None,
+    ) == ""
     assert "вижу упоминание" in (await dispatch.dispatch_internal_bot_message(
-        bot, replace(message, metadata={"is_mentioned": True}),
+        bot, replace(message, metadata={"is_mentioned": True}), session=None,
     )).lower()
     assert "вижу ответ" in (await dispatch.dispatch_internal_bot_message(
         bot, replace(message, metadata={"is_reply_to_bot": True, "is_mentioned": True}),
+        session=None,
     )).lower()
-    assert "/ask" in await dispatch.dispatch_internal_bot_message(bot, replace(message, chat_type="personal"))
-    assert await dispatch.dispatch_internal_bot_message(bot, replace(message, text="/unknown")) == ""
+    assert "/ask" in await dispatch.dispatch_internal_bot_message(
+        bot, replace(message, chat_type="personal"), session=None,
+    )
+    assert await dispatch.dispatch_internal_bot_message(
+        bot, replace(message, text="/unknown"), session=None,
+    ) == ""
 
 
 async def test_queued_text_handler_failure_reaches_worker(monkeypatch):
@@ -339,7 +354,9 @@ async def test_queued_text_handler_failure_reaches_worker(monkeypatch):
 
     monkeypatch.setattr(ExampleBot, "on_group_message", fail)
     with pytest.raises(RuntimeError, match="handler failure"):
-        await dispatch.dispatch_internal_bot_message(InternalBot(template_id="example"), request("group"))
+        await dispatch.dispatch_internal_bot_message(
+            InternalBot(template_id="example"), request("group"), session=None,
+        )
 
 
 async def test_example_rest_command_and_explicit_agent_text(monkeypatch):

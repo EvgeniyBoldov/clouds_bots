@@ -12,17 +12,36 @@ async def test_echo_handler_returns_input():
     assert result.text == "hello"
 
 
+def test_external_system_from_record_maps_every_connection_field():
+    from types import SimpleNamespace
+
+    from gateway.backend.integrations import ExternalSystem
+
+    record = SimpleNamespace(
+        id=7, name="Portal", outbound_url="https://portal.test/api", outbound_auth_type="bearer",
+        outbound_token="secret", slug="portal", protocol="a2a", verify_tls=False,
+        a2a_source="ml:portal",
+    )
+    system = ExternalSystem.from_record(record)
+    assert (
+        system.id, system.name, system.url, system.auth_type, system.token, system.slug,
+        system.protocol, system.verify_tls, system.source,
+    ) == (7, "Portal", "https://portal.test/api", "bearer", "secret", "portal", "a2a", False, "ml:portal")
+    assert ExternalSystem.from_record(SimpleNamespace(outbound_url=None)) is None
+    override = ExternalSystem.from_record(record, url="https://other.test/tasks", source="other")
+    assert override.url == "https://other.test/tasks" and override.source == "other"
+
+
 @pytest.mark.parametrize("skip", [False, True])
 async def test_external_system_transport_uses_connection_tls_settings(monkeypatch, skip):
     import httpx
 
-    from gateway.backend import integrations
+    from gateway.backend import http_clients, integrations
 
-    if skip:
-        monkeypatch.setenv("GATEWAY_BOTX_VERIFY_TLS", "false")
-    else:
-        monkeypatch.delenv("GATEWAY_BOTX_VERIFY_TLS", raising=False)
-    monkeypatch.setattr(integrations, "settings", Settings(_env_file=None))
+    # BotX verification is unrelated: disabling it must not weaken REST/A2A.
+    monkeypatch.setattr(integrations, "settings", Settings(
+        _env_file=None, botx_verify_tls=False, external_verify_tls=not skip,
+    ))
     seen = {}
 
     class CapturingClient:
@@ -38,7 +57,7 @@ async def test_external_system_transport_uses_connection_tls_settings(monkeypatc
         async def request(self, *_args, **_kwargs):
             return httpx.Response(200, request=httpx.Request("GET", "https://internal.test/api"))
 
-    monkeypatch.setattr(httpx, "AsyncClient", CapturingClient)
+    monkeypatch.setattr(http_clients, "get_client", lambda **kwargs: CapturingClient(**kwargs))
     for verify in (False, True):
         system = integrations.ExternalSystem(1, "Test", "https://internal.test/api", "none", None, verify_tls=verify)
         await system.request("GET")

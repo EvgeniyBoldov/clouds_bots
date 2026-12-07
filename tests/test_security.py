@@ -20,7 +20,19 @@ def reset_login_limiter():
 
 def test_tls_verification_is_enabled_by_default(monkeypatch):
     monkeypatch.delenv("GATEWAY_BOTX_VERIFY_TLS", raising=False)
-    assert Settings(_env_file=None).botx_verify_tls is True
+    monkeypatch.delenv("GATEWAY_EXTERNAL_VERIFY_TLS", raising=False)
+    settings = Settings(_env_file=None)
+    assert settings.botx_verify_tls is True
+    assert settings.external_verify_tls is True
+    assert settings.skip_external_tls_verification is False
+
+
+def test_botx_and_external_tls_switches_are_independent():
+    botx_off = Settings(_env_file=None, botx_verify_tls=False)
+    assert botx_off.skip_external_tls_verification is False
+    external_off = Settings(_env_file=None, external_verify_tls=False)
+    assert external_off.botx_verify_tls is True
+    assert external_off.skip_external_tls_verification is True
 
 
 def test_readonly_token_must_differ_from_admin_token():

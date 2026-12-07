@@ -11,7 +11,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
-from gateway import db, main
+from gateway import db, main, worker
 from gateway.backend import botx_client, chats
 from gateway.backend.bot import incoming_message
 from gateway.backend.botx_client import BotXConnectionError, BotXHTTPError
@@ -33,6 +33,39 @@ from gateway.runtime import dispatch, jobs
 @compiles(JSONB, "sqlite")
 def sqlite_jsonb(_type, _compiler, **_kw):
     return "JSON"
+
+
+async def test_jobs_restart_recovers_inflight_jobs_before_resuming(monkeypatch, tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'restart.db'}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(db, "Session", sessions)
+    bot_client = object()
+    bot_id, chat_id = uuid4(), uuid4()
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with sessions.begin() as session:
+            session.add_all([
+                Job(bot_id=bot_id, chat_id=chat_id, status="processing", payload={"kind": "message"}),
+                Job(bot_id=bot_id, chat_id=chat_id, status="processing", payload={
+                    "kind": "notification", "delivered_at": "2026-12-07T00:00:00+00:00",
+                }),
+            ])
+
+        async def resume(client):
+            assert client is bot_client
+            async with sessions() as session:
+                pending, confirmed = (await session.scalars(select(Job).order_by(Job.id))).all()
+            assert pending.status == "pending"
+            assert confirmed.status == "uncertain"
+            assert confirmed.payload["delivery_error"] == "worker_restarted_after_delivery"
+
+        process = AsyncMock(side_effect=resume)
+        monkeypatch.setattr(worker, "process_jobs", process)
+        await worker._recover_jobs_and_process(bot_client)
+        process.assert_awaited_once_with(bot_client)
+    finally:
+        await engine.dispose()
 
 
 async def test_notifications_are_queued_and_forwarded_after_incoming_jobs(monkeypatch, tmp_path):
@@ -930,12 +963,14 @@ async def test_chat_creation_retries_while_botx_is_unavailable(monkeypatch, tmp_
 
 
 async def test_worker_persists_outcome_when_dispatch_reads_the_session(monkeypatch, tmp_path):
-    """Диспетчер читает сессию воркера (резолв внешней системы), оставляя
-    авто-begin-транзакцию; воркер обязан записать результат задания, а не упасть.
+    """Диспетчер читает сессию обработчика, оставляя авто-begin-транзакцию;
+    воркер обязан записать результат задания, а не упасть.
 
-    Регрессия: ``_persist`` вызывал ``session.begin()`` на сессии с уже
+    Регрессия: ``_persist`` вызывал ``session.begin()`` на общей сессии с уже
     авто-begin'нутой транзакцией и падал с ``InvalidRequestError``, из-за чего
     задание навсегда оставалось в ``processing`` и воркер рестартил в цикле.
+    Теперь у каждой фазы своя сессия, поэтому чтение обработчика не влияет на
+    запись результата.
     """
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'dispatch-reads.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -993,3 +1028,82 @@ async def test_worker_persists_outcome_when_dispatch_reads_the_session(monkeypat
             with suppress(asyncio.CancelledError):
                 await worker
         await engine.dispose()
+
+
+async def test_job_handler_cannot_write_through_the_persist_session(monkeypatch, tmp_path):
+    """Каждая фаза задания получает свою сессию.
+
+    Незакоммиченная запись обработчика не должна попасть в транзакцию, которая
+    сохраняет результат, и не должна откатывать чужие изменения.
+    """
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'phases.db'}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(db, "Session", sessions)
+    monkeypatch.setattr(main.settings, "worker_poll_seconds", 0.01)
+    bot_id, chat_id = uuid4(), uuid4()
+    probe_chat_id = uuid4()
+    seen = []
+
+    async def probe(execution, session, bot_client, session_factory):
+        # Пишем в сессию обработчика и не коммитим.
+        session.add(Chat(bot_id=bot_id, chat_id=probe_chat_id, chat_type="group"))
+        await session.flush()
+        seen.append(execution.job_id)
+
+    monkeypatch.setitem(jobs._HANDLERS, "session_probe", probe)
+    send = AsyncMock()
+    worker = None
+
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with sessions.begin() as session:
+            job = Job(bot_id=bot_id, chat_id=chat_id, payload={"kind": "session_probe"})
+            session.add(job)
+            await session.flush()
+            job_id = job.id
+
+        worker = asyncio.create_task(main.process_jobs(SimpleNamespace(send_message=send)))
+        async with asyncio.timeout(5):
+            while True:
+                async with sessions() as session:
+                    job = await session.get(Job, job_id)
+                    if job.status == "completed":
+                        break
+                if worker.done():
+                    await worker
+                await asyncio.sleep(0.01)
+
+        assert seen == [job_id]
+        async with sessions() as session:
+            assert await session.scalar(select(Chat).where(Chat.chat_id == probe_chat_id)) is None
+            assert (await session.get(Job, job_id)).status == "completed"
+    finally:
+        if worker is not None:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+        await engine.dispose()
+
+
+def test_job_classification_separates_connect_failures_from_lost_replies():
+    # Never connected: the request cannot have reached BotX, so retrying is safe.
+    connect = botx_client.BotXConnectionError("CTS is unreachable")
+    connect.__cause__ = httpx.ConnectTimeout("connect timed out")
+    outcome = jobs._classify_failure(connect, 1, None)
+    assert outcome.status == "pending" and outcome.delivery_error == "botx_unavailable"
+
+    # Connected and sent, then the reply was lost: retrying would duplicate the message.
+    lost = botx_client.BotXConnectionError("connection lost")
+    lost.__cause__ = httpx.ReadTimeout("read timed out")
+    outcome = jobs._classify_failure(lost, 1, None)
+    assert outcome.status == "uncertain" and outcome.retry_at is None
+
+    # A bare wait_for timeout cannot tell whether BotX accepted the message either.
+    assert jobs._classify_failure(TimeoutError("wait_for"), 1, None).status == "uncertain"
+
+    # A definitive 5xx response is retryable; authorization errors are not.
+    server = botx_client.BotXHTTPError("POST", "https://cts.example.org", 502, "")
+    assert jobs._classify_failure(server, 1, None).status == "pending"
+    denied = botx_client.BotXHTTPError("POST", "https://cts.example.org", 401, "")
+    assert jobs._classify_failure(denied, 1, None).status == "failed"

@@ -89,7 +89,7 @@
   }
   const jobStatuses = {
     pending: 'В очереди', processing: 'Отправляется', polling: 'Отправляется',
-    completed: 'Принято BotX', failed: 'Ошибка доставки',
+    completed: 'Принято BotX', failed: 'Ошибка доставки', uncertain: 'Не подтверждено',
   };
   const eventKinds = {
     accepted: 'Поручение принято', waiting_timer: 'Промежуточный ответ', running: 'Промежуточный ответ',
@@ -1948,7 +1948,8 @@
 
   const agentWakeKinds = { message: 'Сообщение', result: 'Результат поручения', timer: 'Таймер' };
   const agentEventStatuses = {
-    pending: 'В очереди', processing: 'Обрабатывается', done: 'Обработано', failed: 'Ошибка', skipped: 'Пропущено',
+    pending: 'В очереди', processing: 'Обрабатывается', done: 'Обработано', failed: 'Ошибка',
+    skipped: 'Пропущено', dead: 'Исчерпаны попытки',
   };
   const agentPassStatuses = {
     processing: 'Идёт', decision_saved: 'Решение сохранено', error: 'Ошибка',
@@ -2155,7 +2156,7 @@
       }
       details.push(line);
     }
-    if (['failed', 'skipped'].includes(event.status)) {
+    if (['failed', 'skipped', 'dead'].includes(event.status)) {
       const controls = integrationText('div', '', 'form-actions');
       const retry = integrationButton('Перезапустить обработку');
       retry.addEventListener('click', () => retryJournalItem(retry,

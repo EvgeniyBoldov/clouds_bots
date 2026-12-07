@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from contextlib import suppress
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -12,9 +13,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
 from gateway import db, main
-from gateway.backend import assignments
+from gateway.backend import assignment_admission, assignments
 from gateway.backend.assignments import _poll_run
-from gateway.backend.integrations import HandlerRequest
+from gateway.backend.integrations import ExternalSystem, HandlerRequest
 from gateway.backend.models import (
     AssignmentEvent,
     Base,
@@ -29,6 +30,15 @@ from gateway.backend.models import (
 @compiles(JSONB, "sqlite")
 def sqlite_jsonb(_type, _compiler, **_kw):
     return "JSON"
+
+
+def test_legacy_durable_runs_transport_logs_a_deprecation_warning(caplog):
+    system = ExternalSystem(
+        1, "portal", "https://portal.test/api/v1/integrations/durable-runs", "bearer", "token",
+    )
+    with caplog.at_level(logging.WARNING, logger="gateway.backend.portal"):
+        assignments.PortalClient(system, legacy=True)
+    assert "deprecated" in caplog.text
 
 
 async def kopatych_request(internal: InternalBot, bot_id, chat_id, payload: dict) -> HandlerRequest:
@@ -68,7 +78,7 @@ async def test_kopatych_round_trip_and_ack_recovery(monkeypatch, tmp_path):
         assert request.user_id == str(sender)
         return "ldap-user@example.invalid"
 
-    monkeypatch.setattr(assignments, "_resolve_sender_mail", lookup_mail)
+    monkeypatch.setattr(assignment_admission, "_resolve_sender_mail", lookup_mail)
     async with sessions.begin() as session:
         system = NotificationIntegration(
             name="Portal", description="", outbound_url="https://portal.test/api/v1/integrations/durable-runs",

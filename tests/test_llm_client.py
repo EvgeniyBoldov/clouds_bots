@@ -7,7 +7,7 @@ import ssl
 import httpx
 import pytest
 
-from gateway.backend import agents
+from gateway.backend import agent_llm, agents
 from gateway.backend.config import Settings
 from gateway.backend.llm_client import (
     LLMErrorCode,
@@ -81,7 +81,7 @@ async def test_invalid_ca_bundle_reports_configuration_error_without_sending(cap
 
 async def test_explicit_llm_tls_bypass_takes_precedence_over_saved_ca(monkeypatch):
     monkeypatch.setenv("GATEWAY_AGENT_LLM_VERIFY_TLS", "false")
-    monkeypatch.setattr(agents, "settings", Settings(_env_file=None))
+    monkeypatch.setattr(agent_llm, "settings", Settings(_env_file=None))
     http_client = httpx.AsyncClient
     seen = {}
 

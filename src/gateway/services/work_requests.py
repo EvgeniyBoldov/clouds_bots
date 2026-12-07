@@ -9,15 +9,14 @@ from uuid import UUID
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import undefer
 
 from .. import db
 from ..backend import secrets
+from ..backend.a2a import a2a_tasks_url
 from ..backend.a2a_run_token import RunCredentialError, build_task_credentials, normalize_entry
 from ..backend.integrations import HandlerRequest
 from ..backend.models import (
     Agent,
-    AgentTask,
     Bot,
     InternalBot,
     Job,
@@ -25,9 +24,20 @@ from ..backend.models import (
     NotificationToken,
     WorkRequest,
 )
+from ..backend.work_requests import credentials_for_submission, find_chat_work
 from ..bots.base import get_template
 from ..schemas import CreateChatRequest, StartWorkRequest
 from .messages import allows_notification
+
+# Re-exported for existing imports; the implementation lives in the lower layer.
+__all__ = [
+    "WorkContext",
+    "context_for_message",
+    "credentials_for_submission",
+    "find_chat_work",
+    "public_status",
+    "start",
+]
 
 
 @dataclass(frozen=True)
@@ -48,8 +58,6 @@ def public_status(work: WorkRequest) -> dict:
 
 
 async def _outbound_route(session, internal: InternalBot) -> tuple[int, str]:
-    from ..backend.agents import a2a_tasks_url
-
     agent = await session.scalar(select(Agent).where(Agent.internal_bot_id == internal.id))
     system_id = (agent.external_system_id or internal.external_system_id) if agent else None
     system = await session.get(NotificationIntegration, system_id) if system_id else None
@@ -125,7 +133,10 @@ async def start(request: StartWorkRequest, token: NotificationToken | None) -> d
                             "work_request_id": str(work.id), "request": chat.model_dump(mode="json"),
                         },
                     ))
-            except IntegrityError:
+            except IntegrityError as exc:
+                # Only a launch_key race is retried; FK/CHECK violations must surface.
+                if "launch_key" not in str(getattr(exc, "orig", exc)).lower():
+                    raise
                 work = await session.scalar(lookup)
                 if work is None:
                     raise
@@ -134,12 +145,6 @@ async def start(request: StartWorkRequest, token: NotificationToken | None) -> d
         ):
             raise HTTPException(409, "Launch key is already bound to another request")
         return public_status(work)
-
-
-async def find_chat_work(session, bot_id: UUID, chat_id: UUID) -> WorkRequest | None:
-    return await session.scalar(select(WorkRequest).where(
-        WorkRequest.bot_id == bot_id, WorkRequest.chat_id == chat_id,
-    ))
 
 
 async def context_for_message(request: HandlerRequest) -> WorkContext | None:
@@ -169,29 +174,3 @@ async def close(request: HandlerRequest, authorize: Callable[[list[dict], str], 
         work.status = "closed"
         work.closed_at = datetime.now(UTC)
     return "Работы закрыты."
-
-
-async def credentials_for_submission(
-    session_factory, task: AgentTask, system_id: int, url: str,
-) -> list[dict]:
-    async with session_factory.begin() as session:
-        work = await session.get(
-            WorkRequest, task.work_request_id,
-            options=[undefer(WorkRequest.credentials)], with_for_update=True,
-        )
-        if (
-            work is None or work.status != "active" or work.bot_id != task.bot_id
-            or work.internal_bot_id != task.internal_bot_id or work.chat_id != task.chat_id
-        ):
-            raise RunCredentialError("Работы завершены или недоступны.")
-        if (work.a2a_system_id, work.a2a_url) != (system_id, url):
-            raise RunCredentialError("Подключение A2A не разрешено для этих работ.")
-        try:
-            if not work.credentials.startswith(secrets.PREFIX):
-                raise ValueError("Invalid encrypted storage")
-            entries = json.loads(secrets.decrypt(work.credentials))
-            if not isinstance(entries, list) or not entries:
-                raise ValueError("Missing work credentials")
-            return entries
-        except (ValueError, RuntimeError, TypeError) as exc:
-            raise RunCredentialError("Креденшелы работ недоступны.") from exc

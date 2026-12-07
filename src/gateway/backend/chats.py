@@ -6,8 +6,15 @@ from uuid import UUID
 
 from sqlalchemy import or_, select, text, update
 
+from . import metrics
 from .a2a_run_token import CHAT_RUN_CREDENTIALS_KEY
-from .botx_client import BotXClient, BotXResponseError
+from .botx_client import (
+    BotXClient,
+    BotXConnectionError,
+    BotXHTTPError,
+    BotXResponseError,
+    BotXTimeoutError,
+)
 from .config import settings
 from .models import Bot, Chat
 
@@ -99,6 +106,7 @@ async def reconcile_chats(session_factory, bot: Bot) -> None:
 async def reconcile_bot_chats_periodically(session_factory) -> None:
     while True:
         await asyncio.sleep(settings.chat_reconcile_seconds)
+        metrics.heartbeat("chat_reconcile")
         try:
             async with session_factory() as session:
                 bots = (await session.scalars(select(Bot).where(
@@ -108,7 +116,31 @@ async def reconcile_bot_chats_periodically(session_factory) -> None:
             for bot in bots:
                 try:
                     await reconcile_chats(session_factory, bot)
+                    metrics.chat_reconcile("ok")
+                except BotXHTTPError as exc:
+                    if exc.status_code in (401, 403):
+                        # Retrying will not help: the stored CTS credentials are wrong.
+                        metrics.chat_reconcile("rejected")
+                        logger.error(
+                            "Chat reconciliation for BotX %s was rejected with HTTP %s; "
+                            "check the CTS secret key and bot account",
+                            bot.id, exc.status_code,
+                        )
+                    else:
+                        metrics.chat_reconcile("http_error")
+                        logger.warning(
+                            "Chat reconciliation for BotX %s failed with HTTP %s",
+                            bot.id, exc.status_code, exc_info=True,
+                        )
+                except (BotXConnectionError, BotXTimeoutError):
+                    metrics.chat_reconcile("transient")
+                    logger.warning(
+                        "Chat reconciliation for BotX %s could not reach CTS", bot.id,
+                        exc_info=True,
+                    )
                 except Exception:
+                    metrics.chat_reconcile("unexpected")
                     logger.exception("Chat reconciliation failed for BotX %s", bot.id)
         except Exception:
+            metrics.chat_reconcile("load_failed")
             logger.exception("Chat reconciliation could not load BotX connections")

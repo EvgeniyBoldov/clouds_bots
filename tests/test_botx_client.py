@@ -23,7 +23,7 @@ SECRET = "bot-secret"
 CTS_HOST = "cts.example.org"
 
 
-async def test_explicit_cts_tls_bypass_reaches_direct_and_sdk_clients(monkeypatch):
+async def test_botx_tls_bypass_applies_to_default_and_sdk_clients(monkeypatch):
     monkeypatch.setenv("GATEWAY_BOTX_VERIFY_TLS", "false")
     settings = Settings(_env_file=None)
     monkeypatch.setattr(botx_client, "settings", settings)
@@ -36,10 +36,31 @@ async def test_explicit_cts_tls_bypass_reaches_direct_and_sdk_clients(monkeypatc
         return http_client(**options)
 
     monkeypatch.setattr(httpx, "AsyncClient", capture_client)
-    async with BotXClient(bot_id=BOT_ID, cts_url=f"https://{CTS_HOST}", secret_key=SECRET, verify=True):
+    async with BotXClient(bot_id=BOT_ID, cts_url=f"https://{CTS_HOST}", secret_key=SECRET):
         pass
     await bot.make_bot().shutdown()
     assert verify_settings == [False, False]
+
+
+async def test_explicit_verified_botx_client_ignores_the_global_bypass(monkeypatch):
+    # Identity lookups pass verify=True because they supply evidence; a global
+    # CTS bypass must not silently downgrade that connection.
+    monkeypatch.setenv("GATEWAY_BOTX_VERIFY_TLS", "false")
+    settings = Settings(_env_file=None)
+    monkeypatch.setattr(botx_client, "settings", settings)
+    http_client = httpx.AsyncClient
+    verify_settings = []
+
+    def capture_client(**options):
+        verify_settings.append(options["verify"])
+        return http_client(**options)
+
+    monkeypatch.setattr(httpx, "AsyncClient", capture_client)
+    async with BotXClient(bot_id=BOT_ID, cts_url=f"https://{CTS_HOST}", secret_key=SECRET, verify=True) as client:
+        pass
+    assert verify_settings == [True]
+    # Leaving the context manager must not close the process-wide pool.
+    assert client._client.is_closed is False
 
 
 class CTS:

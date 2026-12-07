@@ -35,6 +35,7 @@ from uuid import uuid4
 
 import httpx
 
+from . import metrics
 from .http_activity import observe_http
 
 logger = logging.getLogger(__name__)
@@ -256,12 +257,14 @@ class OpenAICompatibleLLM:
             secret for secret in (api_key, self._auth_headers.get("x-litellm-api-key")) if secret
         ))
         self._client: httpx.AsyncClient | None = None
+        self._init_error: str | None = None
         verify: bool | ssl.SSLContext = verify_tls
         if ca_bundle := ca_bundle.strip():
             try:
                 verify = ssl.create_default_context(cadata=ca_bundle)
             except (OSError, ValueError):
-                logger.error("Не удалось загрузить PEM-сертификаты для LLM-подключения.")
+                logger.exception("Не удалось загрузить PEM-сертификаты для LLM-подключения.")
+                self._init_error = "Некорректный PEM-сертификат в настройках LLM-подключения."
                 return
         self._client = httpx.AsyncClient(
             timeout=timeout, verify=verify, trust_env=False,
@@ -270,7 +273,8 @@ class OpenAICompatibleLLM:
 
     @property
     def configured(self) -> bool:
-        return bool(self.base_url and self.model)
+        """True only when the client can actually send a request."""
+        return self._client is not None and bool(self.base_url and self.model)
 
     async def aclose(self) -> None:
         if self._client is not None:
@@ -288,7 +292,9 @@ class OpenAICompatibleLLM:
         if self._client is None:
             logger.debug("LLM configuration error context=%r base_url=%r invalid_ca_bundle=True",
                          log_context, self.base_url)
-            raise LLMNotConfiguredError("Некорректный PEM-сертификат в настройках LLM-подключения.")
+            raise LLMNotConfiguredError(
+                self._init_error or "Некорректный PEM-сертификат в настройках LLM-подключения."
+            )
         if not self.configured:
             logger.debug("LLM configuration error context=%r base_url=%r model=%r",
                          log_context, self.base_url, self.model)
@@ -388,7 +394,9 @@ class OpenAICompatibleLLM:
                 _transport_error_text(exc, self._secrets) if stage == "send" else None,
             )
             if error is exc:
+                metrics.llm_error(error.code)
                 raise
+            metrics.llm_error(error.code)
             raise error from None
         logger.info(
             "LLM response endpoint=%r status=%d finish_reason=%r tokens=%s elapsed_ms=%d",
@@ -455,6 +463,7 @@ class OpenAICompatibleLLM:
         except (ValueError, TypeError) as exc:
             logger.warning("LLM structured response could not be parsed model=%r finish_reason=%r error_type=%s",
                            self.model, response["finish_reason"], type(exc).__name__)
+            metrics.llm_error("output")
             raise LLMOutputError(
                 "LLM returned content that is not a JSON object", content=response["content"],
             ) from exc

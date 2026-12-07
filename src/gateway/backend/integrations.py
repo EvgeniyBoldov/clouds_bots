@@ -2,12 +2,16 @@ import base64
 import binascii
 import re
 from dataclasses import dataclass, field
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import httpx
 
+from . import http_clients
 from .config import settings
 from .http_activity import observe_http
+
+if TYPE_CHECKING:
+    from .models import NotificationIntegration
 
 ExternalAuthType = Literal["none", "bearer", "api_key", "token", "basic"]
 ExternalProtocol = Literal["rest", "a2a"]
@@ -50,6 +54,35 @@ class ExternalSystem:
     def token(self) -> str | None:
         """Read-only accessor so callers do not reach into the private field."""
         return self._token
+
+    @classmethod
+    def from_record(
+        cls,
+        record: "NotificationIntegration",
+        *,
+        url: str | None = None,
+        source: str | None = None,
+    ) -> "ExternalSystem | None":
+        """Build a connection from a saved integration, or None without a URL.
+
+        This is the single mapper from ``NotificationIntegration`` rows; keep
+        every field wired here so dispatchers, workers and connection checks
+        cannot drift apart.
+        """
+        endpoint = record.outbound_url if url is None else url
+        if not endpoint:
+            return None
+        return cls(
+            record.id,
+            record.name,
+            endpoint,
+            record.outbound_auth_type,
+            record.outbound_token,
+            record.slug,
+            record.protocol,
+            verify_tls=record.verify_tls,
+            source=record.a2a_source if source is None else source,
+        )
 
     @property
     def effective_verify_tls(self) -> bool:
@@ -96,14 +129,13 @@ class ExternalSystem:
         url = httpx.URL(self.url)
         if params is not None:
             url = url.copy_merge_params(params)
-        async with httpx.AsyncClient(
-            timeout=10, follow_redirects=False, verify=self.effective_verify_tls, trust_env=False,
-        ) as client:
-            response = await observe_http(
-                self.protocol or "rest", method, "Настроенный маршрут API",
-                client.request(method, url, headers=headers, json=json), integration_id=self.id,
-            )
-            return response.raise_for_status()
+        client = http_clients.get_client(verify=self.effective_verify_tls, trust_env=False)
+        response = await observe_http(
+            self.protocol or "rest", method, "Настроенный маршрут API",
+            client.request(method, url, headers=headers, json=json, timeout=10),
+            integration_id=self.id,
+        )
+        return response.raise_for_status()
 
 
 @dataclass
@@ -149,12 +181,14 @@ class HttpHandler:
 
     async def handle(self, request: HandlerRequest) -> HandlerResult:
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
-        async with httpx.AsyncClient(timeout=self.timeout, verify=not settings.skip_external_tls_verification) as client:
-            response = await client.post(self.url, json={
-                "bot_id": request.bot_id, "chat_id": request.chat_id, "chat_type": request.chat_type,
-                "user_id": request.user_id, "message_id": request.message_id, "text": request.text,
-                "command": request.command, "metadata": request.metadata, "context": request.context,
-            }, headers=headers)
-            response.raise_for_status()
-            data = response.json()
+        client = http_clients.get_client(
+            verify=not settings.skip_external_tls_verification, trust_env=False,
+        )
+        response = await client.post(self.url, json={
+            "bot_id": request.bot_id, "chat_id": request.chat_id, "chat_type": request.chat_type,
+            "user_id": request.user_id, "message_id": request.message_id, "text": request.text,
+            "command": request.command, "metadata": request.metadata, "context": request.context,
+        }, headers=headers, timeout=self.timeout)
+        response.raise_for_status()
+        data = response.json()
         return HandlerResult(text=data.get("text"), status=data.get("status", "completed"), error=data.get("error"))

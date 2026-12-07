@@ -10,6 +10,8 @@ from uuid import uuid4
 
 import httpx
 
+from . import metrics
+
 admin_request_id: ContextVar[str | None] = ContextVar("admin_request_id", default=None)
 _entries: deque[dict] = deque(maxlen=500)
 
@@ -41,6 +43,12 @@ async def observe_http(
         raise
     finally:
         entry["duration_ms"] = round((time.monotonic() - started) * 1000)
+        metrics.observe_outcome(
+            service,
+            method,
+            str(entry["http_status"]) if "http_status" in entry else entry.get("error", "unknown"),
+            entry["duration_ms"] / 1000,
+        )
         _entries.appendleft(entry)
 
 

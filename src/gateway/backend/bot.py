@@ -1,4 +1,5 @@
 """pybotx BotX ingress with a database-refreshed local credential snapshot."""
+import logging
 import uuid
 from collections.abc import Iterator
 from threading import RLock
@@ -19,10 +20,27 @@ from pybotx import (
 from pybotx.bot.exceptions import AmbiguousBotAccountError
 from sqlalchemy import select
 
+from .. import db
+from ..bots.base import get_template, message_command
+from . import metrics
+from .chats import PERSONAL_TYPES, lock_chat, record_chat, template_chat_settings
 from .config import settings
 from .identity import display_name, safe_timezone
+from .models import Bot as BotRecord
+from .models import InboundEvent, InternalBot, Job, Message, UserGrant
 
 collector = HandlerCollector()
+logger = logging.getLogger("gateway")
+
+
+def _drop(reason: str, *, bot_id, chat_id, message_id, level: int = logging.DEBUG) -> None:
+    """Count and explain an ingress exit that produced no job."""
+    metrics.ingress_dropped(reason)
+    logger.log(
+        level,
+        "Inbound message dropped: reason=%s bot_id=%s chat_id=%s message_id=%s",
+        reason, bot_id, chat_id, message_id,
+    )
 
 
 class RuntimeBotAccountProvider(BotAccountProvider):
@@ -117,24 +135,26 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
     )
     reply = message.reply
     is_reply_to_bot = bool(reply and str(reply.author_id) == str(bot_id))
-    from .chats import PERSONAL_TYPES, lock_chat, record_chat, template_chat_settings
 
     raw_chat_type = str(getattr(message.chat, "type", "unknown")).lower()
     personal = raw_chat_type in PERSONAL_TYPES
     chat_type = "personal" if personal else "group"
     is_group = not personal
     user_huid = _identifier(message.sender.huid) if personal else None
-    from gateway.bots.base import get_template, message_command
-    from gateway.db import Session
-
-    from .models import Bot as BotRecord
-    from .models import InboundEvent, InternalBot, Job, Message, UserGrant
-    async with Session() as session:
+    async with db.Session() as session:
         bot_record = await session.get(BotRecord, bot_id)
         if bot_record is None or not bot_record.enabled:
+            _drop("bot_disabled", bot_id=bot_id, chat_id=chat_id, message_id=message_id,
+                  level=logging.WARNING)
             return
         internal_bot = await session.scalar(select(InternalBot).where(InternalBot.botx_id == bot_id))
-        if internal_bot is None or (is_group and not internal_bot.groups_enabled):
+        if internal_bot is None:
+            _drop("no_internal_bot", bot_id=bot_id, chat_id=chat_id, message_id=message_id,
+                  level=logging.WARNING)
+            return
+        if is_group and not internal_bot.groups_enabled:
+            _drop("groups_disabled", bot_id=bot_id, chat_id=chat_id, message_id=message_id,
+                  level=logging.INFO)
             return
         registration = get_template(internal_bot.template_id)
         template_class = registration.bot_class if registration else None
@@ -155,14 +175,17 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
             )
             can_dispatch = grant_id is not None
             if personal and not can_dispatch:
+                _drop("no_grant", bot_id=bot_id, chat_id=chat_id, message_id=message_id)
                 return
         await lock_chat(session, bot_id, user_huid or chat_id)
         prior = await session.scalar(select(InboundEvent).where(InboundEvent.bot_id == bot_id, InboundEvent.message_id == message_id))
         if prior:
+            _drop("duplicate", bot_id=bot_id, chat_id=chat_id, message_id=message_id)
             return
         chat = await record_chat(session, bot_id, chat_id, chat_type, user_huid=user_huid)
         keep_history = is_group or chat.history_enabled
         if not keep_history and not can_dispatch:
+            _drop("history_off", bot_id=bot_id, chat_id=chat_id, message_id=message_id)
             return
         session.add(InboundEvent(bot_id=bot_id, message_id=message_id, chat_id=chat_id,
                                  payload={"sender_id": user_id, "sender_name": sender_name,
@@ -199,7 +222,7 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
 
 def make_bot() -> Bot:
     httpx_client = None
-    if settings.skip_external_tls_verification:
+    if not settings.botx_verify_tls:
         httpx_client = httpx.AsyncClient(
             verify=False, timeout=build_default_httpx_timeout(), limits=build_default_httpx_limits(),
         )

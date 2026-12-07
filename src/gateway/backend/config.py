@@ -1,3 +1,4 @@
+import binascii
 from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
@@ -34,6 +35,10 @@ class Settings(BaseSettings):
     # poll propagates them to the other replicas/workers.
     credential_sync_seconds: float = Field(default=30.0, ge=5)
     chat_reconcile_seconds: float = Field(default=300.0, gt=0)
+    # Deduplication cache for inbound BotX messages. Rows older than this are
+    # safe to drop: BotX does not redeliver messages after a week.
+    inbound_event_retention_seconds: int = Field(default=7 * 24 * 3600, ge=60)
+    retention_sweep_seconds: float = Field(default=3600.0, gt=0)
     # Database pool tuning. Ignored for sqlite URLs used by tests.
     db_pool_size: int = Field(default=5, ge=1)
     db_max_overflow: int = Field(default=10, ge=0)
@@ -42,11 +47,17 @@ class Settings(BaseSettings):
     # Interactive documentation exposes the whole admin API shape. Keep it off
     # on public deployments and enable it only for local development.
     docs_enabled: bool = False
-    handler_configs_json: str = "{}"
+    handler_configs_json: str = "{}"  # Legacy configuration for built-in /summary.
     # CTS BotX endpoints are expected to present a certificate chain trusted by
     # the container. Set this to false explicitly for internal CAs that are not
-    # installed in the image.
+    # installed in the image. Affects BotX only: REST/A2A connections are
+    # controlled by ``external_verify_tls`` and LLMs by ``agent_llm_verify_tls``.
     botx_verify_tls: bool = True
+    # Global escape hatch for REST/A2A connections. Saved per-system TLS
+    # settings win unless this is explicitly false. Keep it separate from
+    # ``botx_verify_tls`` so disabling CTS verification cannot silently weaken
+    # other integrations.
+    external_verify_tls: bool = True
     # Read only by historical Alembic revision 0019 when backfilling saved connections.
     kopatych_connector_id: str = "express"
     kopatych_timezone: str = "Europe/Moscow"
@@ -61,6 +72,7 @@ class Settings(BaseSettings):
     # Must exceed the worst case of one pass (LLM attempts × timeout + backoff).
     agent_lock_stale_seconds: float = Field(default=300.0, gt=0)
     agent_message_max_attempts: int = Field(default=3, ge=1)
+    agent_event_max_attempts: int = Field(default=5, ge=1)
     agent_task_max_attempts: int = Field(default=8, ge=1)
     agent_task_poll_seconds: float = Field(default=5.0, gt=0)
     log_level: str = "INFO"
@@ -74,8 +86,15 @@ class Settings(BaseSettings):
 
         try:
             Fernet(value.encode("ascii"))
-        except Exception as exc:
-            raise ValueError("GATEWAY_SECRET_ENCRYPTION_KEY must be a valid Fernet key") from exc
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "GATEWAY_SECRET_ENCRYPTION_KEY must contain only ASCII characters"
+            ) from exc
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError(
+                "GATEWAY_SECRET_ENCRYPTION_KEY must be a valid Fernet key "
+                "(32 url-safe base64 encoded bytes)"
+            ) from exc
         return value
 
     @model_validator(mode="after")
@@ -86,9 +105,10 @@ class Settings(BaseSettings):
 
     @property
     def skip_external_tls_verification(self) -> bool:
-        # An explicit false also applies to REST/A2A. The default is secure and
-        # does not override the TLS setting saved on an external system.
-        return "botx_verify_tls" in self.model_fields_set and not self.botx_verify_tls
+        # An explicit false applies to every REST/A2A connection, even one that
+        # saved verify_tls=true. The default is secure and does not override
+        # the TLS setting saved on an external system.
+        return not self.external_verify_tls
 
 
 settings = Settings()

@@ -3,11 +3,13 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, Response
 from fastapi.responses import FileResponse, HTMLResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import func, select, text
 
 from .. import db
+from ..backend import metrics as gateway_metrics
 from ..backend.http_activity import recent_http
-from ..backend.models import Job
+from ..backend.models import AgentAction, AgentEvent, AgentTask, Job
 from ..security import authorized, authorized_metrics
 
 router = APIRouter()
@@ -63,12 +65,26 @@ async def admin_js():
 @router.get("/metrics", dependencies=[Depends(authorized_metrics)])
 async def metrics():
     async with db.Session() as session:
-        pending = await session.scalar(
-            select(func.count()).select_from(Job).where(Job.status == "pending")
-        )
-    body = (
-        "# HELP gateway_pending_jobs Number of queued jobs waiting for the worker.\n"
-        "# TYPE gateway_pending_jobs gauge\n"
-        f"gateway_pending_jobs {pending or 0}\n"
-    )
-    return Response(body, media_type="text/plain; version=0.0.4; charset=utf-8")
+        job_counts = (await session.execute(
+            select(Job.status, func.count()).group_by(Job.status)
+        )).all()
+        event_counts = (await session.execute(
+            select(AgentEvent.status, func.count()).group_by(AgentEvent.status)
+        )).all()
+        action_counts = (await session.execute(
+            select(AgentAction.status, func.count()).group_by(AgentAction.status)
+        )).all()
+        task_counts = (await session.execute(
+            select(AgentTask.status, func.count()).group_by(AgentTask.status)
+        )).all()
+    gateway_metrics.PENDING_JOBS.set(dict(job_counts).get("pending", 0))
+    gateway_metrics.QUEUE_ITEMS.clear()
+    for queue, rows in (
+        ("jobs", job_counts),
+        ("agent_events", event_counts),
+        ("agent_actions", action_counts),
+        ("agent_tasks", task_counts),
+    ):
+        for status, count in rows:
+            gateway_metrics.QUEUE_ITEMS.labels(queue=queue, status=status).set(count)
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)

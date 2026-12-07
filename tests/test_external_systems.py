@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
 from gateway import db, main
-from gateway.backend import integrations
+from gateway.backend import http_clients, integrations
 from gateway.backend.connectors import RestConnector
 from gateway.backend.models import (
     Base,
@@ -160,12 +160,12 @@ async def test_template_requests_use_only_the_linked_external_system(gateway_cli
         return httpx.Response(200, json={"status": "running"})
 
     def external_client(**kwargs):
-        assert kwargs["follow_redirects"] is False
         return httpx.AsyncClient(**kwargs, transport=httpx.MockTransport(external_api))
 
     monkeypatch.setattr(integrations, "httpx", SimpleNamespace(
-        URL=httpx.URL, Headers=httpx.Headers, AsyncClient=external_client,
+        URL=httpx.URL, Headers=httpx.Headers,
     ))
+    monkeypatch.setattr(http_clients, "get_client", external_client)
     monkeypatch.setattr(base, "TEMPLATE_REGISTRY", base.TEMPLATE_REGISTRY.copy())
 
     @register_template("test-external", name="Test external system")
@@ -267,8 +267,9 @@ async def test_inherited_rest_command_resolves_its_slug_on_every_dispatch(gatewa
         return httpx.AsyncClient(**kwargs, transport=httpx.MockTransport(external_api))
 
     monkeypatch.setattr(integrations, "httpx", SimpleNamespace(
-        URL=httpx.URL, Headers=httpx.Headers, AsyncClient=external_client,
+        URL=httpx.URL, Headers=httpx.Headers,
     ))
+    monkeypatch.setattr(http_clients, "get_client", external_client)
     monkeypatch.setattr(base, "TEMPLATE_REGISTRY", base.TEMPLATE_REGISTRY.copy())
 
     class StatusConnector(RestConnector):
@@ -425,9 +426,10 @@ async def test_http_diagnostics_use_head_and_hide_credentials(gateway_client, mo
         session.add(system)
         await session.flush()
 
-    async def head(self, url, *, headers):
+    async def head(self, url, *, headers, timeout=None):
         assert headers == {"Authorization": "Bearer fixture-secret"}
         assert url.host == "example.test"
+        assert timeout == 5
         return httpx.Response(401)
 
     monkeypatch.setattr(httpx.AsyncClient, "head", head)

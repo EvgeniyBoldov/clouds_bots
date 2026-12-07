@@ -11,7 +11,7 @@ docker compose up --build
 
 Open `/` for the admin page and sign in with `GATEWAY_ADMIN_TOKEN`. The token must contain at least five characters. If it is empty, the admin API stays disabled. The admin page uses a 12-hour HttpOnly session cookie. Set `GATEWAY_ADMIN_COOKIE_SECURE=true` when HTTPS terminates before this service so browsers send the cookie only over HTTPS; it defaults to `false` for the included HTTP Compose setup. Existing API integrations can continue using `X-Admin-Token`. Health endpoints are `/health/` and `/health/ready`.
 
-The Compose stack binds the admin UI to `127.0.0.1` by default (`GATEWAY_BIND_ADDRESS`, `GATEWAY_HTTP_PORT`). Put it behind a TLS reverse proxy before exposing it to a network. Certificate verification is enabled by default for BotX, REST, A2A and LLMs. Set `GATEWAY_BOTX_VERIFY_TLS=false` explicitly to skip verification for BotX, REST and A2A, and `GATEWAY_AGENT_LLM_VERIFY_TLS=false` for LLMs, including connections with a saved CA bundle. External systems and LLMs otherwise use their saved TLS settings. `GATEWAY_ADMIN_READONLY_TOKEN` allows safe (GET/HEAD) admin calls without granting write access. `GET /metrics` returns the Prometheus gauge `gateway_pending_jobs` and accepts the admin token, the read-only token, or `GATEWAY_METRICS_TOKEN`. Set `GATEWAY_SECRET_ENCRYPTION_KEY` to encrypt stored credentials; see `.env.example`.
+The Compose stack binds the admin UI to `127.0.0.1` by default (`GATEWAY_BIND_ADDRESS`, `GATEWAY_HTTP_PORT`). Put it behind a TLS reverse proxy before exposing it to a network. Certificate verification is enabled by default for BotX, REST, A2A and LLMs. Set `GATEWAY_BOTX_VERIFY_TLS=false` explicitly to skip verification for BotX, `GATEWAY_EXTERNAL_VERIFY_TLS=false` for every REST and A2A connection, and `GATEWAY_AGENT_LLM_VERIFY_TLS=false` for LLMs, including connections with a saved CA bundle. External systems and LLMs otherwise use their saved TLS settings. `GATEWAY_ADMIN_READONLY_TOKEN` allows safe (GET/HEAD) admin calls without granting write access. `GET /metrics` returns Prometheus metrics: queue sizes by status (`gateway_queue_items`), outbound HTTP counters and histograms (`gateway_http_requests_total`, `gateway_http_request_duration_seconds`), ingress drops, LLM errors, worker heartbeats/restarts, and the legacy `gateway_pending_jobs` gauge. It accepts the admin token, the read-only token, or `GATEWAY_METRICS_TOKEN`. Set `GATEWAY_SECRET_ENCRYPTION_KEY` to encrypt stored credentials; see `.env.example`.
 
 `GATEWAY_BOT_ACCOUNTS_JSON` is supported only as a legacy startup import. Add new bot accounts from the admin page with the `bot_id`, `cts_url`, `secret_key`, and name issued when the bot is registered in the eXpress admin console.
 
@@ -44,7 +44,7 @@ src/gateway/
 `gateway.main.*` сохранены для uvicorn, деплой-манифестов и тестов, а логика
 живёт в роутерах, сервисах, `runtime` и воркере.
 
-Новых ботов кладут в `src/gateway/bots/` рядом с `example.py` и подключают в `src/gateway/bots/__init__.py`; механика ML Portal (поручения Копатыча) живёт в `src/gateway/backend/assignments.py`.
+Новых ботов кладут в `src/gateway/bots/` рядом с `example.py` и подключают в `src/gateway/bots/__init__.py`; механика ML Portal (legacy-поручения Копатыча) живёт в `src/gateway/backend/assignments.py`, а wire-модели и клиент — в `src/gateway/backend/portal.py`. Канонический путь новых поручений — A2A-агент; см. [архитектуру](docs/bot-framework/architecture.md#канон-и-легаси).
 
 ## Local BotX emulator
 
@@ -172,14 +172,12 @@ Group message delivery depends on the eXpress bot card: add the bot to the chat 
 A2A. Ниже — контракт уже существующих запусков: доставка событий, ответы на
 уточнения и отмена.
 
-Свяжите внешнюю систему Почемучки с внутренним ботом **Копатыч**
-(`kopatych`) и его BotX-аккаунтом. URL назначений заканчивается на
-`/api/v1/integrations/assignments`. Существующий URL `durable-runs`
-распознаётся как адрес того же портала. Для новых поручений используйте
-Bearer-секрет и идентификатор коннектора в карточке внешней системы. Старые
-запуски на `durable-runs` требуют, чтобы сохранённый Bearer-токен имел доступ к ним.
-Полный контракт описан в
-[ASSIGNMENTS_CONTRACT.md](ASSIGNMENTS_CONTRACT.md).
+Для сопровождения существующих поручений используется привязка внешней системы
+Почемучки к боту **Копатыч** (`kopatych`) и его BotX-аккаунту. Адрес REST-коллекции
+поручений заканчивается на `/api/v1/integrations/assignments`. При обращении
+к устаревшему `durable-runs` клиент пишет предупреждение, а сохранённый
+Bearer-токен должен иметь доступ к этим запускам. Настройка новых подключений
+описана в [A2A-контракте Почемучки](docs/a2a-pochemuchka-contract.md).
 
 Прежде поручение принималось текстом: в личном чате — от пользователя с доступом
 к боту, в группе — по структурированному упоминанию BotX. Цитата из сообщения,

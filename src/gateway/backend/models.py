@@ -103,7 +103,11 @@ class InboundEvent(Base):
     message_id: Mapped[str] = mapped_column(String(200))
     chat_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
     payload: Mapped[dict] = mapped_column(JSONB)
-    __table_args__ = (UniqueConstraint("bot_id", "message_id"),)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (
+        UniqueConstraint("bot_id", "message_id"),
+        Index("ix_inbound_events_created_at", "created_at"),
+    )
 
 
 class UserGrant(Base):
@@ -193,7 +197,10 @@ class Job(Base):
     retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     notification_token_id: Mapped[int | None] = mapped_column(ForeignKey("notification_tokens.id", ondelete="SET NULL"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    __table_args__ = (Index("ix_jobs_notification_token_id_id", "notification_token_id", "id"),)
+    __table_args__ = (
+        Index("ix_jobs_notification_token_id_id", "notification_token_id", "id"),
+        Index("ix_jobs_created_at", "created_at"),
+    )
 
 
 class KopatychRun(Base):
@@ -351,7 +358,10 @@ class AgentEvent(Base):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    __table_args__ = (Index("ix_agent_events_due", "status", "not_before", "id"),)
+    __table_args__ = (
+        Index("ix_agent_events_due", "status", "not_before", "id"),
+        Index("ix_agent_events_created_at", "created_at"),
+    )
 
 
 class AgentPass(Base):

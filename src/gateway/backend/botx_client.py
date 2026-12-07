@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 import httpx
 import jwt
 
+from . import http_clients
 from .config import settings
 from .http_activity import observe_http
 
@@ -83,15 +84,21 @@ class BotXClient:
         self.secret_key = secret_key
         self._base_url = cts_url.rstrip("/") + "/"
         self._host = urlsplit(cts_url).hostname or cts_url
-        if verify is None or settings.skip_external_tls_verification:
+        self._timeout = timeout
+        if verify is None:
             verify = settings.botx_verify_tls
-        self._client = httpx.AsyncClient(
-            base_url=self._base_url,
-            timeout=timeout,
-            verify=verify,
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
-            transport=transport,
-        )
+        if transport is not None:
+            # Dedicated transports belong to their owner (tests, pybotx SDK);
+            # closing the client must not drop the shared pool.
+            self._client = httpx.AsyncClient(
+                timeout=timeout,
+                verify=verify,
+                transport=transport,
+            )
+            self._shared = False
+        else:
+            self._client = http_clients.get_client(verify=verify)
+            self._shared = True
 
     async def __aenter__(self) -> Self:
         return self
@@ -100,7 +107,8 @@ class BotXClient:
         await self.aclose()
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        if not self._shared:
+            await self._client.aclose()
 
     def _auth_headers(self) -> dict[str, str]:
         """Mint a fresh JWT v2 auth header exactly like the reference client."""
@@ -130,7 +138,11 @@ class BotXClient:
         not_found_ok: bool = False,
     ) -> object | None:
         url = f"{self._base_url}{path}"
-        headers = self._auth_headers()
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            **self._auth_headers(),
+        }
         logger.info("BotX request: %s %s", method, url)
         if json_body is not None:
             logger.debug("BotX request body: %s", _shorten(json.dumps(json_body, ensure_ascii=False)))
@@ -138,7 +150,10 @@ class BotXClient:
         try:
             response = await observe_http(
                 "botx", method, path,
-                self._client.request(method, path, params=params, json=json_body, headers=headers),
+                self._client.request(
+                    method, url, params=params, json=json_body,
+                    headers=headers, timeout=self._timeout,
+                ),
                 bot_id=str(self.bot_id),
             )
         except httpx.TimeoutException as exc:

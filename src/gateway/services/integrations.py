@@ -12,7 +12,8 @@ from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 
 from .. import db
-from ..backend import agents
+from ..backend import http_clients
+from ..backend.a2a import a2a_tasks_url
 from ..backend.http_activity import observe_http
 from ..backend.integrations import ExternalSystem, encode_basic_credentials
 from ..backend.models import (
@@ -185,7 +186,7 @@ def update_outbound_settings(row: NotificationIntegration, req: NotificationInte
 def validate_a2a_connection(row: NotificationIntegration, *, validate_path: bool = False):
     if row.protocol == "a2a" and row.outbound_url:
         try:
-            endpoint = agents.a2a_tasks_url(row.outbound_url, allow_custom_path=True)
+            endpoint = a2a_tasks_url(row.outbound_url, allow_custom_path=True)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         if validate_path and endpoint.rstrip("/") != row.outbound_url.rstrip("/"):
@@ -260,12 +261,9 @@ async def check_tcp_connection(row: NotificationIntegration) -> int:
 
 async def check_external_http(row: NotificationIntegration) -> dict:
     """Check a saved API endpoint without sending a task or changing state."""
-    if not row.outbound_url:
+    system = ExternalSystem.from_record(row)
+    if system is None:
         raise HTTPException(409, "Укажите адрес внешней системы.")
-    system = ExternalSystem(
-        row.id, row.name, row.outbound_url, row.outbound_auth_type, row.outbound_token,
-        verify_tls=row.verify_tls,
-    )
     started = time.monotonic()
     url = httpx.URL(system.url)
 
@@ -280,13 +278,11 @@ async def check_external_http(row: NotificationIntegration) -> dict:
     except ValueError:
         return result("credentials", status="unavailable", message="Проверьте сохранённую авторизацию.")
     try:
-        async with httpx.AsyncClient(
-            timeout=5, follow_redirects=False, verify=system.effective_verify_tls, trust_env=False,
-        ) as client:
-            response = await observe_http(
-                "external_check", "HEAD", "Настроенный маршрут API",
-                client.head(url, headers=headers), integration_id=row.id,
-            )
+        client = http_clients.get_client(verify=system.effective_verify_tls, trust_env=False)
+        response = await observe_http(
+            "external_check", "HEAD", "Настроенный маршрут API",
+            client.head(url, headers=headers, timeout=5), integration_id=row.id,
+        )
     except httpx.TimeoutException:
         return result("transport", status="unavailable", message="Истекло время ожидания HTTP-ответа.")
     except httpx.ConnectError as exc:

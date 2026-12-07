@@ -8,14 +8,16 @@ future workers (for example a separate portal poller process).
 import asyncio
 import logging
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 
 from . import db
-from .backend import agents, assignments
+from .backend import agents, assignments, metrics
 from .backend.bot import account_provider
 from .backend.chats import reconcile_bot_chats_periodically
 from .backend.config import settings
+from .backend.models import Job
 from .runtime.jobs import process_jobs
+from .runtime.retention import cleanup_inbound_events_periodically
 from .services.bots import load_accounts
 
 logger = logging.getLogger("gateway")
@@ -36,21 +38,39 @@ class BaseWorker:
 
 
 class SupervisedWorker(BaseWorker):
-    """Restart ``work`` after a crash instead of dying silently."""
+    """Restart ``work`` after a crash with backoff and a visible failure gauge."""
 
     restart_delay_seconds = 5
+    max_restart_delay_seconds = 300
+    failed_after_restarts = 10
+
+    def _restart_delay(self, failures: int) -> float:
+        backoff = settings.worker_poll_seconds * self.restart_delay_seconds * 2 ** min(failures - 1, 8)
+        return min(max(backoff, 5), self.max_restart_delay_seconds)
 
     async def run(self) -> None:
+        failures = 0
         while True:
             try:
                 await self.work()
+                failures = 0
+                metrics.worker_recovered(self.name)
             except asyncio.CancelledError:
                 raise
             except Exception:
+                failures += 1
+                metrics.worker_restarted(self.name)
+                if failures >= self.failed_after_restarts:
+                    metrics.worker_failed(self.name)
+                    if failures == self.failed_after_restarts:
+                        logger.critical(
+                            "Background worker %s failed %d times in a row; "
+                            "check the configuration and database",
+                            self.name,
+                            failures,
+                        )
                 logger.exception("Background worker %s crashed; restarting", self.name)
-                await asyncio.sleep(
-                    max(settings.worker_poll_seconds * self.restart_delay_seconds, 5)
-                )
+                await asyncio.sleep(self._restart_delay(failures))
 
 
 class JobWorker(SupervisedWorker):
@@ -83,8 +103,22 @@ class SingleInstanceJobWorker(SupervisedWorker):
                 text(f"SELECT pg_try_advisory_lock({_WORKER_ADVISORY_LOCK})")
             ):
                 await asyncio.sleep(settings.worker_poll_seconds)
+
+            async def monitor_lock() -> None:
+                """Fail the worker if the lock connection silently died."""
+                interval = min(max(settings.worker_poll_seconds * 10, 30), 300)
+                while True:
+                    await asyncio.sleep(interval)
+                    if connection.closed:
+                        raise RuntimeError("advisory lock connection is closed")
+                    await connection.scalar(text("SELECT 1"))
+
             try:
-                await self.worker.run()
+                # A dead lock connection would let another replica take over the
+                # same queue; restarting re-acquires the lock on a fresh connection.
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(self.worker.run())
+                    group.create_task(monitor_lock())
             finally:
                 try:
                     await connection.execute(
@@ -116,18 +150,66 @@ class CredentialSyncWorker(SupervisedWorker):
             account_provider.replace_all(accounts)
 
 
-async def recover_jobs_and_work(bot_client):
+async def _supervise_loop(name: str, factory) -> None:
+    """Keep one background loop alive without letting a sibling take it down."""
+    failures = 0
+    while True:
+        try:
+            await factory()
+            failures = 0
+            metrics.worker_recovered(name)
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            failures += 1
+            metrics.worker_restarted(name)
+            if failures >= SupervisedWorker.failed_after_restarts:
+                metrics.worker_failed(name)
+            logger.exception("Background loop %s crashed; restarting", name)
+            delay = min(max(settings.worker_poll_seconds * 2 ** min(failures - 1, 8), 5), 300)
+            await asyncio.sleep(delay)
+
+
+async def _recover_jobs_and_process(bot_client):
     async with db.Session.begin() as session:
         # Jobs that were mid-flight restart immediately: their retry delay
-        # belonged to the previous process.
-        await session.execute(text(
-            "UPDATE jobs SET status='pending', retry_at=NULL WHERE status='processing'"
-        ))
+        # belonged to the previous process. A job with a delivery receipt is
+        # not resent: the message may already be in the chat.
+        processing = (await session.scalars(
+            select(Job).where(Job.status == "processing")
+        )).all()
+        for job in processing:
+            if job.payload.get("delivered_at") or job.payload.get("delivered_message_id"):
+                job.status = "uncertain"
+                job.retry_at = None
+                job.payload = {
+                    **job.payload,
+                    "delivery_error": "worker_restarted_after_delivery",
+                }
+            else:
+                job.status = "pending"
+                job.retry_at = None
+    await process_jobs(bot_client)
+
+
+async def recover_jobs_and_work(bot_client):
     async with asyncio.TaskGroup() as workers:
-        workers.create_task(process_jobs(bot_client))
-        workers.create_task(assignments.poll_portal_runs(db.Session, bot_client))
-        workers.create_task(reconcile_bot_chats_periodically(db.Session))
-        workers.create_task(agents.run_agent_worker(db.Session, bot_client))
+        # Each loop is supervised independently: an unhandled failure restarts
+        # only that loop instead of cancelling the whole worker process.
+        workers.create_task(_supervise_loop("jobs", lambda: _recover_jobs_and_process(bot_client)))
+        workers.create_task(_supervise_loop(
+            "portal", lambda: assignments.poll_portal_runs(db.Session, bot_client),
+        ))
+        workers.create_task(_supervise_loop(
+            "chat_reconcile", lambda: reconcile_bot_chats_periodically(db.Session),
+        ))
+        workers.create_task(_supervise_loop(
+            "agent", lambda: agents.run_agent_worker(db.Session, bot_client),
+        ))
+        workers.create_task(_supervise_loop(
+            "retention", lambda: cleanup_inbound_events_periodically(db.Session),
+        ))
 
 
 async def job_worker(bot_client):

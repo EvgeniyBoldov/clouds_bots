@@ -47,4 +47,16 @@
 - `legacy_summary=True` включает совместимую `/summary`, если шаблон не объявил свою версию команды. Она доступна только для групповой истории.
 - Старый `template_id="agent"` отображается на `echo` через `command_backend_id`.
 - При недоступном шаблоне админка показывает `template_status: unavailable`. Воркер пропускает команды, а для текста использует базовые хуки.
-- Встроенные сценарии поручений Копатыча находятся в `backend/assignments.py`; работы группового бота — в `services/work_requests.py`. Это отдельные доменные процессы поверх шаблонов.
+- `backend/assignments.py` сохраняет точки входа поручений Копатыча. Приём и ответы находятся в `assignment_admission.py`, доставка — в `assignment_delivery.py`, опрос портала — в `assignment_polling.py`, модели API и клиент — в `portal.py`. Групповые работы реализованы в `services/work_requests.py`.
+
+## Канон и легаси
+
+Канонический путь внешних поручений — A2A-агент: `backend/a2a.py` (контракт и клиент), `backend/agent_events.py`, `backend/agent_passes.py`, `backend/agent_delivery.py`, `backend/agent_llm.py`. Для работ группового бота поверх него используется `WorkRequest` (`backend/work_requests.py`, `services/work_requests.py`).
+
+Поток `KopatychRun`/`AssignmentEvent`/`PortalClient` (`backend/assignments.py`, `backend/portal.py`) объявлен legacy. Решение по п.10 ревью:
+
+- новые возможности для делегирования поручений используют A2A и `WorkRequest`;
+- поток поручений ML Portal поддерживает уже созданные запуски и получает исправления безопасности и совместимости;
+- URL `durable-runs` (`/api/v1/integrations/durable-runs`) считается устаревшим: при его использовании клиент пишет предупреждение в лог; канонический адрес — `/api/v1/integrations/assignments`;
+- `GATEWAY_HANDLER_CONFIGS_JSON` поддерживает существующие обработчики встроенной команды `/summary`. При чтении непустой конфигурации шлюз пишет предупреждение. Для новых REST-команд используйте сохранённую внешнюю систему и привязку в `@command`;
+- удаление legacy-таблиц и клиента — отдельная миграция после перевода всех интеграций на A2A; до неё широкая ретенция этих таблиц не внедряется.

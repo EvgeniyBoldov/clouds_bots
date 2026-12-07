@@ -1,5 +1,6 @@
 """Turn queued BotX payloads into replies using the selected bot template."""
 import json
+import logging
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -7,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select
 
 from .. import db
+from ..backend import metrics
 from ..backend.chats import template_chat_settings
 from ..backend.config import settings
 from ..backend.integrations import (
@@ -19,6 +21,7 @@ from ..backend.integrations import (
 from ..backend.models import Bot, Chat, InternalBot, Message, NotificationIntegration
 from ..bots.base import BaseBot, get_template
 
+logger = logging.getLogger(__name__)
 _config_cache: tuple[str, dict] | None = None
 
 
@@ -27,7 +30,13 @@ def _handler_configs() -> dict:
     global _config_cache
     raw = settings.handler_configs_json
     if _config_cache is None or _config_cache[0] != raw:
-        _config_cache = (raw, json.loads(raw))
+        configs = json.loads(raw)
+        if configs:
+            logger.warning(
+                "GATEWAY_HANDLER_CONFIGS_JSON is deprecated; configure new integrations "
+                "through saved external systems and use A2A for agent task delegation"
+            )
+        _config_cache = (raw, configs)
     return _config_cache[1]
 
 
@@ -40,12 +49,9 @@ def resolve_handler(name: str):
 
 
 async def legacy_summary(
-    bot_id: uuid.UUID, chat_id: uuid.UUID, payload: dict, session=None
+    bot_id: uuid.UUID, chat_id: uuid.UUID, payload: dict, *, session
 ) -> str:
     """Compatibility path for /summary when the selected template does not override it."""
-    if session is None:
-        async with db.Session() as owned:
-            return await legacy_summary(bot_id, chat_id, payload, session=owned)
     if not payload.get("is_group"):
         return "Команда /summary доступна только в группе."
     args = payload["text"].split()
@@ -90,36 +96,70 @@ async def legacy_summary(
             command="/summary", context=[{"part": index + 1, "text": part}],
         ))
         if result.status != "completed" or result.error:
-            raise RuntimeError(result.error or "summary handler failed")
+            raise RuntimeError(
+                f"summary handler failed for chat {chat_id} part {index + 1}: "
+                f"{result.error or 'no text'}"
+            )
         if result.text:
             summaries.append(result.text)
+    if not summaries:
+        logger.warning("Summary handler returned no text for chat %s", chat_id)
     return "\n".join(summaries) or "Не удалось сформировать саммари."
 
 
 async def _resolve_external_system(session, command_info, bot_record):
-    """Resolve the external system a command/message is routed to."""
-    if session is None:
-        async with db.Session() as owned:
-            return await _resolve_external_system(owned, command_info, bot_record)
+    """Resolve the external system a command/message is routed to.
+
+    Returns ``None`` both when nothing is bound and when a binding exists but
+    cannot be used. The second case is a configuration error, so it is logged.
+    """
     if command_info and command_info.external_system:
+        slug = command_info.external_system
         system = await session.scalar(select(NotificationIntegration).where(
-            NotificationIntegration.slug == command_info.external_system,
+            NotificationIntegration.slug == slug,
         ))
-        return system_connection(system)
+        if system is None:
+            logger.warning(
+                "Command %s references external system %r which does not exist",
+                command_info.name, slug,
+            )
+            return None
+        connection = system_connection(system)
+        if connection is None:
+            logger.warning(
+                "External system %r is bound to command %s but has no outbound URL",
+                slug, command_info.name,
+            )
+        return connection
     if isinstance(bot_record, InternalBot) and bot_record.external_system_id is not None:
         system = await session.get(
             NotificationIntegration, bot_record.external_system_id
         )
-        if system and system.outbound_url:
+        if system is None:
+            logger.warning(
+                "Internal bot %s references external system id %s which does not exist",
+                bot_record.id, bot_record.external_system_id,
+            )
+            return None
+        if system.outbound_url:
             return system_connection(system)
+        logger.warning(
+            "External system %r (id=%s) is bound to internal bot %s but has no outbound URL",
+            system.slug, system.id, bot_record.id,
+        )
     return None
 
 
 async def dispatch_template_message(
-    bot_record: InternalBot | Bot, request: HandlerRequest, session=None
+    bot_record: InternalBot | Bot, request: HandlerRequest, *, session
 ) -> str:
     registration = get_template(bot_record.template_id)
     if registration is None:
+        logger.error(
+            "No template is registered for internal bot %s (template_id=%r)",
+            getattr(bot_record, "id", None), bot_record.template_id,
+        )
+        metrics.ingress_dropped("unknown_template")
         return (
             f"Шаблон бота «{bot_record.template_id}» недоступен. "
             "Выберите доступный шаблон в админке."
@@ -141,10 +181,6 @@ async def dispatch_template_message(
             "message_id": request.message_id,
             "is_group": request.chat_type == "group",
         }
-        if session is None:
-            return await legacy_summary(
-                uuid.UUID(request.bot_id), uuid.UUID(request.chat_id), payload
-            )
         return await legacy_summary(
             uuid.UUID(request.bot_id), uuid.UUID(request.chat_id), payload,
             session=session,
@@ -167,17 +203,27 @@ async def dispatch_template_message(
         if connection is not None:
             request = replace(request, external_system=connection)
         result = await template_class().dispatch(request)
-    return _reply_text(result)
+    return _reply_text(
+        result,
+        template_id=bot_record.template_id,
+        command=command_name,
+        chat_id=request.chat_id,
+    )
 
 
-def _reply_text(result: HandlerResult) -> str:
+def _reply_text(
+    result: HandlerResult, *, template_id: str, command: str | None, chat_id: str
+) -> str:
     if result.status != "completed" or result.error:
-        raise RuntimeError(result.error or "bot template handler failed")
+        raise RuntimeError(
+            f"{template_id}/{command or '-'} failed for chat {chat_id}: "
+            f"{result.error or result.status}"
+        )
     return result.text or ""
 
 
 async def dispatch_internal_bot_message(
-    bot_record: InternalBot, request: HandlerRequest, session=None
+    bot_record: InternalBot, request: HandlerRequest, *, session
 ) -> str:
     backend = get_template(bot_record.template_id)
     handler_class = backend.bot_class if backend else BaseBot
@@ -189,26 +235,19 @@ async def dispatch_internal_bot_message(
         ):
             return ""
         dispatched = replace(request, command=command_name)
-        if session is None:
-            return await dispatch_template_message(bot_record, dispatched)
         return await dispatch_template_message(bot_record, dispatched, session=session)
-    return _reply_text(await handler_class().dispatch(request))
+    return _reply_text(
+        await handler_class().dispatch(request),
+        template_id=bot_record.template_id,
+        command=command_name,
+        chat_id=request.chat_id,
+    )
 
 
 def system_connection(system: NotificationIntegration | None) -> ExternalSystem | None:
-    if system is None or not system.outbound_url:
+    if system is None:
         return None
-    return ExternalSystem(
-        system.id,
-        system.name,
-        system.outbound_url,
-        system.outbound_auth_type,
-        system.outbound_token,
-        system.slug,
-        system.protocol,
-        verify_tls=system.verify_tls,
-        source=system.a2a_source,
-    )
+    return ExternalSystem.from_record(system)
 
 
 async def dispatch_queued_message(
@@ -218,6 +257,18 @@ async def dispatch_queued_message(
     payload: dict,
     session=None,
 ) -> str:
+    """Dispatch a queued payload.
+
+    This is the only entry point that may open a session on its own: the worker
+    passes its job session so reads join the job's transaction, while direct
+    callers (tests, one-off scripts) get a short-lived session. Every function
+    below requires an explicit session.
+    """
+    if session is None:
+        async with db.Session() as owned:
+            return await dispatch_queued_message(
+                bot_record, bot_id, chat_id, payload, session=owned,
+            )
     command_name = payload.get("command") or (
         "/summary" if payload.get("kind") == "summary" else None
     )
@@ -244,6 +295,4 @@ async def dispatch_queued_message(
         },
         internal_bot_id=str(bot_record.id),
     )
-    if session is None:
-        return await dispatch_internal_bot_message(bot_record, request)
     return await dispatch_internal_bot_message(bot_record, request, session=session)

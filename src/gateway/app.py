@@ -9,6 +9,7 @@ from fastapi import FastAPI, Request
 from pybotx import FastAPIBotAppConfig, setup_fastapi_bot
 
 from . import db, security
+from .backend import http_clients
 from .backend.bot import account_provider, bot
 from .backend.config import settings
 from .backend.http_activity import admin_request_id
@@ -41,7 +42,7 @@ def _warn_insecure_settings() -> None:
         )
     if settings.skip_external_tls_verification:
         logger.warning(
-            "TLS verification is disabled for REST and A2A by GATEWAY_BOTX_VERIFY_TLS=false"
+            "TLS verification is disabled for REST and A2A by GATEWAY_EXTERNAL_VERIFY_TLS=false"
         )
     if settings.agent_llm_verify_tls is False:
         logger.warning(
@@ -86,15 +87,24 @@ async def shutdown(application: FastAPI) -> None:
     workers = list(getattr(application.state, "workers", []))
     for worker in workers:
         worker.cancel()
-    for worker in workers:
-        try:
-            await asyncio.wait_for(worker, timeout=_SHUTDOWN_TIMEOUT_SECONDS)
-        except TimeoutError:
-            logger.warning("Background worker did not stop within %ss", _SHUTDOWN_TIMEOUT_SECONDS)
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            logger.exception("Background worker failed during shutdown")
+    if workers:
+        _done, pending = await asyncio.wait(workers, timeout=_SHUTDOWN_TIMEOUT_SECONDS)
+        for worker in _done:
+            if worker.cancelled():
+                continue
+            error = worker.exception()
+            if error is not None:
+                logger.error("Background worker failed during shutdown: %r", error)
+        for worker in pending:
+            logger.warning(
+                "Background worker did not stop within %ss; cancelling again",
+                _SHUTDOWN_TIMEOUT_SECONDS,
+            )
+            worker.cancel()
+        if pending:
+            # Wait for cancellation to actually finish before the engine is disposed.
+            await asyncio.gather(*pending, return_exceptions=True)
+    await http_clients.aclose_all()
     await db.dispose_engine()
 
 

@@ -1,0 +1,460 @@
+"""Action delivery: BotX messages and A2A task submission/polling."""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta
+from uuid import UUID, uuid4
+
+import httpx
+from fastapi import HTTPException
+from pybotx import CallbackNotReceivedError, InvalidBotXStatusCodeError
+from sqlalchemy import or_, select
+
+from .a2a import A2AClient, TaskSubmissionRejected, a2a_tasks_url, task_payload
+from .a2a_run_token import RunCredentialError
+from .agent_common import _now, _uuid, logger
+from .agent_events import accept_result
+from .agent_locks import _locked_action
+from .agent_passes import target_label
+from .config import settings
+from .integrations import ExternalSystem
+from .models import (
+    AgentAction,
+    AgentConversation,
+    AgentEvent,
+    AgentMessage,
+    AgentPass,
+    AgentTask,
+    ExternalA2AAgent,
+    NotificationIntegration,
+)
+from .run_credentials import _run_credentials_for_task, resolve_identity_mail
+from .test_chat import save_reply
+
+
+async def deliver_next_action(session_factory, bot_client) -> bool:
+    """Deliver at most one pending action. Returns True when an action was handled."""
+    now, token = _now(), uuid4()
+    async with session_factory.begin() as session:
+        action = await session.scalar(
+            select(AgentAction)
+            .where(AgentAction.status == "pending", AgentAction.next_attempt_at <= now)
+            .order_by(AgentAction.id).limit(1)
+            .with_for_update(skip_locked=True)
+        )
+        if action is None:
+            return False
+        action.status, action.locked_at, action.lock_token = "processing", now, token
+        action.attempts += 1
+        await session.flush()
+        snapshot = {
+            "id": action.id, "kind": action.kind, "dedup_key": action.dedup_key, "attempts": action.attempts,
+            "payload": dict(action.payload), "bot_id": action.bot_id, "chat_id": action.chat_id,
+            "task_id": action.task_id,
+            "pass_id": action.pass_id,
+        }
+    if snapshot["kind"] == "send_message":
+        return await _deliver_message(session_factory, snapshot, token, bot_client)
+    logger.debug("A2A action %s pass_id=%s kind=%s task_id=%r attempt=%s",
+                 snapshot["id"], snapshot["pass_id"], snapshot["kind"], snapshot["task_id"], snapshot["attempts"])
+    if snapshot["kind"] == "poll_task":
+        return await _poll_task(session_factory, snapshot, token)
+    return await _deliver_task(session_factory, snapshot, token)
+
+
+async def _deliver_message(session_factory, snapshot: dict, token: UUID, bot_client) -> bool:
+    payload = snapshot["payload"]
+    try:
+        if payload.get("test_chat"):
+            async with session_factory.begin() as session:
+                delivered = await save_reply(
+                    session, snapshot["chat_id"], payload["text"], delivery_key=snapshot["dedup_key"],
+                )
+        else:
+            delivered = await _send_botx_message(bot_client, snapshot)
+    except (TimeoutError, httpx.TimeoutException, CallbackNotReceivedError):
+        # BotX cannot deduplicate a retried send, so an unconfirmed message is not retried.
+        return await _finish_action(session_factory, snapshot, token, "uncertain", "timeout")
+    except Exception as exc:  # noqa: BLE001 - any failure must be recorded, not crash the loop
+        error = f"{type(exc).__name__}: {exc}"[:2000]
+        if snapshot["attempts"] < settings.agent_message_max_attempts:
+            logger.warning("Agent action %s send failed (attempt %s): %s", snapshot["id"], snapshot["attempts"], error)
+            return await _reschedule_action(session_factory, snapshot, token, error, min(2 ** (snapshot["attempts"] - 1), 60))
+        return await _finish_action(session_factory, snapshot, token, "failed", error)
+    return await _finish_action(session_factory, snapshot, token, "completed", None, _uuid(delivered))
+
+
+async def _send_botx_message(bot_client, snapshot: dict) -> UUID | None:
+    payload = snapshot["payload"]
+    if (reply_to := _uuid(payload.get("reply_to_message_id"))) is not None:
+        try:
+            return await asyncio.wait_for(bot_client.reply_message(
+                bot_id=snapshot["bot_id"], sync_id=reply_to, body=payload["text"],
+                metadata={"agent_action": snapshot["dedup_key"]},
+            ), timeout=20)
+        except InvalidBotXStatusCodeError as exc:
+            if (exc.response.status_code != 404
+                    or not exc.response.request.url.path.endswith("/api/v4/botx/events/reply_event")):
+                raise
+            logger.info("Agent action %s: BotX reply_event returned HTTP 404; sending to chat %s",
+                        snapshot["id"], snapshot["chat_id"])
+    return await asyncio.wait_for(bot_client.send_message(
+        bot_id=snapshot["bot_id"], chat_id=snapshot["chat_id"], body=payload["text"],
+    ), timeout=20)
+
+
+async def _task_client(session_factory, task_id: str, endpoint: str | None = None) -> tuple[AgentTask, A2AClient]:
+    async with session_factory() as session:
+        task = await session.scalar(select(AgentTask).where(AgentTask.task_id == task_id))
+        target, system = None, None
+        if task and task.a2a_target is not None:
+            target = await session.get(ExternalA2AAgent, task.a2a_target["id"])
+            if target is not None:
+                system = await session.get(NotificationIntegration, target.integration_id)
+        elif task and task.external_system_id:
+            system = await session.get(NotificationIntegration, task.external_system_id)
+    if task is None:
+        raise TaskSubmissionRejected("task_missing", "Поручение больше не существует.", 404)
+    if task.a2a_target is not None:
+        if target is None or system is None or target.integration_id != task.external_system_id:
+            raise TaskSubmissionRejected("a2a_target_unavailable", "Маршрут выбранного агента A2A больше не доступен.", 404)
+        if task.a2a_target.get("shared_connection"):
+            if system.protocol != "a2a" or target.endpoint is not None:
+                raise TaskSubmissionRejected("a2a_target_unavailable", "Внешняя система агента A2A больше не доступна.", 404)
+            address, auth_type, secret = system.outbound_url, system.outbound_auth_type, system.outbound_token
+            source = system.a2a_source
+        else:
+            address, auth_type, secret = target.endpoint, "bearer", target.token
+            source = target.a2a_source
+        if not address:
+            raise TaskSubmissionRejected("a2a_target_unavailable", "Адрес приёма поручения A2A изменился.", 404)
+        connection = ExternalSystem(
+            target.integration_id, target.name, address, auth_type, secret,
+            verify_tls=system.verify_tls, source=source,
+        )
+    elif system and system.protocol != "rest" and system.outbound_url:
+        connection = ExternalSystem.from_record(system)
+    else:
+        raise TaskSubmissionRejected("portal_not_configured", "Внешняя система A2A не настроена для этого поручения.", 404)
+    try:
+        allow_custom_path = task.a2a_target is not None or (system is not None and system.protocol == "a2a")
+        client = A2AClient(connection, allow_custom_path=allow_custom_path)
+        if task.a2a_target is not None:
+            selected_endpoint = task.a2a_target["endpoint"]
+            if selected_endpoint != connection.url and (
+                a2a_tasks_url(selected_endpoint, allow_custom_path=True) != client.url
+            ):
+                raise TaskSubmissionRejected("a2a_target_unavailable", "Адрес приёма поручения A2A изменился.", 404)
+    except ValueError as exc:
+        raise TaskSubmissionRejected("portal_not_configured", str(exc), 422) from exc
+    if endpoint is not None:
+        # Already submitted tasks poll the URL used for POST as long as it still matches the connection.
+        if endpoint not in (client.url, connection.url):
+            raise TaskSubmissionRejected("a2a_target_unavailable", "Адрес приёма поручения A2A изменился.", 404)
+        client.url = endpoint
+    return task, client
+
+
+async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
+    logger.info("A2A submission started pass_id=%s action_id=%s task_id=%r attempt=%s",
+                snapshot["pass_id"], snapshot["id"], snapshot["task_id"], snapshot["attempts"])
+    stage = "resolve_connection"
+    try:
+        task, client = await _task_client(session_factory, snapshot["task_id"])
+        recovered = False
+        if snapshot["payload"].get("recover_before_polling"):
+            stage = "recover_poll"
+            try:
+                await client.poll(task.task_id, task.conversation_id)
+                recovered = True
+            except TaskSubmissionRejected as exc:
+                if exc.status_code != 404:
+                    raise
+        if not recovered:
+            stage = "prepare_credentials"
+            credentials = await _run_credentials_for_task(session_factory, task, client)
+            body = task_payload(task, client.source, credentials=credentials)
+            stage = "submit"
+            try:
+                await client.submit(body)
+            except TaskSubmissionRejected as exc:
+                if exc.status_code != 403 or exc.code != "identity_not_linked" or task.initiator_mail:
+                    raise
+                logger.debug("A2A resolving initiator mail before retry task_id=%r action_id=%s",
+                             task.task_id, snapshot["id"])
+                mail = await resolve_identity_mail(session_factory, task)
+                if mail is None:
+                    raise
+                async with session_factory.begin() as session:
+                    stored = await session.get(AgentTask, task.id)
+                    if stored is not None:
+                        stored.initiator_mail = mail
+                body["user"]["mail"] = mail
+                if task.work_request_id is not None:
+                    stage = "prepare_credentials"
+                    body["credentials"] = await _run_credentials_for_task(session_factory, task, client)
+                    stage = "submit"
+                await client.submit(body)
+    except TaskSubmissionRejected as exc:
+        http_status = exc.status_code if stage in {"submit", "recover_poll"} else None
+        logger.warning("A2A submission rejected pass_id=%s action_id=%s task_id=%r stage=%s "
+                       "http_status=%s code=%r",
+                       snapshot["pass_id"], snapshot["id"], snapshot["task_id"], stage, http_status, exc.code)
+        logger.debug("A2A rejection detail task_id=%r detail=%r", snapshot["task_id"], exc.message, exc_info=True)
+        return await _reject_task(session_factory, snapshot, token, exc.code, exc.message)
+    except RunCredentialError as exc:
+        # Broken chat meta or connection cannot heal on a retry; the task fails terminally.
+        logger.warning("A2A submission rejected pass_id=%s action_id=%s task_id=%r stage=%s "
+                       "code='run_credential_invalid' error=%s",
+                       snapshot["pass_id"], snapshot["id"], snapshot["task_id"], stage, exc)
+        return await _reject_task(session_factory, snapshot, token, "run_credential_invalid", str(exc))
+    except Exception as exc:  # noqa: BLE001 - the failure must be recorded, not crash the loop
+        logger.debug("A2A submission failed action_id=%s task_id=%r error=%r",
+                     snapshot["id"], snapshot["task_id"], exc, exc_info=True)
+        error = f"{type(exc).__name__}: {exc}"[:2000]
+        if snapshot["attempts"] < settings.agent_task_max_attempts:
+            # Same interval growth as the portal's sender: 5 * 2**(attempts-1) seconds.
+            delay = min(5 * 2 ** (snapshot["attempts"] - 1), 3600)
+            await _reschedule_action(session_factory, snapshot, token, error, delay)
+            logger.warning("A2A submission retry scheduled task_id=%r stage=%s attempt=%s delay_s=%s error=%s",
+                           snapshot["task_id"], stage, snapshot["attempts"], delay, type(exc).__name__)
+            return True
+        logger.warning("A2A submission attempts exhausted task_id=%r stage=%s attempts=%s error=%s",
+                       snapshot["task_id"], stage, snapshot["attempts"], type(exc).__name__)
+        return await _reject_task(session_factory, snapshot, token, "delivery_failed",
+                                  "Исполнитель A2A не принял поручение после нескольких попыток.")
+    async with session_factory.begin() as session:
+        action = await _locked_action(session, snapshot, token)
+        if action is None:
+            return True
+        current = await session.get(AgentTask, task.id, with_for_update=True)
+        if current is not None and current.status == "pending":
+            current.status, current.delivered_at = "submitted", _now()
+            session.add(AgentAction(
+                pass_id=action.pass_id, conversation_id=current.conversation_id, kind="poll_task",
+                dedup_key=f"poll:{current.task_id}", task_id=current.task_id,
+                bot_id=current.bot_id, chat_id=current.chat_id, payload={"endpoint": client.url},
+                next_attempt_at=_now() + timedelta(seconds=settings.agent_task_poll_seconds),
+            ))
+        action.status, action.lock_token, action.locked_at = "completed", None, None
+        action.last_error, action.completed_at = None, _now()
+    logger.info("A2A submission recorded pass_id=%s action_id=%s task_id=%r task_status=%s recovered=%s",
+                snapshot["pass_id"], snapshot["id"], task.task_id, current.status if current else None, recovered)
+    return True
+
+
+async def _poll_task(session_factory, snapshot: dict, token: UUID) -> bool:
+    async with session_factory() as session:
+        status = await session.scalar(select(AgentTask.status).where(AgentTask.task_id == snapshot["task_id"]))
+    if status != "submitted":  # A legacy callback may have already resolved this task.
+        return await _finish_action(session_factory, snapshot, token, "completed", None)
+    try:
+        task, client = await _task_client(session_factory, snapshot["task_id"], snapshot["payload"].get("endpoint"))
+        result = await client.poll(task.task_id, task.conversation_id)
+    except TaskSubmissionRejected as exc:
+        logger.debug("A2A poll rejected action_id=%s task_id=%r status=%s code=%r detail=%r",
+                     snapshot["id"], snapshot["task_id"], exc.status_code, exc.code, exc.message, exc_info=True)
+        return await _reject_task(session_factory, snapshot, token, exc.code, exc.message)
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.debug("A2A poll failed action_id=%s task_id=%r error=%r",
+                     snapshot["id"], snapshot["task_id"], exc, exc_info=True)
+        if snapshot["attempts"] < settings.agent_task_max_attempts:
+            delay = min(5 * 2 ** (snapshot["attempts"] - 1), 3600)
+            return await _reschedule_action(session_factory, snapshot, token, f"{type(exc).__name__}: {exc}"[:2000], delay)
+        return await _reject_task(session_factory, snapshot, token, "a2a_poll_failed",
+                                  "Не удалось получить результат поручения A2A после нескольких попыток.")
+    async with session_factory.begin() as session:
+        action = await _locked_action(session, snapshot, token)
+        if action is None:
+            return True
+        current = await session.get(AgentTask, task.id, with_for_update=True)
+        action.lock_token, action.locked_at, action.last_error = None, None, None
+        if current is not None and current.status == "submitted":
+            if result is None:
+                action.status, action.attempts = "pending", 0
+                action.next_attempt_at = _now() + timedelta(seconds=settings.agent_task_poll_seconds)
+                return True
+            await accept_result(session, task.external_system_id, result)
+        action.status, action.completed_at = "completed", _now()
+    return True
+
+
+async def _reject_task(session_factory, snapshot: dict, token: UUID,
+                       code: str, message: str) -> bool:
+    """Record a terminal transport failure and wake the agent with the error."""
+    outcome = {"error": {"code": code, "message": message}}
+    async with session_factory.begin() as session:
+        action = await _locked_action(session, snapshot, token)
+        if action is None:
+            return True
+        current = await session.scalar(select(AgentTask).where(AgentTask.task_id == action.task_id).with_for_update())
+        is_poll = action.kind == "poll_task"
+        expected = "submitted" if is_poll else "pending"
+        if current is not None and current.status == expected:
+            current.status = "poll_failed" if is_poll else "delivery_failed"
+            current.result, current.finished_at = outcome, _now()
+            phase = "poll" if is_poll else "delivery"
+            source_key = f"result:{current.task_id}:{phase}:{current.id}"
+            if await session.scalar(select(AgentEvent.id).where(AgentEvent.source_key == source_key)) is None:
+                session.add(AgentEvent(
+                    conversation_id=current.conversation_id, source_key=source_key, kind="result",
+                    not_before=_now(),
+                    payload={"task_id": current.task_id, "status": "failed",
+                             "initiator_huid": current.initiator_huid, **outcome},
+                ))
+        action.status, action.lock_token, action.locked_at = "failed", None, None
+        action.last_error, action.completed_at = f"{code}: {message}"[:2000], _now()
+    return True
+
+
+async def _reschedule_action(session_factory, snapshot: dict, token: UUID, error: str, delay: float) -> bool:
+    async with session_factory.begin() as session:
+        action = await _locked_action(session, snapshot, token)
+        if action is None:
+            return True
+        action.status, action.lock_token, action.locked_at = "pending", None, None
+        action.next_attempt_at, action.last_error = _now() + timedelta(seconds=delay), error
+    return True
+
+
+async def _finish_action(session_factory, snapshot: dict, token: UUID, status: str,
+                         error: str | None, delivered: UUID | None = None) -> bool:
+    async with session_factory.begin() as session:
+        action = await _locked_action(session, snapshot, token)
+        if action is None:
+            return True
+        action.status, action.lock_token, action.locked_at = status, None, None
+        action.last_error, action.completed_at = error, _now()
+        if delivered is not None:
+            action.delivered_message_id = delivered
+            if action.message_ref:
+                outgoing = await session.get(AgentMessage, action.message_ref)
+                if outgoing is not None:
+                    outgoing.message_id = delivered
+    if status == "completed":
+        logger.info("Agent action %s delivered (%s)", snapshot["id"], snapshot["kind"])
+    else:
+        logger.warning("Agent action %s ended as %s: %s", snapshot["id"], status, error)
+    return True
+
+
+async def retry_action(session, action_id: int) -> AgentAction:
+    """Re-queue a failed or uncertain action for another delivery with the same durable key.
+
+    Task submission is idempotent by task_id. A retried BotX send may duplicate the
+    message; the operator reconciles uncertain sends before retrying them.
+    """
+    action = await session.get(AgentAction, action_id, with_for_update=True)
+    if action is None:
+        raise HTTPException(404, "Действие не найдено.")
+    if action.status not in {"failed", "uncertain"}:
+        raise HTTPException(409, "Повторить можно только неудачное или неподтверждённое действие.")
+    if action.task_id:
+        task = await session.scalar(select(AgentTask).where(AgentTask.task_id == action.task_id).with_for_update())
+        if task is not None and task.status == "delivery_failed":
+            task.status, task.result, task.finished_at = "pending", None, None
+        if action.kind == "poll_task":
+            action.attempts = 0
+            if task is not None and task.status == "poll_failed":
+                task.status, task.result, task.finished_at = "submitted", None, None
+    action.status, action.lock_token, action.locked_at = "pending", None, None
+    action.next_attempt_at = _now()
+    return action
+
+
+async def agent_journal(
+    session, agent_id: int, before_id: int | None = None, limit: int = 50, *,
+    reference: str | None = None, status: str | None = None, kind: str | None = None,
+    since: datetime | None = None, until: datetime | None = None,
+) -> dict:
+    """Events with their pass, actions and task: wake reason, dialog, revision, delivery outcome."""
+    query = (
+        select(AgentEvent, AgentConversation.chat_id)
+        .join(AgentConversation, AgentConversation.conversation_id == AgentEvent.conversation_id)
+        .where(AgentConversation.agent_id == agent_id)
+    )
+    if before_id is not None:
+        query = query.where(AgentEvent.id < before_id)
+    if status:
+        query = query.where(AgentEvent.status == status)
+    if kind:
+        query = query.where(AgentEvent.kind == kind)
+    if since:
+        query = query.where(AgentEvent.created_at >= since)
+    if until:
+        query = query.where(AgentEvent.created_at < until)
+    if reference:
+        task_pass = select(AgentAction.pass_id).where(AgentAction.task_id == reference)
+        matches = [
+            AgentEvent.conversation_id == reference,
+            AgentEvent.payload["task_id"].as_string() == reference,
+            AgentEvent.id.in_(select(AgentPass.event_id).where(AgentPass.id.in_(task_pass))),
+        ]
+        if reference.isascii() and reference.isdecimal() and len(reference) <= 10 and int(reference) <= 2_147_483_647:
+            matches.append(AgentEvent.id == int(reference))
+        try:
+            matches.append(AgentConversation.chat_id == UUID(reference))
+        except ValueError:
+            pass
+        query = query.where(or_(*matches))
+    rows = (await session.execute(query.order_by(AgentEvent.id.desc()).limit(limit + 1))).all()
+    page = rows[:limit]
+    event_ids = [event.id for event, _ in page]
+    passes = {}
+    actions: dict[int, list[AgentAction]] = {}
+    tasks: dict[str, AgentTask] = {}
+    if event_ids:
+        passes = {p.event_id: p for p in (await session.scalars(
+            select(AgentPass).where(AgentPass.event_id.in_(event_ids))
+        )).all()}
+        if passes:
+            for action in (await session.scalars(
+                select(AgentAction).where(AgentAction.pass_id.in_([p.id for p in passes.values()]))
+                .order_by(AgentAction.id)
+            )).all():
+                actions.setdefault(action.pass_id, []).append(action)
+        task_ids = {action.task_id for items in actions.values() for action in items if action.task_id}
+        task_ids |= {event.payload.get("task_id") for event, _ in page if event.kind == "result"}
+        if task_ids:
+            tasks = {task.task_id: task for task in (await session.scalars(
+                select(AgentTask).where(AgentTask.task_id.in_(task_ids))
+            )).all()}
+    entries = []
+    for event, chat_id in page:
+        pass_ = passes.get(event.id)
+        pass_actions = actions.get(pass_.id, []) if pass_ else []
+        task = tasks.get(event.payload.get("task_id")) if event.kind == "result" else None
+        if task is None:
+            task = next((tasks[a.task_id] for a in pass_actions if a.task_id and a.task_id in tasks), None)
+        entries.append({
+            "event": {
+                "id": event.id, "kind": event.kind, "status": event.status, "attempts": event.attempts,
+                "created_at": event.created_at, "not_before": event.not_before, "processed_at": event.processed_at,
+                "error": event.error, "conversation_id": event.conversation_id, "chat_id": str(chat_id),
+                **({"text": event.payload.get("text"), "sender_id": event.payload.get("sender_id"),
+                    "sender_name": event.payload.get("sender_name")} if event.kind == "message" else {}),
+                **({"result_status": event.payload.get("status"), "task_id": event.payload.get("task_id"),
+                    "error_detail": event.payload.get("error")} if event.kind == "result" else {}),
+            },
+            "pass": None if pass_ is None else {
+                "id": pass_.id, "status": pass_.status, "prompt_revision": pass_.prompt_revision,
+                "attempts": pass_.attempts, "model": pass_.model, "decision": pass_.decision,
+                "error": pass_.error, "started_at": pass_.started_at, "finished_at": pass_.finished_at,
+            },
+            "actions": [{
+                "id": action.id, "kind": action.kind, "status": action.status, "attempts": action.attempts,
+                "last_error": action.last_error, "task_id": action.task_id,
+                "delivered_message_id": action.delivered_message_id, "text": action.payload.get("text"),
+                "completed_at": action.completed_at,
+            } for action in pass_actions],
+            "task": None if task is None else {
+                "task_id": task.task_id, "status": task.status, "text": task.text,
+                "initiator_huid": task.initiator_huid, "result": task.result, "created_at": task.created_at,
+                "a2a_target": target_label(task.a2a_target),
+                "integration_id": task.external_system_id,
+                "bot_id": task.bot_id,
+                "delivered_at": task.delivered_at,
+                "finished_at": task.finished_at,
+            },
+        })
+    return {"entries": entries, "next_before_id": page[-1][0].id if len(rows) > limit else None}

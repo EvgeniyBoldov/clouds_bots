@@ -138,7 +138,7 @@ def test_ingress_keeps_the_sender_name_and_zone(monkeypatch):
         assert stored.sender_name == name
         seen = []
 
-        async def capture(_record, request):
+        async def capture(_record, request, *, session=None):
             seen.append(request.metadata)
             return ""
 

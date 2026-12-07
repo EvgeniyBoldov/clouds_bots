@@ -11,10 +11,11 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+import httpx
 from sqlalchemy import or_, select, update
 
 from .. import db
-from ..backend import assignments, botx_client
+from ..backend import assignments, botx_client, metrics
 from ..backend.chats import personal_chat_for_user, record_chat
 from ..backend.config import settings
 from ..backend.models import Bot, BotTestChat, Chat, InternalBot, Job, WorkRequest
@@ -35,6 +36,7 @@ class JobExecution:
     payload: dict
     attempts: int
     output: str = ""
+    notification_confirmed: bool = False
     delivered_message_id: uuid.UUID | None = None
     created_chat_id: uuid.UUID | None = None
     created_members: list[dict] | None = None
@@ -146,9 +148,42 @@ def _botx_unavailable(exc: Exception) -> bool:
     return isinstance(exc, botx_client.BotXHTTPError) and exc.status_code >= 500
 
 
+def _transport_phase(exc: BaseException) -> str | None:
+    """Classify a transport failure by whether the request may have reached the peer.
+
+    ``connect`` means the connection was never established, so repeating is safe.
+    ``unconfirmed`` means the request may have been accepted but the answer was
+    lost (read/write timeout, reset after send); a retry would duplicate it.
+    """
+    cause: BaseException | None = exc
+    while cause is not None:
+        if isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+            return "connect"
+        if isinstance(
+            cause,
+            (
+                httpx.ReadTimeout,
+                httpx.WriteTimeout,
+                httpx.ReadError,
+                httpx.WriteError,
+                httpx.RemoteProtocolError,
+            ),
+        ):
+            return "unconfirmed"
+        cause = cause.__cause__
+    if isinstance(exc, TimeoutError):
+        # ``asyncio.wait_for`` around a send cannot tell us whether BotX accepted it.
+        return "unconfirmed"
+    return None
+
+
 def _classify_failure(
     exc: Exception, attempts: int, user_huid: str | None
 ) -> JobOutcome:
+    phase = _transport_phase(exc)
+    if phase == "unconfirmed":
+        # The message may already be in the chat; retrying would duplicate it.
+        return JobOutcome("uncertain", "timeout" if isinstance(exc, TimeoutError) else "send_failed")
     if _botx_unavailable(exc):
         # Доступность BotX: повторяем с нарастающей паузой, пока CTS
         # не ответит; задание не теряется.
@@ -242,22 +277,10 @@ _HANDLERS: dict[str | None, JobHandler] = {
 }
 
 
-async def _ensure_clean(session) -> None:
-    """Discard a read-only auto-begun transaction before opening a write one.
-
-    Handlers pass the worker session to ``dispatch``, whose reads auto-begin a
-    transaction. ``session.begin()`` would then raise "A transaction is already
-    begun"; the pending transaction is read-only, so rolling it back is safe.
-    """
-    if session.in_transaction():
-        await session.rollback()
-
-
 async def _deliver(execution: JobExecution, session, bot_client) -> None:
     if not execution.output:
         return
     if execution.kind == "notification":
-        await _ensure_clean(session)
         async with session.begin():
             bot_record = await session.get(Bot, execution.bot_id)
             if (
@@ -282,6 +305,7 @@ async def _deliver(execution: JobExecution, session, bot_client) -> None:
             ),
             timeout=30,
         )
+        execution.notification_confirmed = True
     else:
         execution.reply_to_log = execution.output
         execution.reply_id = await asyncio.wait_for(
@@ -294,10 +318,29 @@ async def _deliver(execution: JobExecution, session, bot_client) -> None:
         )
 
 
+async def _mark_delivered(session_factory, execution: JobExecution) -> None:
+    """Persist the send receipt before the final status write.
+
+    If the process dies between delivery and ``_persist``, recovery uses this
+    marker to record ``uncertain`` instead of sending the message a second time.
+    """
+    message_id = execution.delivered_message_id or execution.reply_id
+    if message_id is None and not execution.notification_confirmed:
+        return
+    async with session_factory.begin() as session:
+        record = await session.get(Job, execution.job_id)
+        if record is None or record.status != "processing":
+            return
+        record.payload = {
+            **record.payload,
+            "delivered_at": datetime.now(UTC).isoformat(),
+            **({"delivered_message_id": str(message_id)} if message_id is not None else {}),
+        }
+
+
 async def _persist(
     session, execution: JobExecution, outcome: JobOutcome
 ) -> None:
-    await _ensure_clean(session)
     async with session.begin():
         record = await session.get(Job, execution.job_id)
         if not record:
@@ -379,7 +422,7 @@ async def _persist(
             }
         elif (
             execution.payload.get("retain_content") is False
-            and outcome.status in {"completed", "failed"}
+            and outcome.status in {"completed", "failed", "uncertain"}
         ):
             record.payload = {
                 key: value
@@ -414,49 +457,90 @@ async def _persist(
             }
 
 
+async def _claim(session_factory) -> JobExecution | None:
+    """Claim one due job in its own short transaction.
+
+    Committing before the handler runs means a slow or failed handler never holds
+    the row lock, and the reaper can recover a crash without the worker's own
+    transaction getting in the way.
+    """
+    async with session_factory() as session, session.begin():
+        job = await session.scalar(select(Job).where(
+            Job.status == "pending",
+            or_(Job.retry_at.is_(None), Job.retry_at <= datetime.now(UTC)),
+        ).order_by(Job.id).with_for_update(skip_locked=True).limit(1))
+        if job is None:
+            return None
+        job.status = "processing"
+        job.attempts += 1
+        return JobExecution(
+            job_id=job.id,
+            bot_id=job.bot_id,
+            chat_id=job.chat_id,
+            payload=job.payload,
+            attempts=job.attempts,
+        )
+
+
 async def process_jobs(bot_client, session_factory=None):
     session_factory = session_factory or db.Session
     while True:
-        async with session_factory() as session:
-            async with session.begin():
-                job = await session.scalar(select(Job).where(
-                    Job.status == "pending",
-                    or_(Job.retry_at.is_(None), Job.retry_at <= datetime.now(UTC)),
-                ).order_by(Job.id).with_for_update(skip_locked=True).limit(1))
-                if job:
-                    job.status = "processing"
-                    job.attempts += 1
-                    execution = JobExecution(
-                        job_id=job.id,
-                        bot_id=job.bot_id,
-                        chat_id=job.chat_id,
-                        payload=job.payload,
-                        attempts=job.attempts,
-                    )
-            if job is None:
-                await asyncio.sleep(settings.worker_poll_seconds)
-                continue
+        metrics.heartbeat("jobs")
+        execution = await _claim(session_factory)
+        if execution is None:
+            await asyncio.sleep(settings.worker_poll_seconds)
+            continue
 
-            try:
+        # Each phase owns a session: handlers only read, delivery commits its own
+        # side effects, and the job outcome is persisted in a fresh transaction.
+        try:
+            async with session_factory() as session:
                 handler = _HANDLERS.get(execution.kind)
                 if handler is None:
                     await _run_plain_text(execution, session, bot_client, session_factory)
                 else:
                     await handler(execution, session, bot_client, session_factory)
+            async with session_factory() as session:
                 await _deliver(execution, session, bot_client)
-            except Exception as exc:  # noqa: BLE001 - any failure must be recorded, not crash the loop
-                outcome = _classify_failure(exc, execution.attempts, execution.user_huid)
+        except Exception as exc:  # noqa: BLE001 - any failure must be recorded, not crash the loop
+            outcome = _classify_failure(exc, execution.attempts, execution.user_huid)
+            logger.warning(
+                "Job %s delivery failed (attempt %d): %r",
+                execution.job_id, execution.attempts, exc,
+            )
+        else:
+            try:
+                await _mark_delivered(session_factory, execution)
+            except Exception:
                 logger.warning(
-                    "Job %s delivery failed (attempt %d): %r",
-                    execution.job_id, execution.attempts, exc,
+                    "Job %s was delivered but its receipt marker could not be stored",
+                    execution.job_id,
+                    exc_info=True,
                 )
-            else:
-                outcome = JobOutcome("completed")
-                logger.info("Job %s delivered to chat %s", execution.job_id, execution.chat_id)
+            outcome = JobOutcome("completed")
+            logger.info("Job %s delivered to chat %s", execution.job_id, execution.chat_id)
 
-            if outcome.status == "failed":
-                logger.error(
-                    "Job %s failed permanently after %d attempts",
-                    execution.job_id, execution.attempts,
+        if outcome.status == "failed":
+            logger.error(
+                "Job %s failed permanently after %d attempts",
+                execution.job_id, execution.attempts,
+            )
+        for attempt in range(1, 4):
+            try:
+                async with session_factory() as session:
+                    await _persist(session, execution, outcome)
+                break
+            except Exception:
+                if attempt == 3:
+                    logger.critical(
+                        "Job %s: status %r could not be persisted after %d attempts",
+                        execution.job_id, outcome.status, attempt,
+                        exc_info=True,
+                    )
+                    raise
+                logger.warning(
+                    "Job %s: persisting status %r failed (attempt %d); retrying",
+                    execution.job_id, outcome.status, attempt,
+                    exc_info=True,
                 )
-            await _persist(session, execution, outcome)
+                await asyncio.sleep(settings.worker_poll_seconds * attempt)
