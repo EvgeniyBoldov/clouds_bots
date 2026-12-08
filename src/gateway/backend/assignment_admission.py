@@ -36,9 +36,8 @@ async def _resolve_sender_mail(request: HandlerRequest) -> str | None:
         bot = await session.get(Bot, UUID(request.bot_id))
     if bot is None or not bot.cts_url or not bot.secret_key:
         return None
-    # This lookup supplies identity evidence. Require a verified CTS connection.
     async with BotXClient(
-        bot_id=bot.id, cts_url=bot.cts_url, secret_key=bot.secret_key, verify=True,
+        bot_id=bot.id, cts_url=bot.cts_url, secret_key=bot.secret_key,
     ) as client:
         record = await client.find_user_by_ad(login, domain)
     if not record or _uuid(record.get("user_huid")) != UUID(request.user_id):

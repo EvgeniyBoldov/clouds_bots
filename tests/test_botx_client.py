@@ -43,8 +43,6 @@ async def test_botx_tls_bypass_applies_to_default_and_sdk_clients(monkeypatch):
 
 
 async def test_explicit_verified_botx_client_ignores_the_global_bypass(monkeypatch):
-    # Identity lookups pass verify=True because they supply evidence; a global
-    # CTS bypass must not silently downgrade that connection.
     monkeypatch.setenv("GATEWAY_BOTX_VERIFY_TLS", "false")
     settings = Settings(_env_file=None)
     monkeypatch.setattr(botx_client, "settings", settings)

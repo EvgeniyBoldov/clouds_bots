@@ -1243,7 +1243,7 @@ async def test_task_submission_resolves_initiator_mail_when_identity_is_not_link
         {"clouds": world.user_a, "ad_login": "alice", "ad_domain": "corp", "mail": "alice@corp.test"},
     ]
     assert cts.lookups == [("alice", "corp")]
-    assert created == [{"bot_id": world.bot_id, "cts_url": "https://cts.test", "secret_key": "cts-secret", "verify": True}]
+    assert created == [{"bot_id": world.bot_id, "cts_url": "https://cts.test", "secret_key": "cts-secret"}]
     async with world.sessions() as session:
         stored = await session.get(AgentTask, task.id)
         assert stored.status == "submitted" and stored.initiator_mail == "alice@corp.test"

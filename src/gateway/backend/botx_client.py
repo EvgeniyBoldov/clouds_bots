@@ -6,8 +6,8 @@ behaviour of the proven standalone reference client:
 * HS256 token minted per request: ``iss`` = bot id, ``aud`` = CTS host,
   ``iat``/``nbf`` = now, ``exp`` = now + 60, ``jti`` and ``version`` = 2;
 * ``Content-Type``/``Accept: application/json`` headers;
-* TLS verification controlled by ``GATEWAY_BOTX_VERIFY_TLS`` (off by default for
-  CTS servers with internal CAs) and a 30 second timeout;
+* TLS verification controlled by ``GATEWAY_BOTX_VERIFY_TLS`` (enabled by default)
+  and a 30 second timeout;
 * CTS base URL always keeps a trailing slash.
 
 Every request, response and failure is logged through the ``gateway.backend.botx_client``
