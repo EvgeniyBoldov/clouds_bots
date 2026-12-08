@@ -32,7 +32,7 @@ def request(text: str, command_name: str | None = None) -> HandlerRequest:
 def test_echo_template_catalog_and_commands():
     entry = get_template("echo")
     assert entry is not None
-    assert {item.name for item in entry.bot_class.command_catalog()} == {"/help", "/ping"}
+    assert {item.name for item in entry.bot_class.command_catalog()} == {"/clear", "/help", "/ping"}
     # "agent" is no longer a template: bots get a command backend plus an agent brain.
     assert {item["id"] for item in template_catalog()} == {"echo", "example", "kopatych", "change-management"}
     assert get_template("kopatych").bot_class is KopatychBot
@@ -58,7 +58,11 @@ def test_command_inheritance_and_override_by_command_name():
             return "child"
 
     entries = {item.name: item.description for item in ChildBot.command_catalog()}
-    assert entries == {"/parent": "Inherited command", "/shared": "Child override"}
+    assert entries == {
+        "/clear": "Очистить историю этого чата на платформе",
+        "/parent": "Inherited command",
+        "/shared": "Child override",
+    }
     assert asyncio.run(ChildBot().dispatch(request("/shared", "/shared"))).text == "child"
     assert asyncio.run(ChildBot().dispatch(request("/parent", "/parent"))).text == "parent-only"
 
@@ -90,6 +94,7 @@ def test_registered_template_is_explicit_and_catalog_visible():
             "name": "Unit Test",
             "description": "test",
             "commands": [
+                {"name": "/clear", "description": "Очистить историю этого чата на платформе"},
                 {"name": "/run", "description": "Run test"},
                 {"name": "/summary", "description": "Составить сводку группового чата"},
             ],

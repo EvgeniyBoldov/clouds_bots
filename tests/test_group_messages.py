@@ -84,21 +84,40 @@ def test_group_history_and_routing(monkeypatch):
                 jobs = (await session.scalars(select(Job).order_by(Job.id))).all()
                 assert [job.payload["command"] for job in jobs] == [None, "/ping"]
                 assert all(job.payload["chat_settings"] == {"general": "visible"} for job in jobs)
+                denied = await dispatch.dispatch_queued_message(
+                    internal, bot_id, chat_id,
+                    {**jobs[1].payload, "command": "/clear", "text": "/clear"},
+                    session=session,
+                )
+                assert denied == "У вас нет права очищать историю этого чата."
             async with sessions.begin() as session:
                 session.add(UserGrant(internal_bot_id=internal.id, user_id=str(huid), permission="use"))
             await send("hello", mention=True)
             await send("answer", reply_to=str(reply_to))
+            await send("/CLEAR", mention=False)
+            await send("after clear", mention=False)
 
         async with sessions() as session:
             jobs = (await session.scalars(select(Job).order_by(Job.id))).all()
             assert [(job.payload["is_mentioned"], job.payload["is_reply_to_bot"]) for job in jobs] == [
                 (False, False), (False, False), (True, False), (False, True),
+                (False, False), (False, False),
             ]
             assert jobs[3].payload["reply"]["message_id"] == str(reply_to)
             responses = [await dispatch.dispatch_queued_message(internal, bot_id, chat_id, job.payload, session=session)
                          for job in jobs]
             assert responses[:2] == ["", "pong"]
-            assert all(response.startswith("Я принимаю только команды.") for response in responses[2:])
+            assert all(response.startswith("Я принимаю только команды.") for response in responses[2:4])
+            assert responses[4] == "История чата на платформе очищена."
+            assert responses[5] == ""
+
+        await incoming_message(received[0], None)
+        assert await dispatch.dispatch_queued_message(
+            internal, bot_id, chat_id, jobs[4].payload,
+        ) == responses[4]
+        async with sessions() as session:
+            assert (await session.scalars(select(Message.body))).all() == ["after clear"]
+            assert await session.scalar(select(Chat.id)) is not None
         await engine.dispose()
     asyncio.run(exercise())
 

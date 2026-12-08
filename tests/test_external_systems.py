@@ -292,6 +292,7 @@ async def test_inherited_rest_command_resolves_its_slug_on_every_dispatch(gatewa
     catalog = (await client.get("/api/v1/admin/bot-templates")).raise_for_status().json()
     template = next(item for item in catalog if item["id"] == "test-status-api")
     assert template["commands"] == [
+        {"name": "/clear", "description": "Очистить историю этого чата на платформе"},
         {"name": "/status", "description": "Check status", "external_system": "status-api", "protocol": "rest"},
         {"name": "/summary", "description": "Составить сводку группового чата"},
     ]

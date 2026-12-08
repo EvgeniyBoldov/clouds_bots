@@ -125,6 +125,12 @@ class BaseBot:
 
         return await close(request, self.can_manage_work)
 
+    @command("/clear", "Очистить историю этого чата на платформе")
+    async def clear(self, request: HandlerRequest) -> str:
+        from gateway.services.messages import clear_chat_history
+
+        return await clear_chat_history(request)
+
     @classmethod
     def _commands(cls) -> dict[str, _Command]:
         resolved: dict[str, _Command] = {}

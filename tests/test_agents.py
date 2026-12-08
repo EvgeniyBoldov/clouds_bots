@@ -51,6 +51,7 @@ from gateway.backend.models import (
     ExternalA2AAgent,
     InternalBot,
     Job,
+    Message,
     NotificationIntegration,
     NotificationRoute,
     NotificationToken,
@@ -417,6 +418,42 @@ async def delegate(world, text="задача", **kwargs) -> tuple[ScriptedLLM, A
     async with world.sessions() as session:
         task = await one(session, AgentTask)
     return llm, task
+
+
+async def test_clear_in_admin_test_chat_removes_chat_and_agent_transcripts(world):
+    root = f"/api/v1/admin/internal-bots/{world.internal.id}/test-chats"
+    async with admin_client() as admin:
+        created = await admin.post(root)
+        assert created.status_code == 201, created.text
+        chat_id = UUID(created.json()["chat_id"])
+        url = f"{root}/{chat_id}"
+
+        async def send(text):
+            response = await admin.post(f"{url}/messages", json={"text": text})
+            assert response.status_code == 202, response.text
+            execution = await jobs._claim(world.sessions)
+            async with world.sessions() as session:
+                await jobs._run_test_message(execution, session, world.botx, world.sessions)
+            async with world.sessions() as session:
+                await jobs._persist(session, execution, jobs.JobOutcome("completed"))
+
+        await send("старый вопрос")
+        await message(world, world.chat_b, "другой чат")
+        await process(world, ScriptedLLM({"message": "старый ответ"}), world.botx)
+        assert [item["text"] for item in (await admin.get(url)).json()["messages"]] == [
+            "старый вопрос", "старый ответ",
+        ]
+
+        await send("/clear")
+        result = (await admin.get(url)).json()
+        assert [item["text"] for item in result["messages"]] == [
+            "История чата на платформе очищена.",
+        ]
+        assert result["pending"] is False
+
+        async with world.sessions() as session:
+            assert [row.body for row in await fetch(session, AgentMessage)] == ["другой чат"]
+            assert len(await fetch(session, Message, Message.chat_id == chat_id)) == 1
 
 
 # --------------------------------------------------------------------------------------

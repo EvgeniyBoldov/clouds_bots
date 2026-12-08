@@ -1,25 +1,90 @@
-"""Notification queueing and the authorization rules around it."""
+"""Chat history and notification operations."""
 import logging
 import uuid
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import delete, or_, select
 
 from .. import db
+from ..backend.agent_events import conversation_key
 from ..backend.botx_client import BotXClientError
 from ..backend.chats import personal_chat_for_user
+from ..backend.integrations import HandlerRequest
 from ..backend.models import (
+    AgentConversation,
+    AgentMessage,
     Bot,
+    BotTestChat,
     Chat,
+    InboundEvent,
     Job,
     KopatychRun,
+    Message,
     NotificationRoute,
     NotificationToken,
+    UserGrant,
 )
 from ..schemas import SendMessageRequest
 from .identity import botx_user_huid, resolve_botx_user_by_email
 
 logger = logging.getLogger("gateway")
+
+
+async def clear_chat_history(request: HandlerRequest) -> str:
+    bot_id, chat_id = uuid.UUID(request.bot_id), uuid.UUID(request.chat_id)
+    confirmation = "История чата на платформе очищена."
+    async with db.Session.begin() as session:
+        if request.chat_type == "group":
+            if request.internal_bot_id is None:
+                return "У вас нет права очищать историю этого чата."
+            grant = await session.scalar(select(UserGrant.id).where(
+                UserGrant.internal_bot_id == uuid.UUID(request.internal_bot_id),
+                UserGrant.user_id == request.user_id,
+                UserGrant.permission == "use",
+            ).limit(1))
+            if grant is None:
+                return "У вас нет права очищать историю этого чата."
+
+        test_chat = request.metadata.get("test_chat", False)
+        inbound = None
+        if test_chat:
+            chat = await session.get(BotTestChat, chat_id, with_for_update=True)
+            if chat is None or chat.internal_bot_id != bot_id:
+                return confirmation
+        else:
+            inbound = await session.scalar(select(InboundEvent).where(
+                InboundEvent.bot_id == bot_id, InboundEvent.chat_id == chat_id,
+                InboundEvent.message_id == request.message_id,
+            ).with_for_update())
+            if inbound is not None and inbound.payload.get("history_cleared"):
+                return confirmation
+
+        scope = (Message.bot_id == bot_id, Message.chat_id == chat_id)
+        command_id = await session.scalar(select(Message.id).where(
+            *scope, Message.message_id == request.message_id, Message.direction == "incoming",
+        ))
+        if command_id is not None:
+            # The command is the cutoff for incoming messages. A previous reply can
+            # have been saved after the command was accepted and before it was run.
+            cutoff = or_(Message.id <= command_id, Message.direction == "outgoing")
+        elif inbound is not None:
+            # In a chat with history disabled only the callback receipt is stored.
+            cutoff = Message.created_at <= inbound.created_at
+        else:
+            # The test chat command itself is removed on the first execution.
+            return confirmation
+
+        await session.execute(delete(Message).where(*scope, cutoff))
+        conversation = await session.get(
+            AgentConversation, conversation_key(bot_id, chat_id), with_for_update=True,
+        )
+        if conversation is not None:
+            await session.execute(delete(AgentMessage).where(
+                AgentMessage.conversation_id == conversation.conversation_id,
+            ))
+        if inbound is not None:
+            inbound.payload = {**inbound.payload, "history_cleared": True}
+    return confirmation
 
 
 async def allows_notification(
