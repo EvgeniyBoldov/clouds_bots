@@ -13,8 +13,7 @@ from .base import BaseBot, command, register_template
 class EchoBot(BaseBot):
     @command("/help", "Показать команды этого шаблона")
     async def help(self, request: HandlerRequest) -> HandlerResult:
-        lines = [f"{item.name} — {item.description}" for item in self.command_catalog()]
-        return HandlerResult(text="Доступные команды:\n" + "\n".join(lines))
+        return HandlerResult(text="Доступные команды:\n" + self.command_help())
 
     @command("/ping", "Проверить доступность бота")
     async def ping(self, request: HandlerRequest) -> HandlerResult:

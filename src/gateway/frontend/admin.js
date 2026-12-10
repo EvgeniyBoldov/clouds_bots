@@ -1706,6 +1706,7 @@
         form.elements.outbound_auth_type.value = record?.outbound_auth_type || 'none';
         form.elements.a2a_source.value = record?.a2a_source || '';
         form.elements.a2a_confirmation_enabled.checked = Boolean(record?.a2a_confirmation_enabled);
+        form.elements.a2a_input_enabled.checked = Boolean(record?.a2a_input_enabled);
         form.elements.verify_tls.checked = record?.verify_tls ?? true;
         form.dataset.savedAuthType = record?.outbound_token_set ? record.outbound_auth_type : '';
         updateIntegrationConnectionFields(form);
@@ -1959,8 +1960,9 @@
     send_message: 'Ответ в BotX',
     submit_task: 'Поручение A2A',
     poll_task: 'Опрос результата A2A',
-    confirm_question: 'Вопрос о подтверждении в BotX',
-    confirm_response: 'Решение о подтверждении для Portal',
+    confirm_question: 'Вопрос A2A в BotX',
+    confirm_update: 'Обновление вопроса A2A в BotX',
+    confirm_response: 'Ответ на вопрос A2A для Portal',
   };
   const agentActionStatuses = {
     pending: 'В очереди', processing: 'Отправляется', completed: 'Доставлено',
@@ -2655,9 +2657,11 @@
     document.getElementById('integration-outbound-token-help').hidden = !showToken || !canKeepToken;
     form.elements.a2a_source.disabled = !isA2A;
     form.elements.a2a_confirmation_enabled.disabled = !isA2A;
+    form.elements.a2a_input_enabled.disabled = !isA2A;
     const advanced = document.getElementById('integration-a2a-source-field');
     advanced.hidden = !isA2A;
-    if (isA2A && (form.elements.a2a_source.value || form.elements.a2a_confirmation_enabled.checked)) advanced.open = true;
+    if (isA2A && (form.elements.a2a_source.value || form.elements.a2a_confirmation_enabled.checked
+        || form.elements.a2a_input_enabled.checked)) advanced.open = true;
     const impact = document.getElementById('integration-protocol-impact');
     const effects = integrationChangeImpact(integrationRecord, protocol);
     impact.hidden = !effects;
@@ -2810,6 +2814,7 @@
       verify_tls: form.elements.verify_tls.checked,
       a2a_source: fields.get('a2a_source')?.trim() || null,
       a2a_confirmation_enabled: protocol === 'a2a' && form.elements.a2a_confirmation_enabled.checked,
+      a2a_input_enabled: protocol === 'a2a' && form.elements.a2a_input_enabled.checked,
       ...(token ? { outbound_token: token } : {}),
       ...(effects ? { delete_a2a_agents: true } : {}),
       routes,

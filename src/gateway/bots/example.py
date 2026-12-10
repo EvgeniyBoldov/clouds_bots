@@ -2,6 +2,7 @@
 
 import httpx
 from fastapi import HTTPException
+from pybotx import Button
 
 from gateway.backend.connectors import RestConnector
 from gateway.backend.integrations import HandlerRequest, HandlerResult
@@ -21,8 +22,11 @@ class ExampleBot(BaseBot):
     supports_work = True
 
     @command("/help", "Показать команды шаблона")
-    async def help(self, request: HandlerRequest) -> str:
-        return "\n".join(f"{item.name} — {item.description}" for item in self.command_catalog())
+    async def help(self, request: HandlerRequest) -> HandlerResult:
+        return self.bubble_reply(
+            self.command_help(),
+            (Button(label="Поздороваться", command="/hello"), Button(label="Тип чата", command="/chat")),
+        )
 
     @command("/hello", "Поздороваться с пользователем")
     async def hello(self, request: HandlerRequest) -> HandlerResult:

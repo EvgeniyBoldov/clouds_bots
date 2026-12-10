@@ -13,6 +13,8 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 from pybotx import CallbackNotReceivedError, InvalidBotXStatusCodeError
+from pybotx.auth import build_botx_jwt_v2
+from pybotx.models.message.incoming_message import BotAPIIncomingMessage
 from sqlalchemy import event, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -33,6 +35,7 @@ from gateway.backend import (
     http_clients,
     integrations,
 )
+from gateway.backend.bot import account_provider, incoming_message
 from gateway.backend.integrations import ExternalSystem, HandlerRequest
 from gateway.backend.llm_client import LLMErrorCode, LLMOutputError, LLMProviderError
 from gateway.backend.models import (
@@ -57,10 +60,12 @@ from gateway.backend.models import (
     NotificationIntegration,
     NotificationRoute,
     NotificationToken,
+    UserGrant,
     WorkRequest,
 )
 from gateway.bots.base import BaseBot
 from gateway.runtime import dispatch, jobs
+from gateway.services.bots import bot_account
 
 
 @compiles(JSONB, "sqlite")
@@ -109,13 +114,17 @@ class ScriptedLLM:
 class FakeBotX:
     def __init__(self):
         self.sent = []
+        self.edits = []
 
-    async def send_message(self, *, bot_id, chat_id, body):
+    async def send_message(self, *, bot_id, chat_id, body, bubbles=None):
         message_id = uuid4()
         self.sent.append(SimpleNamespace(
-            method="send", bot_id=bot_id, chat_id=chat_id, sync_id=None, body=body, message_id=message_id,
+            method="send", bot_id=bot_id, chat_id=chat_id, sync_id=None, body=body, message_id=message_id, bubbles=bubbles,
         ))
         return message_id
+
+    async def edit_message(self, *, bot_id, sync_id, body, bubbles):
+        self.edits.append(SimpleNamespace(bot_id=bot_id, sync_id=sync_id, body=body, bubbles=list(bubbles)))
 
     async def reply_message(self, *, bot_id, sync_id, body, metadata):
         message_id = uuid4()
@@ -157,6 +166,7 @@ class FakePortal:
         self.polls: list[str] = []
         self.poll_responses: list[httpx.Response] = []
         self.supports_confirmation = False
+        self.supports_input = False
         self.response_requests: list[dict] = []
         self.response_outcomes: list[httpx.Response | Exception] = []
         self.decisions: dict[str, dict] = {}
@@ -181,7 +191,12 @@ class FakePortal:
         if is_response:
             assert task_id in self.accepted and request.method == "POST"
             body = json.loads(request.content)
-            assert type(body["value"]) is bool
+            task = json.loads(self.accepted[task_id])
+            if type(body["value"]) is bool:
+                assert task.get("allow_confirmation") is True
+            else:
+                assert task.get("allow_input") is True
+                assert isinstance(body["value"], str) and 0 < len(body["value"].strip()) <= a2a.A2A_INPUT_MAX_CHARS
             self.response_requests.append({"task_id": task_id, **body})
             scripted = self.response_outcomes.pop(0) if self.response_outcomes else None
             if isinstance(scripted, httpx.Response):
@@ -215,6 +230,8 @@ class FakePortal:
         fields = {"task_id", "conversation_id", "source", "user", "data", "agent", "credentials"}
         if self.supports_confirmation:
             fields.add("allow_confirmation")
+        if self.supports_input:
+            fields.add("allow_input")
         if set(body) - fields:
             return 422, "validation_error", "extra fields are forbidden"
         for key in ("task_id", "conversation_id"):
@@ -862,6 +879,243 @@ async def poll_confirmation(world, task, pause_id, **kwargs):
     await deliver_all(world, world.botx)
 
 
+def waiting_input(task, pause_id):
+    return httpx.Response(200, json={
+        "task_id": task.task_id, "conversation_id": task.conversation_id, "status": "waiting_input",
+        "input": {"pause_id": str(pause_id), "question": "Какой путь использовать?", "expires_at": in_an_hour()},
+    })
+
+
+async def test_a2a_input_resumes_same_task_then_waits_for_separate_confirmation(world):
+    await enable_confirmations(world)
+    world.portal.supports_input = True
+    path = "/api/v1/admin/notification-integrations"
+    async with admin_client() as client:
+        before = (await client.get(path)).json()[0]
+        assert before["a2a_input_enabled"] is False
+        response = await client.put(f"{path}/{world.system_id}", json={
+            "name": "Почемучка", "description": "Планер", "a2a_input_enabled": True,
+        })
+        assert response.is_success, response.text
+        assert (await client.get(path)).json()[0]["a2a_input_enabled"] is True
+    async with world.sessions.begin() as session:
+        internal = await session.get(InternalBot, world.internal.id)
+        internal.template_id = world.internal.template_id = "example"
+
+    llm, task = await delegate(world)
+    await deliver_all(world, world.botx)
+    [submitted] = world.portal.requests
+    assert submitted["allow_confirmation"] is submitted["allow_input"] is True
+    pause_id = uuid4()
+    for _ in range(2):
+        world.portal.poll_responses.append(waiting_input(task, pause_id))
+        await make_actions_due(world)
+        await deliver_all(world, world.botx)
+    question = world.botx.sent[-1]
+    assert len(world.botx.sent) == 2 and question.bubbles is None
+    assert question.body.endswith("Ответьте текстом на это сообщение.")
+    assert "только автор" in await confirmation_reply(world, question.message_id, sender=world.user_b)
+    assert "Отправьте текст" in await confirmation_reply(world, question.message_id, value="   ")
+    assert "Сократите" in await confirmation_reply(world, question.message_id, value="а" * 4001)
+    await confirmation_reply(world, question.message_id, chat_id=world.chat_b)
+    async with world.sessions() as session:
+        assert not await fetch(session, AgentAction, AgentAction.kind == "confirm_response")
+
+    event_id = uuid4()
+    assert await confirmation_reply(world, question.message_id, event_id=event_id, value="  да  ") == ""
+    assert await confirmation_reply(world, question.message_id, value="другой ответ") == ""
+    async with world.sessions.begin() as session:
+        pause = await session.get(AgentConfirmation, (task.task_id, pause_id),
+                                  options=[undefer(AgentConfirmation.decision_text)])
+        assert pause.decision_event_id == event_id and pause.decision_text == "да" and pause.decision_value is None
+        system = await session.get(NotificationIntegration, world.system_id)
+        system.outbound_token = "rotated-token"
+
+    world.portal.response_outcomes = [httpx.ReadTimeout("lost HTTP 202"), httpx.Response(429)]
+    for _ in range(3):
+        world.portal.poll_responses.append(waiting_input(task, pause_id))
+        await make_actions_due(world)
+        await deliver_all(world, world.botx)
+    assert world.portal.response_requests == [{
+        "task_id": task.task_id, "event_id": str(event_id), "pause_id": str(pause_id), "value": "да",
+    }] * 3
+    assert len(world.portal.decisions) == 1
+    [edit] = world.botx.edits
+    assert edit.sync_id == question.message_id and edit.body.endswith("Ответ на уточнение отправлен.")
+    async with world.sessions() as session:
+        pause = await session.get(AgentConfirmation, (task.task_id, pause_id),
+                                  options=[undefer(AgentConfirmation.decision_text)])
+        assert pause.decision_text is None and pause.decision_finished_at is not None
+
+    boolean_pause_id = uuid4()
+    await poll_confirmation(world, task, boolean_pause_id)
+    new_question = world.botx.sent[-1]
+    assert new_question.message_id != question.message_id and new_question.bubbles is not None
+    assert "уточнение уже закрыто" in await confirmation_reply(world, question.message_id, value="путь")
+    assert len(world.portal.requests) == len(llm.calls) == 1
+
+
+@pytest.mark.parametrize("code", ["input_required", "input_expired"])
+async def test_a2a_input_terminal_reason_is_shown_without_resubmission(world, code):
+    if code == "input_expired":
+        world.portal.supports_input = True
+        async with world.sessions.begin() as session:
+            system = await session.get(NotificationIntegration, world.system_id)
+            system.a2a_input_enabled = True
+    llm, task = await delegate(world)
+    await deliver_all(world, world.botx)
+    assert "allow_confirmation" not in world.portal.requests[0]
+    if code == "input_expired":
+        assert world.portal.requests[0]["allow_input"] is True
+        pause_id = uuid4()
+        world.portal.poll_responses.append(waiting_input(task, pause_id))
+        await make_actions_due(world)
+        await deliver_all(world, world.botx)
+        question = world.botx.sent[-1]
+        async with world.sessions.begin() as session:
+            pause = await session.get(AgentConfirmation, (task.task_id, pause_id))
+            pause.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        assert "уточнение уже закрыто" in await confirmation_reply(world, question.message_id)
+    else:
+        assert "allow_input" not in world.portal.requests[0]
+    world.portal.poll_responses.append(httpx.Response(200, json={
+        "task_id": task.task_id, "conversation_id": task.conversation_id, "event_id": "input-terminal",
+        "status": "failed", "error": {"code": code, "message": "Input unavailable"},
+    }))
+    await make_actions_due(world)
+    await deliver_all(world, world.botx)
+    await process(world, llm, world.botx)
+    assert "уточнен" in world.botx.sent[-1].body.casefold()
+    assert not world.portal.response_requests
+    assert len(world.portal.requests) == len(llm.calls) == 1
+    if code == "input_expired":
+        [edit] = world.botx.edits
+        assert edit.sync_id == question.message_id
+        assert edit.body.endswith("Срок ответа на уточнение истёк.")
+
+
+async def test_example_native_menu_and_buttons_reach_botx(world, monkeypatch):
+    async with world.sessions.begin() as session:
+        account = await session.get(Bot, world.bot_id)
+        internal = await session.get(InternalBot, world.internal.id)
+        internal.template_id = "example"
+        internal.groups_enabled = True
+        session.add(UserGrant(internal_bot_id=internal.id, user_id=world.user_a, permission="use"))
+    monkeypatch.setattr(account_provider, "_accounts", {})
+    account_provider.upsert(bot_account(account))
+    proof = build_botx_jwt_v2(bot_id=account.id, bot_host="cts.test", secret_key=account.secret_key)
+    params = {"bot_id": str(account.id), "user_huid": world.user_a, "chat_type": "chat"}
+    async with admin_client() as client:
+        headers = {"Authorization": f"Bearer {proof}"}
+        response = await client.get("/status", params=params, headers=headers)
+        assert response.is_success, response.text
+        commands = {entry["body"]: entry["description"] for entry in response.json()["result"]["commands"]}
+        assert commands["/help"] == "Показать команды шаблона"
+        assert commands["/hello"] == "Поздороваться с пользователем"
+        assert "/a2a-confirm" not in commands and "/summary" not in commands
+        group = await client.get("/status", params={**params, "chat_type": "group_chat"}, headers=headers)
+        assert "/summary" in {entry["body"] for entry in group.json()["result"]["commands"]}
+        for chat_type in ("chat", "group_chat"):
+            denied = await client.get("/status", params={
+                **params, "user_huid": world.user_b, "chat_type": chat_type,
+            }, headers=headers)
+            assert denied.json()["result"]["commands"] == []
+
+    execution = jobs.JobExecution(0, world.bot_id, world.chat_a, {
+        "kind": "message", "text": "/help", "command": "/help",
+        "sender_id": world.user_a, "message_id": str(uuid4()),
+    }, 1)
+    async with world.sessions() as session:
+        await jobs._run_template_message(execution, session, world.botx, world.sessions)
+        await jobs._deliver(execution, session, world.botx)
+    [sent] = world.botx.sent
+    assert "`/hello` — Поздороваться с пользователем" in sent.body
+    [row] = sent.bubbles
+    assert [(button.label, button.command) for button in row] == [
+        ("Поздороваться", "/hello"), ("Тип чата", "/chat"),
+    ]
+
+
+async def test_a2a_confirmation_button_validates_native_source_and_removes_buttons(world, monkeypatch):
+    await enable_confirmations(world)
+    async with world.sessions.begin() as session:
+        internal = await session.get(InternalBot, world.internal.id)
+        internal.groups_enabled = True
+        session.add(UserGrant(internal_bot_id=internal.id, user_id=world.user_a, permission="use"))
+    llm = ScriptedLLM({"task": {"text": "Создай задачу"}})
+    await agents.record_message_event(
+        world.sessions, agent_id=world.agent_id, internal_bot_id=world.internal.id, bot_id=world.bot_id,
+        chat_id=world.chat_a, chat_type="group", user_id=world.user_a, message_id=str(uuid4()), text="сделай",
+    )
+    await process(world, llm, world.botx)
+    async with world.sessions() as session:
+        task = await one(session, AgentTask)
+    pause_id = uuid4()
+    await poll_confirmation(world, task, pause_id)
+    [question] = world.botx.sent
+    [row] = question.bubbles
+    assert [button.label for button in row] == ["Подтвердить", "Отклонить"]
+    accept, decline = row
+    assert accept.data == {"pause_id": str(pause_id), "value": True}
+
+    async def click(button, *, source_id=question.message_id, author=world.user_a, data=None):
+        event_id = uuid4()
+        raw = {
+            "bot_id": str(world.bot_id), "sync_id": str(event_id), "proto_version": 4,
+            "source_sync_id": str(source_id) if source_id else None,
+            "command": {"body": button.command, "command_type": "user",
+                        "data": button.data if data is None else data, "metadata": {}},
+            "from": {"host": "cts.test", "user_huid": author, "group_chat_id": str(world.chat_a),
+                     "chat_type": "group_chat"},
+            "entities": [], "attachments": [],
+        }
+        await incoming_message(BotAPIIncomingMessage.model_validate(raw).to_domain(raw), None)
+        execution = await jobs._claim(world.sessions)
+        if execution is None:
+            return event_id, None
+        async with world.sessions() as session:
+            await jobs._run_template_message(execution, session, world.botx, world.sessions)
+        return event_id, execution.output
+
+    assert (await click(accept, author=world.user_b))[1] is None
+    async with world.sessions.begin() as session:
+        session.add(UserGrant(internal_bot_id=world.internal.id, user_id=world.user_b, permission="use"))
+    assert "только автор" in (await click(accept, author=world.user_b))[1]
+    assert "закрыто" in (await click(accept, source_id=uuid4()))[1]
+    assert "закрыто" in (await click(accept, data={"pause_id": str(uuid4()), "value": True}))[1]
+    assert "Используйте кнопку" in (await click(accept, source_id=None))[1]
+    assert "Используйте кнопку" in (await click(accept, data={"pause_id": str(pause_id), "value": "true"}))[1]
+    async with world.sessions() as session:
+        assert not await fetch(session, AgentAction, AgentAction.kind == "confirm_response")
+
+    edit_message = world.botx.edit_message
+    attempted_edits = []
+
+    async def retry_edit(**kwargs):
+        attempted_edits.append(kwargs)
+        if len(attempted_edits) == 1:
+            raise httpx.ReadTimeout("BotX edit acknowledgement lost")
+        await edit_message(**kwargs)
+
+    monkeypatch.setattr(world.botx, "edit_message", retry_edit)
+    event_id, reply = await click(decline)
+    assert reply == ""
+    await deliver_all(world, world.botx)
+    assert not world.botx.edits
+    await make_actions_due(world)
+    await deliver_all(world, world.botx)
+    assert world.portal.response_requests == [{
+        "task_id": task.task_id, "pause_id": str(pause_id), "event_id": str(event_id), "value": False,
+    }]
+    [edit] = world.botx.edits
+    assert edit.sync_id == question.message_id and edit.bubbles == []
+    assert len(attempted_edits) == 2 and attempted_edits[0] == attempted_edits[1]
+    assert edit.body.endswith("Операция отклонена.")
+    assert "Ответьте" not in edit.body
+    assert "закрыто" in (await click(accept))[1]
+    assert len(world.portal.response_requests) == 1
+
+
 async def test_a2a_confirmation_repeated_poll_restart_and_explicit_reply(world):
     await enable_confirmations(world)
     llm, task = await delegate(world)
@@ -1037,6 +1291,10 @@ async def test_a2a_confirmation_does_not_accept_expired_or_replay_uncertain_ques
     await process(world, llm, world.botx)
     assert "срок подтверждения" in world.botx.sent[-1].body
     assert not world.portal.response_requests and len(world.portal.requests) == 1
+    if expired:
+        [edit] = world.botx.edits
+        assert edit.sync_id == question.message_id and not edit.bubbles
+        assert edit.body.endswith("Срок подтверждения истёк.")
 
 
 async def test_a2a_confirmation_setting_is_saved_at_submission_and_reused_after_retry(world):
@@ -1063,6 +1321,9 @@ async def test_a2a_confirmation_setting_is_saved_at_submission_and_reused_after_
 @pytest.mark.parametrize("launch", ["timer", "test_chat"])
 async def test_a2a_confirmation_is_omitted_for_noninteractive_launches(world, launch):
     await enable_confirmations(world)
+    async with world.sessions.begin() as session:
+        system = await session.get(NotificationIntegration, world.system_id)
+        system.a2a_input_enabled = True
     world.portal.supports_confirmation = False
     if launch == "timer":
         llm = ScriptedLLM({"next_wake_at": in_an_hour()}, {"task": {"text": "По расписанию"}})
@@ -1078,6 +1339,7 @@ async def test_a2a_confirmation_is_omitted_for_noninteractive_launches(world, la
         )
     await process(world, llm, world.botx)
     assert "allow_confirmation" not in world.portal.requests[0]
+    assert "allow_input" not in world.portal.requests[0]
     async with world.sessions() as session:
         assert (await one(session, AgentTask)).status == "submitted"
 
@@ -1700,7 +1962,7 @@ async def test_agent_routes_to_one_of_its_configured_external_agents(world, own_
         # The system's own address and token are what every agent inherits.
         assert (await admin.put(system_url, json={
             "name": "Почемучка", "description": "Портал поручений", "slug": "portal", "protocol": "a2a",
-            "a2a_confirmation_enabled": True,
+            "a2a_confirmation_enabled": True, "a2a_input_enabled": True,
         })).raise_for_status()
         targets = []
         for slug in ("knowledge", "analytics", "restricted"):
@@ -1759,6 +2021,7 @@ async def test_agent_routes_to_one_of_its_configured_external_agents(world, own_
         } | ({} if own_endpoint else {"shared_connection": True})
         assert world.portal.requests[0]["agent"] == "analytics"
         assert "allow_confirmation" not in world.portal.requests[0]
+        assert "allow_input" not in world.portal.requests[0]
         if not own_endpoint:
             (await admin.put(system_url, json={
                 "name": "Почемучка", "description": "Портал поручений",

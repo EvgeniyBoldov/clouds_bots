@@ -19,6 +19,8 @@ from .integrations import ExternalSystem
 from .models import AgentTask
 
 A2A_TASKS_PATH = "/api/v1/a2a/tasks"
+A2A_CONFIRM_COMMAND = "/a2a-confirm"
+A2A_INPUT_MAX_CHARS = 4000
 PORTAL_A2A_PATH_ALIASES = (
     "/api/v1/integrations/assignments",
     "/api/v1/integrations/durable-runs",
@@ -39,7 +41,7 @@ class A2APendingTask(BaseModel):
     status: Literal["queued", "running", "waiting_timer", "waiting_input"]
 
 
-class A2AConfirmation(BaseModel):
+class A2APause(BaseModel):
     pause_id: UUID
     question: str = Field(min_length=1)
     expires_at: AwareDatetime
@@ -49,7 +51,14 @@ class A2AWaitingConfirmation(BaseModel):
     task_id: str
     conversation_id: str
     status: Literal["waiting_confirmation"]
-    confirmation: A2AConfirmation
+    confirmation: A2APause
+
+
+class A2AWaitingInput(BaseModel):
+    task_id: str
+    conversation_id: str
+    status: Literal["waiting_input"]
+    input: A2APause
 
 
 class A2ATaskOutcome(BaseModel):
@@ -236,7 +245,9 @@ class A2AClient:
         response.raise_for_status()
         raise ValueError(f"Ожидается HTTP 202 при доставке подтверждения, получен HTTP {response.status_code}.")
 
-    async def poll(self, task_id: str, conversation_id: str) -> A2ATaskOutcome | A2AWaitingConfirmation | None:
+    async def poll(
+        self, task_id: str, conversation_id: str,
+    ) -> A2ATaskOutcome | A2AWaitingConfirmation | A2AWaitingInput | None:
         url = self._task_url(task_id)
         response = await self._request("GET", url, task_id)
         if response.status_code in {401, 403, 404, 405, 410, 422}:
@@ -247,6 +258,8 @@ class A2AClient:
         status = data.get("status") if isinstance(data, dict) else None
         if status == "waiting_confirmation":
             outcome = A2AWaitingConfirmation.model_validate(data)
+        elif status == "waiting_input" and data.get("input") is not None:
+            outcome = A2AWaitingInput.model_validate(data)
         elif isinstance(status, str) and status in A2A_TERMINAL_STATUSES:
             outcome = A2ATaskOutcome.model_validate(data)
         else:
@@ -308,6 +321,8 @@ def task_payload(
         body["source"] = source
     if task.allow_confirmation:
         body["allow_confirmation"] = True
+    if task.allow_input:
+        body["allow_input"] = True
     agent_slug = (task.a2a_target or {}).get("slug")
     if agent_slug:
         # Identifies the selected agent inside the external system.

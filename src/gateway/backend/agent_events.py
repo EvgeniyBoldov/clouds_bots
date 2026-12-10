@@ -10,7 +10,11 @@ from sqlalchemy.exc import IntegrityError
 
 from .a2a import A2ATaskOutcome
 from .agent_common import _now, _uuid, logger
-from .agent_confirmations import CONFIRMATION_ERRORS, clear_finished_bearer, close_pauses
+from .agent_confirmations import (
+    A2A_INTERACTION_ERRORS,
+    clear_finished_bearer,
+    close_pauses,
+)
 from .agent_llm import LLMRegistry, describe_error
 from .agent_locks import _locked_event
 from .agent_passes import AgentDecision, commit_decision, run_pass
@@ -124,8 +128,10 @@ async def accept_result(session, integration_id: int, body: A2ATaskOutcome) -> N
         return
     outcome = body.outcome()
     task.status, task.result, task.finished_at = body.status, outcome, _now()
-    if task.allow_confirmation:
-        await close_pauses(session, task.task_id)
+    if task.allow_confirmation or task.allow_input:
+        code = (body.error or {}).get("code")
+        message = A2A_INTERACTION_ERRORS.get(code) if isinstance(code, str) else None
+        await close_pauses(session, task.task_id, status_text=message)
         await clear_finished_bearer(session, task)
     session.add(AgentResult(
         task_id=task.task_id, event_id=body.event_id, conversation_id=body.conversation_id,
@@ -253,9 +259,9 @@ async def process_next_event(session_factory, llm) -> bool:
         }
     if snapshot["kind"] == "result":
         code = (snapshot["payload"].get("error") or {}).get("code")
-        if isinstance(code, str) and code in CONFIRMATION_ERRORS:
+        if isinstance(code, str) and code in A2A_INTERACTION_ERRORS:
             return await commit_decision(
-                session_factory, snapshot, token, AgentDecision(message=CONFIRMATION_ERRORS[code]),
+                session_factory, snapshot, token, AgentDecision(message=A2A_INTERACTION_ERRORS[code]),
                 model=None, preserve_schedule=True,
             )
     try:

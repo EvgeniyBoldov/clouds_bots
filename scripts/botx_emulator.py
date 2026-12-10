@@ -43,6 +43,8 @@ class SimulatedMessage(BaseModel):
     mention: bool | None = None
     # Simulate a reply to a bot message (sync_id of the message being answered).
     reply_to: UUID | None = None
+    source_sync_id: UUID | None = None
+    command_data: dict = Field(default_factory=dict)
 
 
 def signing_key() -> str:
@@ -140,7 +142,7 @@ async def simulate_message(message: SimulatedMessage):
                 "mentions": [],
             },
         })
-    mention_bot = message.mention if message.mention is not None else message.reply_to is None
+    mention_bot = message.mention if message.mention is not None else not (message.reply_to or message.source_sync_id)
     if not personal and mention_bot:
         entities.append({
             "type": "mention",
@@ -151,12 +153,13 @@ async def simulate_message(message: SimulatedMessage):
         })
     payload = {
         "bot_id": str(message.bot_id), "sync_id": str(sync_id), "proto_version": BOT_API_VERSION,
-        "command": {"command_type": "user", "body": message.text, "data": {}, "metadata": {}},
+        "command": {"command_type": "user", "body": message.text, "data": message.command_data, "metadata": {}},
         "from": {
             "host": CTS_HOST, "user_huid": str(message.user_huid), "username": "Emulated user",
             "group_chat_id": str(chat_id), "chat_type": chat_type,
         },
-        "source_sync_id": None, "entities": entities, "attachments": [],
+        "source_sync_id": str(message.source_sync_id) if message.source_sync_id else None,
+        "entities": entities, "attachments": [],
     }
     status, result = await post_gateway("/command", payload, message.bot_id)
     if status == 202:
@@ -235,6 +238,12 @@ async def notify(request: Request, body: dict, background: BackgroundTasks):
 async def reply(request: Request, body: dict):
     logger.info("Ответ на сообщение: %r", body.get("reply", {}).get("body"))
     return cts_response(request, {"sync_id": str(uuid4())}, body=body)
+
+
+@app.post("/api/v3/botx/events/edit_event")
+async def edit(request: Request, body: dict):
+    logger.info("Изменение сообщения бота %s: %r", body.get("sync_id"), body.get("payload"))
+    return cts_response(request, {}, body=body)
 
 
 def register():

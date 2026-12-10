@@ -9,7 +9,6 @@ from sqlalchemy import select
 
 from .. import db
 from ..backend import metrics
-from ..backend.agent_confirmations import admit_confirmation_reply
 from ..backend.chats import template_chat_settings
 from ..backend.config import settings
 from ..backend.integrations import (
@@ -154,6 +153,13 @@ async def _resolve_external_system(session, command_info, bot_record):
 async def dispatch_template_message(
     bot_record: InternalBot | Bot, request: HandlerRequest, *, session
 ) -> str:
+    reply = await _dispatch_template_reply(bot_record, request, session=session)
+    return reply.text or ""
+
+
+async def _dispatch_template_reply(
+    bot_record: InternalBot | Bot, request: HandlerRequest, *, session
+) -> HandlerResult:
     registration = get_template(bot_record.template_id)
     if registration is None:
         logger.error(
@@ -161,10 +167,10 @@ async def dispatch_template_message(
             getattr(bot_record, "id", None), bot_record.template_id,
         )
         metrics.ingress_dropped("unknown_template")
-        return (
+        return HandlerResult(text=(
             f"Шаблон бота «{bot_record.template_id}» недоступен. "
             "Выберите доступный шаблон в админке."
-        )
+        ))
 
     template_class = registration.bot_class
     command_name = template_class.command_name(request)
@@ -175,17 +181,17 @@ async def dispatch_template_message(
         and command_info is None
     ):
         if isinstance(bot_record, InternalBot) and not bot_record.groups_enabled:
-            return "Хранение истории групп для этого бота выключено."
+            return HandlerResult(text="Хранение истории групп для этого бота выключено.")
         payload = {
             "text": request.text,
             "sender_id": request.user_id,
             "message_id": request.message_id,
             "is_group": request.chat_type == "group",
         }
-        return await legacy_summary(
+        return HandlerResult(text=await legacy_summary(
             uuid.UUID(request.bot_id), uuid.UUID(request.chat_id), payload,
             session=session,
-        )
+        ))
 
     if (
         registration.id == "echo"
@@ -204,7 +210,7 @@ async def dispatch_template_message(
         if connection is not None:
             request = replace(request, external_system=connection)
         result = await template_class().dispatch(request)
-    return _reply_text(
+    return _checked_reply(
         result,
         template_id=bot_record.template_id,
         command=command_name,
@@ -212,36 +218,44 @@ async def dispatch_template_message(
     )
 
 
-def _reply_text(
+def _checked_reply(
     result: HandlerResult, *, template_id: str, command: str | None, chat_id: str
-) -> str:
+) -> HandlerResult:
     if result.status != "completed" or result.error:
         raise RuntimeError(
             f"{template_id}/{command or '-'} failed for chat {chat_id}: "
             f"{result.error or result.status}"
         )
-    return result.text or ""
+    return result
 
 
 async def dispatch_internal_bot_message(
     bot_record: InternalBot, request: HandlerRequest, *, session
 ) -> str:
-    confirmation = await admit_confirmation_reply(db.Session, request)
-    if confirmation is not None:
-        return confirmation
+    reply = await _dispatch_internal_reply(bot_record, request, session=session)
+    return reply.text or ""
+
+
+async def _dispatch_internal_reply(
+    bot_record: InternalBot, request: HandlerRequest, *, session
+) -> HandlerResult:
     backend = get_template(bot_record.template_id)
     handler_class = backend.bot_class if backend else BaseBot
+    handler = handler_class()
+    answer = await handler.answer_a2a_question(request)
+    if answer is not None:
+        return HandlerResult(text=answer)
     command_name = handler_class.command_name(request)
     if command_name:
         if not backend or not (
             backend.bot_class.has_command(command_name)
             or (command_name == "/summary" and backend.bot_class.legacy_summary)
         ):
-            return ""
+            return HandlerResult()
         dispatched = replace(request, command=command_name)
-        return await dispatch_template_message(bot_record, dispatched, session=session)
-    return _reply_text(
-        await handler_class().dispatch(request),
+        return await _dispatch_template_reply(bot_record, dispatched, session=session)
+    return _checked_reply(
+        await handler.dispatch(request),
         template_id=bot_record.template_id,
         command=command_name,
         chat_id=request.chat_id,
@@ -261,18 +275,18 @@ async def dispatch_queued_message(
     payload: dict,
     session=None,
 ) -> str:
-    """Dispatch a queued payload.
-
-    This is the only entry point that may open a session on its own: the worker
-    passes its job session so reads join the job's transaction, while direct
-    callers (tests, one-off scripts) get a short-lived session. Every function
-    below requires an explicit session.
-    """
+    """Dispatch a queued payload and return its text for text-only consumers."""
     if session is None:
         async with db.Session() as owned:
-            return await dispatch_queued_message(
-                bot_record, bot_id, chat_id, payload, session=owned,
-            )
+            return await dispatch_queued_message(bot_record, bot_id, chat_id, payload, session=owned)
+    reply = await dispatch_queued_reply(bot_record, bot_id, chat_id, payload, session=session)
+    return reply.text or ""
+
+
+async def dispatch_queued_reply(
+    bot_record: InternalBot, bot_id: uuid.UUID, chat_id: uuid.UUID, payload: dict, *, session,
+) -> HandlerResult:
+    """Dispatch a queued BotX message with its markup and the worker's session."""
     command_name = payload.get("command") or (
         "/summary" if payload.get("kind") == "summary" else None
     )
@@ -284,6 +298,8 @@ async def dispatch_queued_message(
         message_id=payload["message_id"],
         text=payload["text"],
         command=command_name,
+        button_source_id=payload.get("button_source_id"),
+        button_data=payload.get("button_data") or {},
         metadata={
             "is_mentioned": payload.get("is_mentioned", False),
             "is_reply_to_bot": payload.get("is_reply_to_bot", False),
@@ -299,4 +315,4 @@ async def dispatch_queued_message(
         },
         internal_bot_id=str(bot_record.id),
     )
-    return await dispatch_internal_bot_message(bot_record, request, session=session)
+    return await _dispatch_internal_reply(bot_record, request, session=session)

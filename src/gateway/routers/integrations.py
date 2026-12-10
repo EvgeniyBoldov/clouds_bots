@@ -105,6 +105,7 @@ async def list_notification_integrations():
                 "outbound_token_set": bool(row.outbound_token),
                 "a2a_source": row.a2a_source,
                 "a2a_confirmation_enabled": row.a2a_confirmation_enabled,
+                "a2a_input_enabled": row.a2a_input_enabled,
                 "verify_tls": row.verify_tls,
             })
             if token:

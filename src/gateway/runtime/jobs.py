@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import httpx
+from pybotx import BubbleMarkup
 from sqlalchemy import or_, select, update
 
 from .. import db
@@ -42,6 +43,7 @@ class JobExecution:
     payload: dict
     attempts: int
     output: str = ""
+    bubbles: BubbleMarkup | None = None
     notification_confirmed: bool = False
     delivered_message_id: uuid.UUID | None = None
     created_chat_id: uuid.UUID | None = None
@@ -279,10 +281,11 @@ async def _run_template_message(
         )
         metrics.ingress_dropped("groups_disabled")
         return
-    execution.output = await dispatch.dispatch_queued_message(
+    reply = await dispatch.dispatch_queued_reply(
         internal_bot, execution.bot_id, execution.chat_id, execution.payload,
         session=session,
     )
+    execution.output, execution.bubbles = reply.text or "", reply.bubbles
 
 
 async def _run_plain_text(
@@ -331,11 +334,13 @@ async def _deliver(execution: JobExecution, session, bot_client) -> None:
         execution.notification_confirmed = True
     else:
         execution.reply_to_log = execution.output
+        markup = {"bubbles": execution.bubbles} if execution.bubbles is not None else {}
         execution.reply_id = await asyncio.wait_for(
             bot_client.send_message(
                 bot_id=execution.bot_id,
                 chat_id=execution.chat_id,
                 body=execution.output,
+                **markup,
             ),
             timeout=_MESSAGE_SEND_TIMEOUT_SECONDS,
         )
@@ -457,6 +462,8 @@ async def _persist(
                 if key not in {
                     "text",
                     "reply",
+                    "button_source_id",
+                    "button_data",
                     "sender_name",
                     "sender_timezone",
                     "sender_ad_login",

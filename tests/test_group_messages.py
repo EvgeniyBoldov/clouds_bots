@@ -9,7 +9,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
-from gateway.backend.integrations import HandlerRequest
+from gateway.backend.integrations import HandlerRequest, HandlerResult
 from gateway.bots.base import BaseBot, command
 from gateway.runtime import dispatch
 from scripts import botx_emulator
@@ -159,9 +159,9 @@ def test_ingress_keeps_the_sender_name_and_zone(monkeypatch):
 
         async def capture(_record, request, *, session=None):
             seen.append(request.metadata)
-            return ""
+            return HandlerResult()
 
-        monkeypatch.setattr(dispatch, "dispatch_internal_bot_message", capture)
+        monkeypatch.setattr(dispatch, "_dispatch_internal_reply", capture)
         await dispatch.dispatch_queued_message(internal, bot_id, chat_id, job.payload)
         assert seen[0]["sender_name"] == name and seen[0]["sender_timezone"] == "Asia/Novosibirsk"
         await engine.dispose()

@@ -11,8 +11,10 @@ from pybotx import (
     BotAccountKey,
     BotAccountProvider,
     BotAccountWithSecret,
+    BotMenu,
     HandlerCollector,
     IncomingMessage,
+    StatusRecipient,
     UnknownBotAccountError,
     build_default_httpx_limits,
     build_default_httpx_timeout,
@@ -23,6 +25,7 @@ from sqlalchemy import select
 from .. import db
 from ..bots.base import get_template, message_command
 from . import metrics
+from .a2a import A2A_CONFIRM_COMMAND
 from .chats import PERSONAL_TYPES, lock_chat, record_chat, template_chat_settings
 from .config import settings
 from .identity import display_name, safe_timezone
@@ -115,6 +118,32 @@ def _identifier(value: object) -> uuid.UUID:
     return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
 
 
+async def _has_use_grant(session, internal_bot_id: uuid.UUID, user_id: str) -> bool:
+    return await session.scalar(select(UserGrant.id).where(
+        UserGrant.internal_bot_id == internal_bot_id,
+        UserGrant.user_id == user_id,
+        UserGrant.permission == "use",
+    ).limit(1)) is not None
+
+
+class RuntimeBot(Bot):
+    async def get_status(self, status_recipient: StatusRecipient) -> BotMenu:
+        menu = await super().get_status(status_recipient)
+        bot_id = status_recipient.bot_id
+        is_group = str(status_recipient.chat_type).lower() not in PERSONAL_TYPES
+        async with db.Session() as session:
+            internal_bot = await session.scalar(select(InternalBot).join(
+                BotRecord, InternalBot.botx_id == BotRecord.id,
+            ).where(BotRecord.id == bot_id, BotRecord.enabled.is_(True)))
+            if internal_bot is None or (is_group and not internal_bot.groups_enabled):
+                return BotMenu({})
+            registration = get_template(internal_bot.template_id)
+            if registration is None:
+                return BotMenu({})
+            has_grant = await _has_use_grant(session, internal_bot.id, str(status_recipient.huid))
+        return BotMenu(menu | registration.bot_class.native_commands(is_group=is_group, has_grant=has_grant))
+
+
 @collector.default_message_handler
 async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
     """Persist messages and route group commands, mentions and replies."""
@@ -135,6 +164,7 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
     )
     reply = message.reply
     is_reply_to_bot = bool(reply and str(reply.author_id) == str(bot_id))
+    button_source_id = getattr(message, "source_sync_id", None)
 
     raw_chat_type = str(getattr(message.chat, "type", "unknown")).lower()
     personal = raw_chat_type in PERSONAL_TYPES
@@ -163,17 +193,8 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
         can_dispatch = True
         # Personal chats, text addressed to the bot and some command backends need a "use" grant.
         backend_requires_grant = bool(command and template_class and template_class.requires_grant_in_groups)
-        if not is_group or addressed_text or backend_requires_grant:
-            grant_id = await session.scalar(
-                select(UserGrant.id)
-                .where(
-                    UserGrant.internal_bot_id == internal_bot.id,
-                    UserGrant.user_id == user_id,
-                    UserGrant.permission == "use",
-                )
-                .limit(1)
-            )
-            can_dispatch = grant_id is not None
+        if not is_group or addressed_text or backend_requires_grant or command == A2A_CONFIRM_COMMAND:
+            can_dispatch = await _has_use_grant(session, internal_bot.id, user_id)
             if personal and not can_dispatch:
                 _drop("no_grant", bot_id=bot_id, chat_id=chat_id, message_id=message_id,
                       level=logging.INFO)
@@ -208,6 +229,8 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
                     "message_id": message_id, "sender_id": user_id,
                     "sender_name": sender_name, "sender_timezone": sender_timezone,
                     "command": command,
+                    **({"button_source_id": str(button_source_id), "button_data": message.data}
+                       if button_source_id is not None else {}),
                     # Данные чата (например, запрос создания чата) — бот читает
                     # их из metadata["chat_settings"] будущих сообщений.
                     "chat_settings": template_chat_settings(chat.settings),
@@ -227,7 +250,7 @@ def make_bot() -> Bot:
         httpx_client = httpx.AsyncClient(
             verify=False, timeout=build_default_httpx_timeout(), limits=build_default_httpx_limits(),
         )
-    return Bot(collectors=[collector], account_provider=account_provider, httpx_client=httpx_client)
+    return RuntimeBot(collectors=[collector], account_provider=account_provider, httpx_client=httpx_client)
 
 
 bot = make_bot()

@@ -15,6 +15,7 @@ from gateway import db, main, worker
 from gateway.backend import botx_client, chats
 from gateway.backend.bot import incoming_message
 from gateway.backend.botx_client import BotXConnectionError, BotXHTTPError
+from gateway.backend.integrations import HandlerResult
 from gateway.backend.models import (
     Base,
     Bot,
@@ -91,7 +92,10 @@ async def test_notifications_are_queued_and_forwarded_after_incoming_jobs(monkey
             ])
             await session.flush()
             session.add(InternalBot(botx_id=bot_id, name="test handler"))
-            incoming = Job(bot_id=bot_id, chat_id=chat_id, payload={"kind": "message"})
+            incoming = Job(bot_id=bot_id, chat_id=chat_id, payload={
+                "kind": "message", "retain_content": False,
+                "button_source_id": str(uuid4()), "button_data": {"selection": "private"},
+            })
             session.add(incoming)
             await session.flush()
             # Уведомления доставляются только в известные шлюзу личные чаты.
@@ -99,7 +103,7 @@ async def test_notifications_are_queued_and_forwarded_after_incoming_jobs(monkey
                 Chat(bot_id=bot_id, chat_id=chat_id, chat_type="personal", user_huid=uuid4()),
                 Chat(bot_id=bot_id, chat_id=uuid4(), chat_type="group"),
             ])
-        monkeypatch.setattr(dispatch, "dispatch_queued_message", AsyncMock(return_value="reply"))
+        monkeypatch.setattr(dispatch, "dispatch_queued_reply", AsyncMock(return_value=HandlerResult(text="reply")))
         deliver = AsyncMock(side_effect=[RuntimeError("BotX unavailable"), None] + [
             RuntimeError("BotX unavailable") for _ in range(3)
         ])
@@ -158,6 +162,10 @@ async def test_notifications_are_queued_and_forwarded_after_incoming_jobs(monkey
                 assert send.await_args_list == [
                     call(bot_id=bot_id, chat_id=chat_id, body="reply"),
                 ]
+                async with sessions() as session:
+                    handled = await session.get(Job, incoming.id)
+                    assert handled.status == "completed"
+                    assert {"button_source_id", "button_data"}.isdisjoint(handled.payload)
                 assert deliver.await_args_list == [
                     call(bot_id, chat_id, payload["text"], "https://cts.example.org", "bot-secret"),
                     call(bot_id, chat_id, payload["text"], "https://cts.example.org", "bot-secret"),
@@ -982,9 +990,9 @@ async def test_worker_persists_outcome_when_dispatch_reads_the_session(monkeypat
         # Как _resolve_external_system: чтение в сессии воркера авто-begin'ит
         # транзакцию, которую никто не коммитит.
         await session.scalar(select(NotificationIntegration.id).limit(1))
-        return "reply"
+        return HandlerResult(text="reply")
 
-    monkeypatch.setattr(dispatch, "dispatch_queued_message", dispatch_with_session_read)
+    monkeypatch.setattr(dispatch, "dispatch_queued_reply", dispatch_with_session_read)
     send = AsyncMock()
     worker = None
 

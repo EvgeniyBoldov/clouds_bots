@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol
 
 import httpx
+from pybotx import BubbleMarkup
 
 from . import http_clients
 from .config import settings
@@ -53,6 +54,7 @@ class ExternalSystem:
     verify_tls: bool = True
     source: str | None = None
     a2a_confirmation_enabled: bool = False
+    a2a_input_enabled: bool = False
 
     @property
     def token(self) -> str | None:
@@ -87,6 +89,7 @@ class ExternalSystem:
             verify_tls=record.verify_tls,
             source=record.a2a_source if source is None else source,
             a2a_confirmation_enabled=record.a2a_confirmation_enabled,
+            a2a_input_enabled=record.a2a_input_enabled,
         )
 
     @property
@@ -159,6 +162,8 @@ class HandlerRequest:
     context: list[dict] = field(default_factory=list)
     external_system: ExternalSystem | None = field(default=None, repr=False)
     internal_bot_id: str | None = None
+    button_source_id: str | None = None
+    button_data: dict = field(default_factory=dict)
 
     def require_external_system(self) -> ExternalSystem:
         """Return the connection already resolved for a declared command."""
@@ -172,6 +177,7 @@ class HandlerResult:
     text: str | None = None
     status: str = "completed"
     error: str | None = None
+    bubbles: BubbleMarkup | None = None
 
 
 class MessageHandler(Protocol):

@@ -15,6 +15,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeVar
 
+from pybotx import BubbleMarkup, Button
+
 if TYPE_CHECKING:
     from gateway.schemas import CreateChatRequest
     from gateway.services.work_requests import WorkContext
@@ -151,6 +153,28 @@ class BaseBot:
         return [command.info for command in sorted(cls._commands().values(), key=lambda item: item.info.name)]
 
     @classmethod
+    def native_commands(cls, *, is_group: bool, has_grant: bool) -> dict[str, str]:
+        """Build the eXpress menu using the same command and grant rules as dispatch."""
+        if not has_grant and (not is_group or cls.requires_grant_in_groups):
+            return {}
+        commands = {
+            item.name: item.description for item in cls.command_catalog()
+            if has_grant or item.name != "/clear"
+        }
+        if is_group and cls.legacy_summary:
+            commands.setdefault("/summary", "Сделать сводку сообщений группы")
+        return commands
+
+    @classmethod
+    def command_help(cls) -> str:
+        return "\n".join(f"`{item.name}` — {item.description}" for item in cls.command_catalog())
+
+    @staticmethod
+    def bubble_reply(text: str, *rows: tuple[Button, ...]) -> HandlerResult:
+        """Attach BotX buttons to a reply, with one tuple per row."""
+        return HandlerResult(text=text, bubbles=BubbleMarkup([list(row) for row in rows]))
+
+    @classmethod
     def has_command(cls, name: str | None) -> bool:
         return bool(name and name.strip().lower() in cls._commands())
 
@@ -180,6 +204,13 @@ class BaseBot:
 
     async def on_reply(self, request: HandlerRequest) -> HandlerResult | str | None:
         return await self.on_message(request)
+
+    async def answer_a2a_question(self, request: HandlerRequest) -> str | None:
+        """Handle replies to an A2A pause before dispatching template commands or hooks."""
+        from gateway import db
+        from gateway.backend.agent_confirmations import admit_a2a_reply
+
+        return await admit_a2a_reply(db.Session, request)
 
     async def dispatch(self, request: HandlerRequest) -> HandlerResult:
         command_name = self.command_name(request)

@@ -136,6 +136,7 @@ class NotificationIntegration(Base):
     verify_tls: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     a2a_source: Mapped[str | None] = mapped_column(String(97))
     a2a_confirmation_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    a2a_input_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -442,6 +443,7 @@ class AgentTask(Base):
     external_system_id: Mapped[int | None] = mapped_column(ForeignKey("notification_integrations.id", ondelete="SET NULL"), nullable=True)
     a2a_target: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     allow_confirmation: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    allow_input: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     confirmation_endpoint: Mapped[str | None] = mapped_column(Text)
     confirmation_bearer: Mapped[str | None] = mapped_column(EncryptedText, deferred=True, deferred_raiseload=True)
     # Keep the scope identifier if its request is removed so submission fails closed.
@@ -457,7 +459,7 @@ class AgentTask(Base):
 
 
 class AgentConfirmation(Base):
-    """A Portal pause and the immutable BotX decision for that pause."""
+    """A Portal pause and its BotX response, including the delivery state."""
     __tablename__ = "agent_confirmations"
     task_id: Mapped[str] = mapped_column(ForeignKey("agent_tasks.task_id", ondelete="CASCADE"), primary_key=True)
     pause_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
@@ -466,10 +468,12 @@ class AgentConfirmation(Base):
     chat_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
     initiator_huid: Mapped[str] = mapped_column(String(200))
     question_message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    response_type: Mapped[str] = mapped_column(String(8), default="boolean", server_default="boolean")
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     decision_event_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     decision_value: Mapped[bool | None] = mapped_column(Boolean)
+    decision_text: Mapped[str | None] = mapped_column(EncryptedText, deferred=True, deferred_raiseload=True)
     decision_finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     __table_args__ = (
         Index("ix_agent_confirmations_question", "bot_id", "chat_id", "question_message_id", unique=True),
