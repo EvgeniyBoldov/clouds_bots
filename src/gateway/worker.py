@@ -180,7 +180,7 @@ async def _recover_jobs_and_process(bot_client):
             select(Job).where(Job.status == "processing")
         )).all()
         for job in processing:
-            if job.payload.get("delivered_at") or job.payload.get("delivered_message_id"):
+            if job.payload and (job.payload.get("delivered_at") or job.payload.get("delivered_message_id")):
                 job.status = "uncertain"
                 job.retry_at = None
                 job.payload = {

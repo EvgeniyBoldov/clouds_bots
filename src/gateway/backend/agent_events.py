@@ -10,9 +10,10 @@ from sqlalchemy.exc import IntegrityError
 
 from .a2a import A2ATaskOutcome
 from .agent_common import _now, _uuid, logger
+from .agent_confirmations import CONFIRMATION_ERRORS, clear_finished_bearer, close_pauses
 from .agent_llm import LLMRegistry, describe_error
 from .agent_locks import _locked_event
-from .agent_passes import commit_decision, run_pass
+from .agent_passes import AgentDecision, commit_decision, run_pass
 from .config import settings
 from .identity import display_name, safe_timezone
 from .llm_client import LLMOutputError
@@ -123,6 +124,9 @@ async def accept_result(session, integration_id: int, body: A2ATaskOutcome) -> N
         return
     outcome = body.outcome()
     task.status, task.result, task.finished_at = body.status, outcome, _now()
+    if task.allow_confirmation:
+        await close_pauses(session, task.task_id)
+        await clear_finished_bearer(session, task)
     session.add(AgentResult(
         task_id=task.task_id, event_id=body.event_id, conversation_id=body.conversation_id,
         status=body.status, payload=outcome, raw=raw, integration_id=integration_id,
@@ -144,13 +148,17 @@ async def release_stale_locks(session_factory) -> None:
             AgentEvent.status == "processing", AgentEvent.locked_at < cutoff,
         ).values(status="pending", lock_token=None, locked_at=None))
         # BotX cannot deduplicate a send whose outcome is unknown, so do not re-queue it.
+        uncertain_send = or_(
+            AgentAction.kind == "send_message",
+            and_(AgentAction.kind == "confirm_question", AgentAction.payload["send_started"].as_boolean().is_(True)),
+        )
         await session.execute(update(AgentAction).where(
-            AgentAction.status == "processing", AgentAction.kind == "send_message",
+            AgentAction.status == "processing", uncertain_send,
             AgentAction.locked_at < cutoff,
         ).values(status="uncertain", last_error="worker_lost", completed_at=_now(),
                  lock_token=None, locked_at=None))
         await session.execute(update(AgentAction).where(
-            AgentAction.status == "processing", AgentAction.kind != "send_message",
+            AgentAction.status == "processing", ~uncertain_send,
             AgentAction.locked_at < cutoff,
         ).values(status="pending", next_attempt_at=_now(), lock_token=None, locked_at=None))
 
@@ -243,6 +251,13 @@ async def process_next_event(session_factory, llm) -> bool:
             "timezone": conversation.timezone, "llm_id": agent.llm_id, "a2a_targets": targets,
             "work": {"external_id": work.external_id, "status": work.status} if work else None,
         }
+    if snapshot["kind"] == "result":
+        code = (snapshot["payload"].get("error") or {}).get("code")
+        if isinstance(code, str) and code in CONFIRMATION_ERRORS:
+            return await commit_decision(
+                session_factory, snapshot, token, AgentDecision(message=CONFIRMATION_ERRORS[code]),
+                model=None, preserve_schedule=True,
+            )
     try:
         client = await llm.client_for(snapshot["llm_id"]) if isinstance(llm, LLMRegistry) else llm
         decision, model = await run_pass(session_factory, client, snapshot)

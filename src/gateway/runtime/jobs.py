@@ -25,6 +25,12 @@ from . import dispatch
 
 logger = logging.getLogger("gateway")
 
+# Delivery timeouts: how long the loop waits for the CTS round-trip before the
+# send is classified as unconfirmed (and never retried). Kept as module
+# constants with the historical values so retry semantics stay unchanged.
+_NOTIFICATION_TIMEOUT_SECONDS = 30.0
+_MESSAGE_SEND_TIMEOUT_SECONDS = 20.0
+
 
 @dataclass
 class JobExecution:
@@ -247,14 +253,31 @@ async def _run_template_message(
         internal_bot = await session.scalar(
             select(InternalBot).where(InternalBot.botx_id == execution.bot_id)
         )
-    if (
-        internal_bot is None
-        or (
-            execution.payload.get("internal_bot_id")
-            and execution.payload["internal_bot_id"] != str(internal_bot.id)
+    if internal_bot is None:
+        # The bot was deleted or detached after the message was queued: the job
+        # is dropped instead of failing forever, but the operator must see it.
+        logger.warning(
+            "Queued message dropped: no internal bot is attached to bot_id=%s job_id=%s",
+            execution.bot_id, execution.job_id,
         )
-        or (execution.payload.get("is_group") and not internal_bot.groups_enabled)
+        metrics.ingress_dropped("no_internal_bot")
+        return
+    if (
+        execution.payload.get("internal_bot_id")
+        and execution.payload["internal_bot_id"] != str(internal_bot.id)
     ):
+        logger.warning(
+            "Queued message dropped: internal bot %s no longer owns bot_id=%s job_id=%s",
+            execution.payload["internal_bot_id"], execution.bot_id, execution.job_id,
+        )
+        metrics.ingress_dropped("internal_bot_mismatch")
+        return
+    if execution.payload.get("is_group") and not internal_bot.groups_enabled:
+        logger.info(
+            "Queued message dropped: group messages are disabled for internal bot %s job_id=%s",
+            internal_bot.id, execution.job_id,
+        )
+        metrics.ingress_dropped("groups_disabled")
         return
     execution.output = await dispatch.dispatch_queued_message(
         internal_bot, execution.bot_id, execution.chat_id, execution.payload,
@@ -303,7 +326,7 @@ async def _deliver(execution: JobExecution, session, bot_client) -> None:
                 cts_url,
                 secret_key,
             ),
-            timeout=30,
+            timeout=_NOTIFICATION_TIMEOUT_SECONDS,
         )
         execution.notification_confirmed = True
     else:
@@ -314,7 +337,7 @@ async def _deliver(execution: JobExecution, session, bot_client) -> None:
                 chat_id=execution.chat_id,
                 body=execution.output,
             ),
-            timeout=20,
+            timeout=_MESSAGE_SEND_TIMEOUT_SECONDS,
         )
 
 
@@ -408,7 +431,11 @@ async def _persist(
         elif execution.kind in {"notification", "assignment_event"}:
             record.payload = {
                 **execution.payload,
-                "delivery_error": outcome.delivery_error,
+                **(
+                    {"delivery_error": outcome.delivery_error}
+                    if outcome.delivery_error
+                    else {}
+                ),
                 **(
                     {"delivered_at": datetime.now(UTC).isoformat()}
                     if outcome.status == "completed"

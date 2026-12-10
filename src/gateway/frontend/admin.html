@@ -291,6 +291,10 @@
             <label class="field-label" for="integration-a2a-source">Идентификатор источника поручений</label>
             <input id="integration-a2a-source" name="a2a_source" type="text" maxlength="97" autocomplete="off" placeholder="gateway-prod">
             <p class="field-help">Заполните, если принимающий API требует заголовок X-Assignment-Connector.</p>
+            <label class="check-label">
+              <input type="checkbox" name="a2a_confirmation_enabled"> Запрашивать подтверждение операций в BotX
+            </label>
+            <p class="field-help">Включайте, если Portal поддерживает подтверждения для задач планера.</p>
           </details>
           <label class="check-label form-field-wide">
             <input type="checkbox" name="verify_tls" checked> Проверять сертификат TLS внешней системы

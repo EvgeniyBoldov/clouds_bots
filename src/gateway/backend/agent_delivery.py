@@ -2,17 +2,27 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import httpx
 from fastapi import HTTPException
 from pybotx import CallbackNotReceivedError, InvalidBotXStatusCodeError
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
+from sqlalchemy.orm import undefer
 
-from .a2a import A2AClient, TaskSubmissionRejected, a2a_tasks_url, task_payload
+from .a2a import (
+    A2AClient,
+    A2ATaskOutcome,
+    A2AWaitingConfirmation,
+    TaskSubmissionRejected,
+    a2a_tasks_url,
+    task_payload,
+)
 from .a2a_run_token import RunCredentialError
 from .agent_common import _now, _uuid, logger
+from .agent_confirmations import clear_finished_bearer, close_pauses, queue_confirmation
 from .agent_events import accept_result
 from .agent_locks import _locked_action
 from .agent_passes import target_label
@@ -20,6 +30,7 @@ from .config import settings
 from .integrations import ExternalSystem
 from .models import (
     AgentAction,
+    AgentConfirmation,
     AgentConversation,
     AgentEvent,
     AgentMessage,
@@ -55,10 +66,14 @@ async def deliver_next_action(session_factory, bot_client) -> bool:
         }
     if snapshot["kind"] == "send_message":
         return await _deliver_message(session_factory, snapshot, token, bot_client)
+    if snapshot["kind"] == "confirm_question":
+        return await _deliver_question(session_factory, snapshot, token, bot_client)
     logger.debug("A2A action %s pass_id=%s kind=%s task_id=%r attempt=%s",
                  snapshot["id"], snapshot["pass_id"], snapshot["kind"], snapshot["task_id"], snapshot["attempts"])
     if snapshot["kind"] == "poll_task":
         return await _poll_task(session_factory, snapshot, token)
+    if snapshot["kind"] == "confirm_response":
+        return await _deliver_confirmation_response(session_factory, snapshot, token)
     return await _deliver_task(session_factory, snapshot, token)
 
 
@@ -72,16 +87,50 @@ async def _deliver_message(session_factory, snapshot: dict, token: UUID, bot_cli
                 )
         else:
             delivered = await _send_botx_message(bot_client, snapshot)
-    except (TimeoutError, httpx.TimeoutException, CallbackNotReceivedError):
-        # BotX cannot deduplicate a retried send, so an unconfirmed message is not retried.
-        return await _finish_action(session_factory, snapshot, token, "uncertain", "timeout")
     except Exception as exc:  # noqa: BLE001 - any failure must be recorded, not crash the loop
+        if isinstance(exc, (TimeoutError, httpx.TimeoutException, CallbackNotReceivedError)) and not (
+            snapshot["kind"] == "confirm_question" and isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout))
+        ):
+            # BotX cannot deduplicate a send whose outcome is unknown.
+            return await _finish_action(session_factory, snapshot, token, "uncertain", "timeout")
         error = f"{type(exc).__name__}: {exc}"[:2000]
+        if snapshot["kind"] == "confirm_question":
+            rejected = isinstance(exc, InvalidBotXStatusCodeError) and 400 <= exc.response.status_code < 500
+            not_connected = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+            if not (rejected or not_connected):
+                return await _finish_action(session_factory, snapshot, token, "uncertain", error)
         if snapshot["attempts"] < settings.agent_message_max_attempts:
             logger.warning("Agent action %s send failed (attempt %s): %s", snapshot["id"], snapshot["attempts"], error)
             return await _reschedule_action(session_factory, snapshot, token, error, min(2 ** (snapshot["attempts"] - 1), 60))
         return await _finish_action(session_factory, snapshot, token, "failed", error)
-    return await _finish_action(session_factory, snapshot, token, "completed", None, _uuid(delivered))
+    delivered_id = _uuid(delivered)
+    if snapshot["kind"] == "confirm_question" and delivered_id is None:
+        return await _finish_action(session_factory, snapshot, token, "uncertain", "missing_message_id")
+    return await _finish_action(session_factory, snapshot, token, "completed", None, delivered_id)
+
+
+def _pause_key(snapshot: dict) -> tuple[str, UUID]:
+    return snapshot["task_id"], UUID(snapshot["payload"]["pause_id"])
+
+
+async def _deliver_question(session_factory, snapshot: dict, token: UUID, bot_client) -> bool:
+    async with session_factory.begin() as session:
+        action = await _locked_action(session, snapshot, token)
+        if action is None:
+            return True
+        status = await session.scalar(select(AgentTask.status).where(
+            AgentTask.task_id == snapshot["task_id"],
+        ).with_for_update())
+        pause = await session.get(AgentConfirmation, _pause_key(snapshot))
+        if (
+            pause is None or status != "submitted" or pause.closed_at is not None
+            or pause.expires_at.replace(tzinfo=UTC) <= _now() or pause.question_message_id is not None
+        ):
+            action.status, action.lock_token, action.locked_at = "completed", None, None
+            action.last_error, action.completed_at = None, _now()
+            return True
+        action.payload = action.payload | {"send_started": True}
+    return await _deliver_message(session_factory, snapshot, token, bot_client)
 
 
 async def _send_botx_message(bot_client, snapshot: dict) -> UUID | None:
@@ -105,7 +154,9 @@ async def _send_botx_message(bot_client, snapshot: dict) -> UUID | None:
 
 async def _task_client(session_factory, task_id: str, endpoint: str | None = None) -> tuple[AgentTask, A2AClient]:
     async with session_factory() as session:
-        task = await session.scalar(select(AgentTask).where(AgentTask.task_id == task_id))
+        task = await session.scalar(select(AgentTask).options(
+            undefer(AgentTask.confirmation_bearer),
+        ).where(AgentTask.task_id == task_id))
         target, system = None, None
         if task and task.a2a_target is not None:
             target = await session.get(ExternalA2AAgent, task.a2a_target["id"])
@@ -136,6 +187,8 @@ async def _task_client(session_factory, task_id: str, endpoint: str | None = Non
         connection = ExternalSystem.from_record(system)
     else:
         raise TaskSubmissionRejected("portal_not_configured", "Внешняя система A2A не настроена для этого поручения.", 404)
+    if task.confirmation_bearer is not None:
+        connection = replace(connection, auth_type="bearer", _token=task.confirmation_bearer)
     try:
         allow_custom_path = task.a2a_target is not None or (system is not None and system.protocol == "a2a")
         client = A2AClient(connection, allow_custom_path=allow_custom_path)
@@ -147,6 +200,7 @@ async def _task_client(session_factory, task_id: str, endpoint: str | None = Non
                 raise TaskSubmissionRejected("a2a_target_unavailable", "Адрес приёма поручения A2A изменился.", 404)
     except ValueError as exc:
         raise TaskSubmissionRejected("portal_not_configured", str(exc), 422) from exc
+    endpoint = task.confirmation_endpoint or endpoint
     if endpoint is not None:
         # Already submitted tasks poll the URL used for POST as long as it still matches the connection.
         if endpoint not in (client.url, connection.url):
@@ -155,12 +209,35 @@ async def _task_client(session_factory, task_id: str, endpoint: str | None = Non
     return task, client
 
 
+async def _select_confirmation_mode(
+    session_factory, snapshot: dict, token: UUID, task: AgentTask, client: A2AClient,
+) -> bool:
+    if not snapshot["payload"].get("confirmation_eligible"):
+        return True
+    async with session_factory.begin() as session:
+        action = await _locked_action(session, snapshot, token)
+        stored = await session.get(AgentTask, task.id, with_for_update=True)
+        if action is None or stored is None or stored.status != "pending":
+            return False
+        stored.allow_confirmation = task.allow_confirmation = (
+            client.system.a2a_confirmation_enabled and client.system.auth_type == "bearer"
+        )
+        if stored.allow_confirmation:
+            stored.confirmation_endpoint = client.url
+            stored.confirmation_bearer = client.system.token
+        # The selection and the credentials survive a lost response or a worker restart.
+        action.payload = {key: value for key, value in action.payload.items() if key != "confirmation_eligible"}
+    return True
+
+
 async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
     logger.info("A2A submission started pass_id=%s action_id=%s task_id=%r attempt=%s",
                 snapshot["pass_id"], snapshot["id"], snapshot["task_id"], snapshot["attempts"])
     stage = "resolve_connection"
     try:
         task, client = await _task_client(session_factory, snapshot["task_id"])
+        if not await _select_confirmation_mode(session_factory, snapshot, token, task, client):
+            return await _finish_action(session_factory, snapshot, token, "completed", None)
         recovered = False
         if snapshot["payload"].get("recover_before_polling"):
             stage = "recover_poll"
@@ -270,12 +347,78 @@ async def _poll_task(session_factory, snapshot: dict, token: UUID) -> bool:
         current = await session.get(AgentTask, task.id, with_for_update=True)
         action.lock_token, action.locked_at, action.last_error = None, None, None
         if current is not None and current.status == "submitted":
-            if result is None:
+            if not isinstance(result, A2ATaskOutcome):
+                if current.allow_confirmation:
+                    pause = result.confirmation if isinstance(result, A2AWaitingConfirmation) else None
+                    await close_pauses(session, current.task_id, pause.pause_id if pause else None)
+                    if pause is not None:
+                        await queue_confirmation(session, current, action, pause)
                 action.status, action.attempts = "pending", 0
                 action.next_attempt_at = _now() + timedelta(seconds=settings.agent_task_poll_seconds)
                 return True
             await accept_result(session, task.external_system_id, result)
         action.status, action.completed_at = "completed", _now()
+    return True
+
+
+async def _deliver_confirmation_response(session_factory, snapshot: dict, token: UUID) -> bool:
+    key = _pause_key(snapshot)
+    async with session_factory() as session:
+        pause = await session.get(AgentConfirmation, key)
+    if pause is None or pause.decision_event_id is None:
+        return await _finish_action(session_factory, snapshot, token, "failed", "confirmation_missing")
+    error = notice = None
+    reconcile = False
+    try:
+        task, client = await _task_client(session_factory, key[0])
+        if (
+            task.external_system_id != pause.external_system_id
+            or task.confirmation_endpoint is None or task.confirmation_bearer is None
+        ):
+            raise TaskSubmissionRejected("confirmation_route_changed", "Маршрут подтверждения изменился.", 404)
+        await client.respond(task.task_id, {
+            "event_id": str(pause.decision_event_id), "pause_id": str(pause.pause_id), "value": pause.decision_value,
+        })
+        reconcile = True
+    except TaskSubmissionRejected as exc:
+        error = f"{exc.code}: HTTP {exc.status_code}"
+        reconcile = exc.status_code == 409
+        if exc.status_code == 422:
+            notice = "Portal отклонил формат ответа на подтверждение операции."
+        elif not reconcile:
+            notice = "Не удалось передать ответ на подтверждение операции в Portal."
+    except (httpx.HTTPError, ValueError) as exc:
+        error = type(exc).__name__
+        if snapshot["attempts"] < settings.agent_task_max_attempts:
+            delay = min(5 * 2 ** (snapshot["attempts"] - 1), 3600)
+            return await _reschedule_action(session_factory, snapshot, token, error, delay)
+        notice = "Не удалось получить подтверждение доставки ответа от Portal."
+    async with session_factory.begin() as session:
+        action = await _locked_action(session, snapshot, token)
+        if action is None:
+            return True
+        task = await session.scalar(select(AgentTask).where(AgentTask.task_id == key[0]).with_for_update())
+        if task is not None:
+            current = await session.get(AgentConfirmation, key)
+            if current is not None:
+                now = _now()
+                current.decision_finished_at = now
+                current.closed_at = current.closed_at or now
+                await clear_finished_bearer(session, task)
+                if notice is not None:
+                    session.add(AgentAction(
+                        pass_id=action.pass_id, conversation_id=task.conversation_id, kind="send_message",
+                        dedup_key=f"confirm-error:{current.decision_event_id}", task_id=task.task_id,
+                        bot_id=task.bot_id, chat_id=task.chat_id,
+                        payload={"text": notice, "reply_to_message_id": str(current.question_message_id)},
+                    ))
+        action.status, action.lock_token, action.locked_at = ("failed" if error else "completed"), None, None
+        action.last_error, action.completed_at = error, _now()
+    if reconcile:
+        async with session_factory.begin() as session:
+            await session.execute(update(AgentAction).where(
+                AgentAction.task_id == key[0], AgentAction.kind == "poll_task", AgentAction.status == "pending",
+            ).values(next_attempt_at=_now()))
     return True
 
 
@@ -314,6 +457,8 @@ async def _reschedule_action(session_factory, snapshot: dict, token: UUID, error
             return True
         action.status, action.lock_token, action.locked_at = "pending", None, None
         action.next_attempt_at, action.last_error = _now() + timedelta(seconds=delay), error
+        if action.kind == "confirm_question":
+            action.payload = action.payload | {"send_started": False}
     return True
 
 
@@ -327,6 +472,10 @@ async def _finish_action(session_factory, snapshot: dict, token: UUID, status: s
         action.last_error, action.completed_at = error, _now()
         if delivered is not None:
             action.delivered_message_id = delivered
+            if action.kind == "confirm_question":
+                pause = await session.get(AgentConfirmation, _pause_key(snapshot))
+                if pause is not None:
+                    pause.question_message_id = delivered
             if action.message_ref:
                 outgoing = await session.get(AgentMessage, action.message_ref)
                 if outgoing is not None:
@@ -349,6 +498,8 @@ async def retry_action(session, action_id: int) -> AgentAction:
         raise HTTPException(404, "Действие не найдено.")
     if action.status not in {"failed", "uncertain"}:
         raise HTTPException(409, "Повторить можно только неудачное или неподтверждённое действие.")
+    if action.kind == "confirm_response" or (action.kind == "confirm_question" and action.status == "uncertain"):
+        raise HTTPException(409, "Повтор этого действия подтверждения недоступен.")
     if action.task_id:
         task = await session.scalar(select(AgentTask).where(AgentTask.task_id == action.task_id).with_for_update())
         if task is not None and task.status == "delivery_failed":
@@ -358,6 +509,8 @@ async def retry_action(session, action_id: int) -> AgentAction:
             if task is not None and task.status == "poll_failed":
                 task.status, task.result, task.finished_at = "submitted", None, None
     action.status, action.lock_token, action.locked_at = "pending", None, None
+    if action.kind == "confirm_question":
+        action.payload = action.payload | {"send_started": False}
     action.next_attempt_at = _now()
     return action
 

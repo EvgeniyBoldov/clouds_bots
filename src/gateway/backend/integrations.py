@@ -19,6 +19,9 @@ EXTERNAL_SLUG_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
 A2A_SOURCE_PART = r"[a-z0-9][a-z0-9_-]{0,47}"
 A2A_SOURCE_PATTERN = rf"^{A2A_SOURCE_PART}(:{A2A_SOURCE_PART})?$"
 _AUTHORIZATION_SCHEMES = {"bearer": "Bearer", "token": "Token", "basic": "Basic"}
+# Outbound timeout for a configured REST/A2A route. Kept as a module constant
+# with the historical value; A2A and BotX clients carry their own timeouts.
+_EXTERNAL_REQUEST_TIMEOUT_SECONDS = 10.0
 
 
 def encode_basic_credentials(value: str) -> str:
@@ -49,6 +52,7 @@ class ExternalSystem:
     protocol: ExternalProtocol | None = None
     verify_tls: bool = True
     source: str | None = None
+    a2a_confirmation_enabled: bool = False
 
     @property
     def token(self) -> str | None:
@@ -82,6 +86,7 @@ class ExternalSystem:
             record.protocol,
             verify_tls=record.verify_tls,
             source=record.a2a_source if source is None else source,
+            a2a_confirmation_enabled=record.a2a_confirmation_enabled,
         )
 
     @property
@@ -132,7 +137,10 @@ class ExternalSystem:
         client = http_clients.get_client(verify=self.effective_verify_tls, trust_env=False)
         response = await observe_http(
             self.protocol or "rest", method, "Настроенный маршрут API",
-            client.request(method, url, headers=headers, json=json, timeout=10),
+            client.request(
+                method, url, headers=headers, json=json,
+                timeout=_EXTERNAL_REQUEST_TIMEOUT_SECONDS,
+            ),
             integration_id=self.id,
         )
         return response.raise_for_status()

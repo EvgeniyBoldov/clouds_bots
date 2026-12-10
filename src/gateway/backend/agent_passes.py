@@ -11,7 +11,7 @@ from sqlalchemy import select, update
 
 from ..bots.base import get_template
 from .a2a import TASK_ID_PREFIX
-from .agent_common import MAX_MESSAGE_CHARS, MAX_TASK_CHARS, _now, logger
+from .agent_common import MAX_MESSAGE_CHARS, MAX_TASK_CHARS, _now, _uuid, logger
 from .agent_locks import _locked_event
 from .config import settings
 from .identity import local_time_facts, mention_tag, safe_timezone, strip_foreign_mentions
@@ -298,7 +298,7 @@ def _initiator_timezone(snapshot: dict, conversation: AgentConversation) -> str 
 
 
 async def commit_decision(session_factory, snapshot: dict, token: UUID,
-                          decision: AgentDecision, model: str | None) -> bool:
+                          decision: AgentDecision, model: str | None, *, preserve_schedule: bool = False) -> bool:
     """Finish the event, store the decision, update the schedule and queue actions in one transaction."""
     now = _now()
     queued_task_id = None
@@ -361,20 +361,19 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
         pass_.decision = decision.model_dump(mode="json", exclude=exclude)
         delivery_bot_id = conversation.bot_id or conversation.internal_bot_id
 
-        # Every decision replaces the previous schedule; null clears it.
-        conversation.schedule_version += 1
-        if decision.next_wake_at is not None:
+        # Model decisions replace the schedule; confirmation notices leave it in place.
+        if not preserve_schedule:
+            conversation.schedule_version += 1
             conversation.next_wake_at = decision.next_wake_at
-            conversation.initiator_huid = _initiator(snapshot, conversation)
-            session.add(AgentEvent(
-                conversation_id=conversation.conversation_id, kind="timer",
-                source_key=f"timer:{conversation.conversation_id}:{conversation.schedule_version}",
-                not_before=decision.next_wake_at,
-                payload={"schedule_version": conversation.schedule_version,
-                         "wake_at": decision.next_wake_at.isoformat()},
-            ))
-        else:
-            conversation.next_wake_at = None
+            if decision.next_wake_at is not None:
+                conversation.initiator_huid = _initiator(snapshot, conversation)
+                session.add(AgentEvent(
+                    conversation_id=conversation.conversation_id, kind="timer",
+                    source_key=f"timer:{conversation.conversation_id}:{conversation.schedule_version}",
+                    not_before=decision.next_wake_at,
+                    payload={"schedule_version": conversation.schedule_version,
+                             "wake_at": decision.next_wake_at.isoformat()},
+                ))
 
         if decision.message is not None:
             outgoing = AgentMessage(
@@ -396,6 +395,11 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
                 logger.warning("A2A task not queued pass_id=%s event_id=%s reason=missing_initiator",
                                pass_.id, event.id)
             else:
+                confirmation_eligible = (
+                    a2a_target is None and snapshot["kind"] == "message"
+                    and conversation.bot_id is not None and event.payload.get("chat_type") in {"personal", "group"}
+                    and _uuid(initiator) is not None and _uuid(event.payload.get("message_id")) is not None
+                )
                 task = AgentTask(
                     task_id=f"{TASK_ID_PREFIX}{uuid4().hex}", conversation_id=conversation.conversation_id,
                     internal_bot_id=conversation.internal_bot_id, bot_id=delivery_bot_id,
@@ -416,7 +420,8 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
                 session.add(AgentAction(
                     pass_id=pass_.id, conversation_id=conversation.conversation_id, kind="submit_task",
                     dedup_key=f"task:{task.task_id}", task_id=task.task_id,
-                    bot_id=delivery_bot_id, chat_id=conversation.chat_id, payload={},
+                    bot_id=delivery_bot_id, chat_id=conversation.chat_id,
+                    payload={"confirmation_eligible": True} if confirmation_eligible else {},
                 ))
         event.status, event.lock_token, event.locked_at, event.processed_at = "done", None, None, now
     if queued_task_id is not None:

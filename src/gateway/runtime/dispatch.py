@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from .. import db
 from ..backend import metrics
+from ..backend.agent_confirmations import admit_confirmation_reply
 from ..backend.chats import template_chat_settings
 from ..backend.config import settings
 from ..backend.integrations import (
@@ -225,6 +226,9 @@ def _reply_text(
 async def dispatch_internal_bot_message(
     bot_record: InternalBot, request: HandlerRequest, *, session
 ) -> str:
+    confirmation = await admit_confirmation_reply(db.Session, request)
+    if confirmation is not None:
+        return confirmation
     backend = get_template(bot_record.template_id)
     handler_class = backend.bot_class if backend else BaseBot
     command_name = handler_class.command_name(request)

@@ -34,6 +34,8 @@ async def clear_chat_history(request: HandlerRequest) -> str:
     bot_id, chat_id = uuid.UUID(request.bot_id), uuid.UUID(request.chat_id)
     confirmation = "История чата на платформе очищена."
     async with db.Session.begin() as session:
+        # In a personal chat the ingress already required a "use" grant before
+        # the message was queued, so the command needs no second check here.
         if request.chat_type == "group":
             if request.internal_bot_id is None:
                 return "У вас нет права очищать историю этого чата."
@@ -50,13 +52,16 @@ async def clear_chat_history(request: HandlerRequest) -> str:
         if test_chat:
             chat = await session.get(BotTestChat, chat_id, with_for_update=True)
             if chat is None or chat.internal_bot_id != bot_id:
-                return confirmation
+                # The test chat was deleted or belongs to another bot: there is
+                # nothing to clear, so do not claim success.
+                return "История чата не найдена."
         else:
             inbound = await session.scalar(select(InboundEvent).where(
                 InboundEvent.bot_id == bot_id, InboundEvent.chat_id == chat_id,
                 InboundEvent.message_id == request.message_id,
             ).with_for_update())
             if inbound is not None and inbound.payload.get("history_cleared"):
+                # The same /clear callback was already processed; confirm idempotently.
                 return confirmation
 
         scope = (Message.bot_id == bot_id, Message.chat_id == chat_id)
@@ -72,7 +77,7 @@ async def clear_chat_history(request: HandlerRequest) -> str:
             cutoff = Message.created_at <= inbound.created_at
         else:
             # The test chat command itself is removed on the first execution.
-            return confirmation
+            return "История чата не найдена."
 
         await session.execute(delete(Message).where(*scope, cutoff))
         conversation = await session.get(
@@ -82,6 +87,13 @@ async def clear_chat_history(request: HandlerRequest) -> str:
             await session.execute(delete(AgentMessage).where(
                 AgentMessage.conversation_id == conversation.conversation_id,
             ))
+            # Reset the dialog state along with the history: replying to a
+            # now-deleted message would fail, and a scheduled timer would fire
+            # with an empty transcript. Bumping the schedule version makes
+            # pending timer events skip (see process_next_event).
+            conversation.reply_to_message_id = None
+            conversation.next_wake_at = None
+            conversation.schedule_version += 1
         if inbound is not None:
             inbound.payload = {**inbound.payload, "history_cleared": True}
     return confirmation

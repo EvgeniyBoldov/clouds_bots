@@ -210,6 +210,7 @@ class NotificationIntegrationRequest(BaseModel):
     outbound_token: SecretStr | None = None
     verify_tls: bool = True
     a2a_source: str | None = Field(default=None, pattern=A2A_SOURCE_PATTERN)
+    a2a_confirmation_enabled: bool = False
     # Confirms deleting the system's A2A agents when the protocol leaves A2A.
     delete_a2a_agents: bool = False
 

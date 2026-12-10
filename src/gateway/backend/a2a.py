@@ -6,10 +6,10 @@ import logging
 import time
 from typing import Any, Literal
 from urllib.parse import quote
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 from . import http_clients
 from .agent_common import logger
@@ -36,7 +36,20 @@ class AcceptedTask(BaseModel):
 class A2APendingTask(BaseModel):
     task_id: str
     conversation_id: str
-    status: Literal["queued", "running", "waiting_timer", "waiting_input", "waiting_confirmation"]
+    status: Literal["queued", "running", "waiting_timer", "waiting_input"]
+
+
+class A2AConfirmation(BaseModel):
+    pause_id: UUID
+    question: str = Field(min_length=1)
+    expires_at: AwareDatetime
+
+
+class A2AWaitingConfirmation(BaseModel):
+    task_id: str
+    conversation_id: str
+    status: Literal["waiting_confirmation"]
+    confirmation: A2AConfirmation
 
 
 class A2ATaskOutcome(BaseModel):
@@ -78,6 +91,8 @@ class A2AResult(A2ATaskOutcome):
 
     @model_validator(mode="after")
     def validate_result_text(self) -> A2AResult:
+        if self.status not in A2A_TERMINAL_STATUSES:
+            raise ValueError("A2A callbacks require a terminal status")
         text = (self.result or {}).get("text")
         if self.status == "succeeded" and not (isinstance(text, str) and text.strip()):
             raise ValueError("A succeeded task requires result.text")
@@ -150,6 +165,8 @@ class A2AClient:
             stage = "send"
             logger.info("A2A request %s %s task_id=%r", method, url, task_id)
             route = "/api/v1/a2a/tasks" if method == "POST" else "/api/v1/a2a/tasks/{task_id}"
+            if request.url.path.endswith("/responses"):
+                route = "/api/v1/a2a/tasks/{task_id}/responses"
             if A2A_TASKS_PATH not in request.url.path:
                 route = "Настроенный маршрут A2A"
             response = await observe_http(
@@ -204,8 +221,23 @@ class A2AClient:
             raise TaskSubmissionRejected(code or "rejected", detail, response.status_code)
         response.raise_for_status()
 
-    async def poll(self, task_id: str, conversation_id: str) -> A2ATaskOutcome | None:
-        url = f"{self.url.rstrip('/')}/{quote(task_id, safe='')}"
+    def _task_url(self, task_id: str) -> str:
+        return f"{self.url.rstrip('/')}/{quote(task_id, safe='')}"
+
+    async def respond(self, task_id: str, payload: dict) -> None:
+        response = await self._request("POST", f"{self._task_url(task_id)}/responses", task_id, payload=payload)
+        if response.status_code == 202:
+            if AcceptedTask.model_validate(response.json()).task_id != task_id:
+                raise ValueError("Исполнитель A2A подтвердил другое поручение.")
+            return
+        if 400 <= response.status_code < 500 and response.status_code != 429:
+            raise TaskSubmissionRejected(_error_code(response) or "a2a_response_rejected",
+                                         _safe_detail(response), response.status_code)
+        response.raise_for_status()
+        raise ValueError(f"Ожидается HTTP 202 при доставке подтверждения, получен HTTP {response.status_code}.")
+
+    async def poll(self, task_id: str, conversation_id: str) -> A2ATaskOutcome | A2AWaitingConfirmation | None:
+        url = self._task_url(task_id)
         response = await self._request("GET", url, task_id)
         if response.status_code in {401, 403, 404, 405, 410, 422}:
             raise TaskSubmissionRejected(_error_code(response) or "a2a_poll_rejected",
@@ -213,16 +245,24 @@ class A2AClient:
         response.raise_for_status()
         data = response.json()
         status = data.get("status") if isinstance(data, dict) else None
-        outcome = (A2ATaskOutcome.model_validate(data) if isinstance(status, str) and status in A2A_TERMINAL_STATUSES
-                   else A2APendingTask.model_validate(data))
+        if status == "waiting_confirmation":
+            outcome = A2AWaitingConfirmation.model_validate(data)
+        elif isinstance(status, str) and status in A2A_TERMINAL_STATUSES:
+            outcome = A2ATaskOutcome.model_validate(data)
+        else:
+            outcome = A2APendingTask.model_validate(data)
         if outcome.task_id != task_id or outcome.conversation_id != conversation_id:
             raise TaskSubmissionRejected("a2a_poll_mismatch", "Исполнитель A2A вернул данные другого поручения.", 200)
-        return outcome if isinstance(outcome, A2ATaskOutcome) else None
+        return None if isinstance(outcome, A2APendingTask) else outcome
 
 
 def _error_code(response: httpx.Response) -> str | None:
     try:
-        detail = response.json().get("detail")
+        body = response.json()
+        code = body.get("code")
+        if isinstance(code, str):
+            return code
+        detail = body.get("detail")
     except (ValueError, AttributeError):
         return None
     return detail.get("code") if isinstance(detail, dict) else None
@@ -266,6 +306,8 @@ def task_payload(
     }
     if source is not None:
         body["source"] = source
+    if task.allow_confirmation:
+        body["allow_confirmation"] = True
     agent_slug = (task.a2a_target or {}).get("slug")
     if agent_slug:
         # Identifies the selected agent inside the external system.

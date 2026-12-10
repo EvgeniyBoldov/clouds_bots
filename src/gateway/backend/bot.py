@@ -175,7 +175,8 @@ async def incoming_message(message: IncomingMessage, bot: Bot) -> None:
             )
             can_dispatch = grant_id is not None
             if personal and not can_dispatch:
-                _drop("no_grant", bot_id=bot_id, chat_id=chat_id, message_id=message_id)
+                _drop("no_grant", bot_id=bot_id, chat_id=chat_id, message_id=message_id,
+                      level=logging.INFO)
                 return
         await lock_chat(session, bot_id, user_huid or chat_id)
         prior = await session.scalar(select(InboundEvent).where(InboundEvent.bot_id == bot_id, InboundEvent.message_id == message_id))

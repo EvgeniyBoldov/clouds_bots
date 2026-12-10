@@ -20,13 +20,14 @@ def test_external_system_from_record_maps_every_connection_field():
     record = SimpleNamespace(
         id=7, name="Portal", outbound_url="https://portal.test/api", outbound_auth_type="bearer",
         outbound_token="secret", slug="portal", protocol="a2a", verify_tls=False,
-        a2a_source="ml:portal",
+        a2a_source="ml:portal", a2a_confirmation_enabled=True,
     )
     system = ExternalSystem.from_record(record)
     assert (
         system.id, system.name, system.url, system.auth_type, system.token, system.slug,
         system.protocol, system.verify_tls, system.source,
     ) == (7, "Portal", "https://portal.test/api", "bearer", "secret", "portal", "a2a", False, "ml:portal")
+    assert system.a2a_confirmation_enabled is True
     assert ExternalSystem.from_record(SimpleNamespace(outbound_url=None)) is None
     override = ExternalSystem.from_record(record, url="https://other.test/tasks", source="other")
     assert override.url == "https://other.test/tasks" and override.source == "other"

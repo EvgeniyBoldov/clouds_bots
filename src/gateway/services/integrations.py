@@ -181,6 +181,8 @@ def update_outbound_settings(row: NotificationIntegration, req: NotificationInte
         row.verify_tls = req.verify_tls
     if "a2a_source" in req.model_fields_set:
         row.a2a_source = req.a2a_source
+    if "a2a_confirmation_enabled" in req.model_fields_set:
+        row.a2a_confirmation_enabled = req.a2a_confirmation_enabled
 
 
 def validate_a2a_connection(row: NotificationIntegration, *, validate_path: bool = False):
