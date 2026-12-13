@@ -335,13 +335,14 @@ class AgentConversation(Base):
     chat_type: Mapped[str] = mapped_column(String(16))
     next_wake_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     schedule_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    context_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     initiator_huid: Mapped[str | None] = mapped_column(String(200), nullable=True)
     initiator_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     # The last initiator's device zone; the model gets wall-clock facts in it.
     timezone: Mapped[str | None] = mapped_column(String(64), nullable=True)
     reply_to_message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    __table_args__ = (UniqueConstraint("agent_id", "chat_id"), Index("ix_agent_conversations_wake", "next_wake_at"))
+    __table_args__ = (Index("ix_agent_conversations_wake", "next_wake_at"),)
 
 
 class AgentEvent(Base):
@@ -349,6 +350,7 @@ class AgentEvent(Base):
     __tablename__ = "agent_events"
     id: Mapped[int] = mapped_column(primary_key=True)
     conversation_id: Mapped[str] = mapped_column(ForeignKey("agent_conversations.conversation_id", ondelete="CASCADE"))
+    context_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     source_key: Mapped[str] = mapped_column(String(320), unique=True)
     kind: Mapped[str] = mapped_column(String(16))
     payload: Mapped[dict] = mapped_column(JSONB)
@@ -375,7 +377,7 @@ class AgentPass(Base):
     prompt_revision: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(16), server_default="processing")
     attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    model: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(255), nullable=True)
     decision: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -430,6 +432,7 @@ class AgentTask(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     task_id: Mapped[str] = mapped_column(String(255), unique=True)
     conversation_id: Mapped[str] = mapped_column(ForeignKey("agent_conversations.conversation_id", ondelete="CASCADE"))
+    context_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     internal_bot_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
     bot_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
     chat_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))

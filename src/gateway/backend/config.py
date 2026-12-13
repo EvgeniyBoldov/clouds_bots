@@ -69,7 +69,7 @@ class Settings(BaseSettings):
     agent_llm_temperature: float = Field(default=0.2, ge=0)
     agent_history_max_messages: int = Field(default=100, ge=1)
     agent_history_max_chars: int = Field(default=24000, ge=1000)
-    # Must exceed the worst case of one pass (LLM attempts × timeout + backoff).
+    # Live passes renew their lease; abandoned claims become recoverable after this interval.
     agent_lock_stale_seconds: float = Field(default=300.0, gt=0)
     agent_message_max_attempts: int = Field(default=3, ge=1)
     agent_event_max_attempts: int = Field(default=5, ge=1)

@@ -5,6 +5,7 @@ import asyncio
 import time
 
 from .agent_common import logger
+from .agent_passes import AgentDecision
 from .config import settings
 from .llm_client import (
     LLMErrorCode,
@@ -47,11 +48,7 @@ def make_llm(record: AgentLLM) -> OpenAICompatibleLLM:
 
 
 async def check_llm(record: AgentLLM) -> dict:
-    """Probe the connection with a minimal completion through the runtime adapter.
-
-    Mirrors the portal's ``ModelHealthChecker``: a 429 proves that the route, the model
-    and the credentials are valid, so it is reported as degraded rather than unavailable.
-    """
+    """Probe the structured output contract used by the agent runtime."""
     started = time.monotonic()
 
     def latency() -> int:
@@ -67,10 +64,12 @@ async def check_llm(record: AgentLLM) -> dict:
         for attempt in range(max_retries + 1):
             try:
                 async with asyncio.timeout(client.timeout):
-                    response = await client.chat(
-                        [{"role": "user", "content": "Hi"}], params={"max_tokens": 8},
+                    response, model = await client.structured_with_model(
+                        [{"role": "user", "content": 'Return one JSON object {"message":"ok"}.'}],
+                        AgentDecision.model_json_schema(),
                         log_context={"llm_id": record.id, "check_attempt": attempt + 1},
                     )
+                    AgentDecision.model_validate(response)
             except TimeoutError:
                 error = LLMProviderError(LLMErrorCode.TIMEOUT, "LLM provider timed out", retryable=True)
             except LLMNotConfiguredError as exc:
@@ -79,8 +78,13 @@ async def check_llm(record: AgentLLM) -> dict:
                 if exc.code is LLMErrorCode.RATE_LIMITED:
                     return {"status": "degraded", "latency_ms": latency(), "warning": exc.safe_message}
                 error = exc
+            except (LLMOutputError, ValueError):
+                error = LLMProviderError(
+                    LLMErrorCode.UPSTREAM, "LLM provider returned an invalid structured agent decision",
+                    retryable=True,
+                )
             else:
-                return {"status": "healthy", "latency_ms": latency(), "model": response["model"]}
+                return {"status": "healthy", "latency_ms": latency(), "model": model}
 
             if not error.retryable or attempt == max_retries:
                 return {"status": "unavailable", "latency_ms": latency(), "error": describe_error(error)}

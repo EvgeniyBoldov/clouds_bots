@@ -48,8 +48,9 @@ test_migrations:
     POSTGRES_USER: ci
     POSTGRES_DB: ci
     GATEWAY_DATABASE_URL: postgresql+asyncpg://ci:ci@postgres:5432/ci
+    GATEWAY_TEST_MIGRATIONS_POSTGRES: postgresql+asyncpg://ci:ci@postgres:5432/ci
   script:
-    - pip install --no-cache-dir .
+    - pip install --no-cache-dir '.[dev]'
     - |
       python - <<'PY'
       import socket
@@ -66,6 +67,7 @@ test_migrations:
       PY
     - alembic upgrade head
     - alembic check
+    - python -m pytest -q tests/test_migrations.py
     - alembic downgrade base
     - alembic upgrade head
     - alembic check

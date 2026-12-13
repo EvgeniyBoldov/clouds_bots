@@ -7,12 +7,12 @@ from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import select, update
+from sqlalchemy import func, or_, select, update
 
 from ..bots.base import get_template
 from .a2a import TASK_ID_PREFIX
 from .agent_common import MAX_MESSAGE_CHARS, MAX_TASK_CHARS, _now, _uuid, logger
-from .agent_locks import _locked_event
+from .agent_locks import _locked_event, dialog_binding_matches
 from .config import settings
 from .identity import local_time_facts, mention_tag, safe_timezone, strip_foreign_mentions
 from .llm_client import LLMOutputError, LLMProviderError
@@ -50,7 +50,7 @@ PROTOCOL = (
 
 
 class AgentTaskInput(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     text: str = Field(min_length=1, max_length=MAX_TASK_CHARS)
     target: int | None = Field(default=None, strict=True, ge=1, le=2_147_483_647)
@@ -66,7 +66,7 @@ class AgentTaskInput(BaseModel):
 class AgentDecision(BaseModel):
     """Structured LLM output: every field is optional, see CLOUDS_TZ.md."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     message: str | None = Field(default=None, max_length=MAX_MESSAGE_CHARS)
     next_wake_at: datetime | None = None
@@ -102,7 +102,7 @@ async def run_pass(session_factory, llm, snapshot: dict) -> tuple[AgentDecision,
     async with session_factory() as session:
         revision = await session.get(AgentPromptRevision, (snapshot["agent_id"], snapshot["revision"]))
         transcript = await load_transcript(session, snapshot)
-        tasks = await load_tasks(session, snapshot["conversation_id"])
+        tasks = await load_tasks(session, snapshot["conversation_id"], snapshot["context_version"])
     if revision is None:
         raise RuntimeError("Pinned prompt revision is missing")
     messages = build_messages(
@@ -157,11 +157,14 @@ async def run_pass(session_factory, llm, snapshot: dict) -> tuple[AgentDecision,
 
 async def load_transcript(session, snapshot: dict) -> list[AgentMessage]:
     """Newest messages within the context budget, excluding the row of the current wake event."""
+    query = select(AgentMessage).where(AgentMessage.conversation_id == snapshot["conversation_id"])
+    if snapshot["kind"] == "message":
+        source_event = func.coalesce(AgentMessage.event_id, AgentPass.event_id)
+        query = query.outerjoin(AgentPass, AgentPass.id == AgentMessage.pass_id).where(
+            or_(source_event.is_(None), source_event < snapshot["event_id"]),
+        )
     rows = (await session.scalars(
-        select(AgentMessage)
-        .where(AgentMessage.conversation_id == snapshot["conversation_id"])
-        .order_by(AgentMessage.id.desc())
-        .limit(settings.agent_history_max_messages)
+        query.order_by(AgentMessage.id.desc()).limit(settings.agent_history_max_messages),
     )).all()
     selected: list[AgentMessage] = []
     budget = settings.agent_history_max_chars
@@ -175,12 +178,12 @@ async def load_transcript(session, snapshot: dict) -> list[AgentMessage]:
     return list(reversed(selected))
 
 
-async def load_tasks(session, conversation_id: str) -> list[AgentTask]:
+async def load_tasks(session, conversation_id: str, context_version: int | None = None) -> list[AgentTask]:
+    query = select(AgentTask).where(AgentTask.conversation_id == conversation_id)
+    if context_version is not None:
+        query = query.where(AgentTask.context_version == context_version)
     rows = (await session.scalars(
-        select(AgentTask)
-        .where(AgentTask.conversation_id == conversation_id)
-        .order_by(AgentTask.created_at.desc(), AgentTask.id.desc())
-        .limit(20)
+        query.order_by(AgentTask.created_at.desc(), AgentTask.id.desc()).limit(20),
     )).all()
     return list(reversed(rows))
 
@@ -195,15 +198,8 @@ def target_label(target: dict | None) -> dict | None:
 
 
 def sender_block(snapshot: dict) -> dict | None:
-    """Who the agent talks to: the author of a message event, else the dialog's last initiator."""
-    payload = snapshot["payload"]
-    if snapshot["kind"] == "message":
-        huid, name = payload.get("sender_id"), payload.get("sender_name")
-        # A callback without a name: the dialog remembers it for the same speaker.
-        if not name and huid == snapshot.get("initiator_huid"):
-            name = snapshot.get("initiator_name")
-    else:
-        huid, name = snapshot.get("initiator_huid"), snapshot.get("initiator_name")
+    """Identify the initiator pinned to this event."""
+    huid, name = snapshot.get("initiator_huid"), snapshot.get("initiator_name")
     if not huid:
         return None
     block = {"huid": huid, "name": name}
@@ -270,41 +266,13 @@ def build_messages(prompt: str, *, snapshot: dict, transcript: list[AgentMessage
     return messages
 
 
-def _initiator(snapshot: dict, conversation: AgentConversation) -> str | None:
-    """The confirmed initiator a new task runs on behalf of."""
-    if snapshot["kind"] == "message":
-        return snapshot["payload"].get("sender_id") or None
-    if snapshot["kind"] == "result":
-        return snapshot["payload"].get("initiator_huid") or None
-    # Timer: the initiator stored when the schedule was planned.
-    return conversation.initiator_huid or snapshot.get("initiator_huid")
-
-
-def _initiator_name(snapshot: dict, conversation: AgentConversation) -> str | None:
-    """The display name of the initiator _initiator() returns, when the gateway knows it."""
-    if snapshot["kind"] == "message":
-        return snapshot["payload"].get("sender_name") or None
-    if snapshot["kind"] == "result":
-        # The dialog remembers the name of its own initiator, not of whoever wrote last.
-        return conversation.initiator_name if snapshot["payload"].get("initiator_huid") == conversation.initiator_huid else None
-    return conversation.initiator_name
-
-
-def _initiator_timezone(snapshot: dict, conversation: AgentConversation) -> str | None:
-    """The initiator's device zone: their own for message wakes, else the dialog's last one."""
-    if snapshot["kind"] == "message":
-        return snapshot["payload"].get("sender_timezone") or None
-    return conversation.timezone
-
-
 async def commit_decision(session_factory, snapshot: dict, token: UUID,
                           decision: AgentDecision, model: str | None, *, preserve_schedule: bool = False) -> bool:
     """Finish the event, store the decision, update the schedule and queue actions in one transaction."""
     now = _now()
     queued_task_id = None
     async with session_factory.begin() as session:
-        agent = (await session.get(Agent, snapshot["agent_id"], with_for_update=True)
-                 if decision.task is not None else None)
+        agent = await session.get(Agent, snapshot["agent_id"], with_for_update=True)
         event = await _locked_event(session, snapshot, token)
         if event is None:
             logger.warning("Agent event %s lost its lock before the decision was saved", snapshot["event_id"])
@@ -315,7 +283,16 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
             event.status, event.lock_token = "failed", None
             event.error = "conversation_deleted" if conversation is None else "pass_missing"
             return True
-        initiator = _initiator(snapshot, conversation)
+        if (
+            conversation.context_version != event.context_version or conversation.agent_id != snapshot["agent_id"]
+            or not await dialog_binding_matches(session, agent, conversation)
+            or (event.kind == "timer" and event.payload.get("schedule_version") != conversation.schedule_version)
+        ):
+            event.status, event.error, event.processed_at = "skipped", "dialog_changed", now
+            event.lock_token, event.locked_at = None, None
+            pass_.status, pass_.finished_at = "skipped", now
+            return True
+        initiator = snapshot["initiator_huid"]
         a2a_target = None
         system_id = None
         work = None
@@ -347,6 +324,8 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
                 a2a_target = {"id": target.id, "name": target.name, "slug": target.slug,
                               "endpoint": target.endpoint}
                 if target.endpoint is None:
+                    if not target.slug:
+                        raise LLMOutputError("Для выбранного внешнего агента A2A не задан слаг.")
                     system = await session.get(NotificationIntegration, system_id)
                     if system is None or system.protocol != "a2a" or not system.outbound_url:
                         raise LLMOutputError("Внешняя система выбранного агента A2A не настроена.")
@@ -366,13 +345,20 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
             conversation.schedule_version += 1
             conversation.next_wake_at = decision.next_wake_at
             if decision.next_wake_at is not None:
-                conversation.initiator_huid = _initiator(snapshot, conversation)
                 session.add(AgentEvent(
                     conversation_id=conversation.conversation_id, kind="timer",
+                    context_version=conversation.context_version,
                     source_key=f"timer:{conversation.conversation_id}:{conversation.schedule_version}",
                     not_before=decision.next_wake_at,
-                    payload={"schedule_version": conversation.schedule_version,
-                             "wake_at": decision.next_wake_at.isoformat()},
+                    payload={
+                        "schedule_version": conversation.schedule_version,
+                        "wake_at": decision.next_wake_at.isoformat(), "initiator_huid": initiator,
+                        "initiator_name": snapshot["initiator_name"], "timezone": snapshot["timezone"],
+                        "identity": snapshot["payload"].get("identity"),
+                        "reply_to_message_id": (
+                            str(snapshot["reply_to_message_id"]) if snapshot["reply_to_message_id"] else None
+                        ),
+                    },
                 ))
 
         if decision.message is not None:
@@ -402,11 +388,12 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
                 )
                 task = AgentTask(
                     task_id=f"{TASK_ID_PREFIX}{uuid4().hex}", conversation_id=conversation.conversation_id,
+                    context_version=conversation.context_version,
                     internal_bot_id=conversation.internal_bot_id, bot_id=delivery_bot_id,
                     chat_id=conversation.chat_id, reply_to_message_id=snapshot["reply_to_message_id"],
-                    initiator_huid=initiator, initiator_name=_initiator_name(snapshot, conversation),
-                    initiator_timezone=_initiator_timezone(snapshot, conversation),
-                    initiator_identity=event.payload.get("identity") or None,
+                    initiator_huid=initiator, initiator_name=snapshot["initiator_name"],
+                    initiator_timezone=snapshot["timezone"],
+                    initiator_identity=snapshot["payload"].get("identity") or None,
                     pass_id=pass_.id, external_system_id=system_id, a2a_target=a2a_target, text=decision.task.text,
                     work_request_id=work.id if work else None,
                     referenced_context=(

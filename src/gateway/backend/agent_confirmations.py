@@ -176,6 +176,7 @@ async def admit_a2a_reply(session_factory, request: HandlerRequest) -> str | Non
         ).where(
             InternalBot.id == _uuid(request.internal_bot_id), InternalBot.botx_id == bot_id,
             AgentConversation.conversation_id == task.conversation_id,
+            AgentConversation.context_version == task.context_version,
         )) if task is not None else None
         if (
             task is None or task.status != "submitted" or task.pass_id is None

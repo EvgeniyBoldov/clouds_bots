@@ -1,6 +1,7 @@
 """Durable dialog events: registration, claiming, pass orchestration and retries."""
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -16,11 +17,11 @@ from .agent_confirmations import (
     close_pauses,
 )
 from .agent_llm import LLMRegistry, describe_error
-from .agent_locks import _locked_event
+from .agent_locks import _locked_event, dialog_binding_matches, renew_event_lock, reset_conversation
 from .agent_passes import AgentDecision, commit_decision, run_pass
 from .config import settings
 from .identity import display_name, safe_timezone
-from .llm_client import LLMOutputError
+from .llm_client import LLMErrorCode, LLMOutputError, LLMProviderError
 from .models import (
     Agent,
     AgentA2ATarget,
@@ -32,6 +33,7 @@ from .models import (
     AgentResult,
     AgentTask,
     ExternalA2AAgent,
+    InternalBot,
 )
 from .work_requests import find_chat_work
 
@@ -52,6 +54,10 @@ async def ensure_conversation(session, *, agent_id: int, internal_bot_id: UUID, 
         )
         session.add(conversation)
         await session.flush()
+    elif (conversation.agent_id, conversation.internal_bot_id) != (agent_id, internal_bot_id):
+        await reset_conversation(session, conversation)
+        conversation.agent_id, conversation.internal_bot_id = agent_id, internal_bot_id
+        conversation.chat_type = chat_type
     return conversation
 
 
@@ -77,23 +83,33 @@ async def record_message_event(session_factory, *, agent_id: int, internal_bot_i
     for attempt in (1, 2):
         try:
             async with session_factory.begin() as session:
+                agent = await session.get(Agent, agent_id, with_for_update=True)
+                if agent is None or agent.internal_bot_id != internal_bot_id:
+                    return False
+                if not test_chat and await session.scalar(select(InternalBot.botx_id).where(
+                    InternalBot.id == internal_bot_id,
+                )) != bot_id:
+                    return False
+                if await session.scalar(select(AgentEvent.id).where(AgentEvent.source_key == source_key)):
+                    return False
                 conversation = await ensure_conversation(
                     session, agent_id=agent_id, internal_bot_id=internal_bot_id, bot_id=bot_id,
                     chat_id=chat_id, chat_type=chat_type, test_chat=test_chat,
                 )
-                if await session.scalar(select(AgentEvent.id).where(AgentEvent.source_key == source_key)):
-                    return False
                 same_user = conversation.initiator_huid == user_id
                 # A later callback of the same speaker without a name keeps the known one.
                 sender_name = sender_name or (conversation.initiator_name if same_user else None)
                 payload["sender_name"] = sender_name
+                payload["sender_timezone"] = safe_timezone(
+                    sender_timezone, conversation.timezone if same_user else None,
+                )
                 conversation.reply_to_message_id = source_id
                 conversation.initiator_huid = user_id
                 conversation.initiator_name = sender_name
-                conversation.timezone = safe_timezone(sender_timezone, conversation.timezone)
+                conversation.timezone = payload["sender_timezone"]
                 event = AgentEvent(
                     conversation_id=conversation.conversation_id, source_key=source_key, kind="message",
-                    payload=payload, not_before=_now(),
+                    payload=payload, not_before=_now(), context_version=conversation.context_version,
                 )
                 session.add(event)
                 await session.flush()
@@ -109,12 +125,22 @@ async def record_message_event(session_factory, *, agent_id: int, internal_bot_i
     return False
 
 
-async def accept_result(session, integration_id: int, body: A2ATaskOutcome) -> None:
+def task_origin(task: AgentTask) -> dict:
+    return {
+        "initiator_huid": task.initiator_huid, "initiator_name": task.initiator_name,
+        "timezone": task.initiator_timezone, "identity": task.initiator_identity,
+        "reply_to_message_id": str(task.reply_to_message_id) if task.reply_to_message_id else None,
+    }
+
+
+async def accept_result(
+    session, integration_id: int, body: A2ATaskOutcome, *, bot_scope: UUID | None = None,
+) -> None:
     """Store the single terminal outcome of a task and wake the agent; raises 404/409 per contract."""
     task = await session.scalar(
         select(AgentTask).where(AgentTask.task_id == body.task_id).with_for_update()
     )
-    if task is None or task.external_system_id != integration_id:
+    if task is None or task.external_system_id != integration_id or (bot_scope is not None and task.bot_id != bot_scope):
         raise HTTPException(404, detail={"code": "task_not_found"})
     if body.conversation_id != task.conversation_id:
         raise HTTPException(409, detail={"code": "conversation_mismatch"})
@@ -139,9 +165,10 @@ async def accept_result(session, integration_id: int, body: A2ATaskOutcome) -> N
     ))
     session.add(AgentEvent(
         conversation_id=task.conversation_id, source_key=f"result:{task.task_id}:{body.event_id}",
+        context_version=task.context_version,
         kind="result", not_before=_now(), payload={
             "task_id": task.task_id, "event_id": body.event_id, "status": body.status,
-            "initiator_huid": task.initiator_huid, **outcome,
+            **task_origin(task), **outcome,
         },
     ))
 
@@ -210,14 +237,27 @@ async def process_next_event(session_factory, llm) -> bool:
         if conversation is None:
             event.status, event.lock_token, event.error = "failed", None, "conversation_deleted"
             return True
+        if event.context_version != conversation.context_version:
+            event.status, event.error, event.processed_at = "skipped", "dialog_reset", now
+            event.lock_token, event.locked_at = None, None
+            return True
         if event.kind == "timer" and event.payload.get("schedule_version") != conversation.schedule_version:
             # The schedule changed after this timer was planned; it is stale.
             event.status, event.lock_token, event.processed_at = "skipped", None, now
             logger.info("Agent timer %s skipped: schedule version changed", event.id)
             return True
+        if event.kind == "timer" and "initiator_huid" not in event.payload:
+            event.status, event.error, event.processed_at = "skipped", "timer_origin_missing", now
+            event.lock_token, event.locked_at = None, None
+            await session.execute(update(AgentConversation).where(
+                AgentConversation.conversation_id == conversation.conversation_id,
+                AgentConversation.schedule_version == conversation.schedule_version,
+            ).values(next_wake_at=None))
+            return True
         agent = await session.get(Agent, conversation.agent_id)
-        if agent is None:
-            event.status, event.lock_token, event.error = "failed", None, "agent_deleted"
+        if not await dialog_binding_matches(session, agent, conversation):
+            event.status, event.error, event.processed_at = "skipped", "dialog_binding_changed", now
+            event.lock_token, event.locked_at = None, None
             return True
         current = await session.scalar(select(AgentPass).where(AgentPass.event_id == event.id))
         if current is None:
@@ -247,14 +287,30 @@ async def process_next_event(session_factory, llm) -> bool:
                 {"id": target.id, "name": target.name, "description": target.description}
                 for target in await session.scalars(allowed)
             ]
+        payload = dict(event.payload)
+        if event.kind == "message":
+            origin = {
+                "initiator_huid": payload.get("sender_id"), "initiator_name": payload.get("sender_name"),
+                "timezone": payload.get("sender_timezone"), "reply_to_message_id": payload.get("message_id"),
+            }
+        else:
+            if event.kind == "result" and "reply_to_message_id" not in payload:
+                original = await session.scalar(select(AgentTask).where(
+                    AgentTask.task_id == payload.get("task_id"), AgentTask.conversation_id == event.conversation_id,
+                ))
+                if original is not None:
+                    payload.update(task_origin(original))
+            origin = {key: payload.get(key) for key in (
+                "initiator_huid", "initiator_name", "timezone", "reply_to_message_id",
+            )}
+        origin["reply_to_message_id"] = _uuid(origin["reply_to_message_id"])
         snapshot = {
             "event_id": event.id, "pass_id": current.id, "revision": current.prompt_revision,
-            "agent_id": agent.id, "kind": event.kind, "payload": dict(event.payload),
+            "context_version": event.context_version,
+            "agent_id": agent.id, "kind": event.kind, "payload": payload,
             "conversation_id": conversation.conversation_id, "chat_type": conversation.chat_type,
             "internal_bot_id": conversation.internal_bot_id, "bot_id": conversation.bot_id,
-            "chat_id": conversation.chat_id, "reply_to_message_id": conversation.reply_to_message_id,
-            "initiator_huid": conversation.initiator_huid, "initiator_name": conversation.initiator_name,
-            "timezone": conversation.timezone, "llm_id": agent.llm_id, "a2a_targets": targets,
+            "chat_id": conversation.chat_id, **origin, "llm_id": agent.llm_id, "a2a_targets": targets,
             "work": {"external_id": work.external_id, "status": work.status} if work else None,
         }
     if snapshot["kind"] == "result":
@@ -264,20 +320,26 @@ async def process_next_event(session_factory, llm) -> bool:
                 session_factory, snapshot, token, AgentDecision(message=A2A_INTERACTION_ERRORS[code]),
                 model=None, preserve_schedule=True,
             )
-    try:
-        client = await llm.client_for(snapshot["llm_id"]) if isinstance(llm, LLMRegistry) else llm
-        decision, model = await run_pass(session_factory, client, snapshot)
-    except Exception as exc:  # noqa: BLE001 - the failure must be recorded, not crash the loop
-        await finish_pass(session_factory, snapshot, token, error=describe_error(exc))
-        return True
-    try:
-        return await commit_decision(session_factory, snapshot, token, decision, model)
-    except LLMOutputError as exc:
-        if decision.task is not None:
-            logger.warning("A2A task not queued pass_id=%s event_id=%s target_id=%s reason=%s",
-                           snapshot["pass_id"], snapshot["event_id"], decision.task.target, exc)
-        await finish_pass(session_factory, snapshot, token, error=describe_error(exc))
-        return True
+    async with renew_event_lock(session_factory, snapshot["event_id"], token):
+        try:
+            client = await llm.client_for(snapshot["llm_id"]) if isinstance(llm, LLMRegistry) else llm
+            async with asyncio.timeout(getattr(client, "timeout", None)):
+                decision, model = await run_pass(session_factory, client, snapshot)
+        except TimeoutError:
+            error = LLMProviderError(LLMErrorCode.TIMEOUT, "Agent pass deadline exceeded", retryable=False)
+            await finish_pass(session_factory, snapshot, token, error=describe_error(error))
+            return True
+        except Exception as exc:  # noqa: BLE001 - the failure must be recorded, not crash the loop
+            await finish_pass(session_factory, snapshot, token, error=describe_error(exc))
+            return True
+        try:
+            return await commit_decision(session_factory, snapshot, token, decision, model)
+        except LLMOutputError as exc:
+            if decision.task is not None:
+                logger.warning("A2A task not queued pass_id=%s event_id=%s target_id=%s reason=%s",
+                               snapshot["pass_id"], snapshot["event_id"], decision.task.target, exc)
+            await finish_pass(session_factory, snapshot, token, error=describe_error(exc))
+            return True
 
 
 async def finish_pass(session_factory, snapshot: dict, token: UUID, *, error: str) -> None:

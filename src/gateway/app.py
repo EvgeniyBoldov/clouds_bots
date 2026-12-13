@@ -144,9 +144,14 @@ def create_app() -> FastAPI:
                      round((time.monotonic() - started) * 1000), request_id)
         return response
 
-    setup_fastapi_bot(
-        application, bot=bot, config=FastAPIBotAppConfig(metrics_path=None)
-    )
+    botx_config = FastAPIBotAppConfig(metrics_path=None)
+    setup_fastapi_bot(application, bot=bot, config=botx_config)
+    # Keep the SDK's status and callback routes. Our command handler waits for
+    # the collector to commit the ingress transaction before acknowledging CTS.
+    application.router.routes[:] = [
+        route for route in application.router.routes
+        if getattr(route, "path", None) != botx_config.command_path
+    ]
     application.include_router(security.router)
     application.include_router(system.router)
     application.include_router(bots.router)

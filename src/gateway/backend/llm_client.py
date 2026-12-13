@@ -332,10 +332,10 @@ class OpenAICompatibleLLM:
             if exchange_id is not None:
                 logger.debug(
                     "LLM HTTP request exchange_id=%s context=%r method=%s url=%r connector=%r "
-                    "timeout=%r verify_tls=%r trust_env=False headers=%r body=%r",
+                    "timeout=%r verify_tls=%r trust_env=False bytes=%d",
                     exchange_id, log_context, request.method, str(request.url), self.connector,
                     request.extensions.get("timeout"), self._tls_verification,
-                    request.headers.raw, request.content.decode("utf-8"),
+                    len(request.content),
                 )
             logger.info(
                 "LLM request method=POST endpoint=%r connector=%s model=%r auth_header=%r "
@@ -352,9 +352,9 @@ class OpenAICompatibleLLM:
             if exchange_id is not None:
                 logger.debug(
                     "LLM HTTP response exchange_id=%s context=%r status=%d reason=%r http_version=%r "
-                    "elapsed_ms=%d headers=%r body=%r",
+                    "elapsed_ms=%d bytes=%d",
                     exchange_id, log_context, response.status_code, response.reason_phrase, response.http_version,
-                    int((monotonic() - started) * 1000), response.headers.raw, response.text,
+                    int((monotonic() - started) * 1000), len(response.content),
                 )
             stage = "status"
             if not response.is_success:
@@ -370,12 +370,9 @@ class OpenAICompatibleLLM:
         except (LLMProviderError, httpx.RequestError, httpx.InvalidURL, TypeError, ValueError) as exc:
             if exchange_id is not None:
                 logger.debug(
-                    "LLM HTTP exchange failed exchange_id=%s context=%r stage=%s base_url=%r error=%r",
-                    exchange_id, log_context, stage, self.base_url, exc, exc_info=True,
+                    "LLM HTTP exchange failed exchange_id=%s context=%r stage=%s error_type=%s",
+                    exchange_id, log_context, stage, type(exc).__name__,
                 )
-                if stage == "build":
-                    logger.debug("LLM HTTP request inputs exchange_id=%s headers=%r body=%r",
-                                 exchange_id, self._auth_headers, body)
             if stage == "build" and not isinstance(exc, LLMProviderError):
                 error = LLMProviderError(LLMErrorCode.INVALID_REQUEST, "Could not build LLM request", False,
                                          provider_type=type(exc).__name__)
@@ -440,26 +437,38 @@ class OpenAICompatibleLLM:
         self, messages: list[Mapping[str, str]], schema: Mapping[str, Any], *, name: str = "response",
         log_context: Mapping[str, int | None] | None = None,
     ) -> dict:
-        """Return one JSON object conforming to ``schema``.
+        """Return one JSON object. The caller validates its application schema."""
+        decision, _ = await self.structured_with_model(messages, schema, name=name, log_context=log_context)
+        return decision
 
-        Mirrors the portal's structured call: ``json_schema`` first, then ``json_object``
-        when the provider rejects the structured mode, then plain JSON parsing.
-        """
+    async def structured_with_model(
+        self, messages: list[Mapping[str, str]], schema: Mapping[str, Any], *, name: str = "response",
+        log_context: Mapping[str, int | None] | None = None,
+    ) -> tuple[dict, str]:
+        """Try json_schema and json_object within the same deadline."""
         response_format: dict[str, Any] | None = {
             "type": "json_schema",
             "json_schema": {"name": name, "schema": project_provider_schema(dict(schema)), "strict": False},
         }
         try:
-            response = await self.chat(messages, params={"response_format": response_format}, log_context=log_context)
-        except LLMProviderError as exc:
-            if exc.code is not LLMErrorCode.STRUCTURED_OUTPUT_UNSUPPORTED:
-                raise
-            logger.info("LLM rejected json_schema mode; retrying with json_object")
-            response = await self.chat(
-                messages, params={"response_format": {"type": "json_object"}}, log_context=log_context,
-            )
+            async with asyncio.timeout(self.timeout):
+                try:
+                    response = await self.chat(
+                        messages, params={"response_format": response_format}, log_context=log_context,
+                    )
+                except LLMProviderError as exc:
+                    if exc.code is not LLMErrorCode.STRUCTURED_OUTPUT_UNSUPPORTED:
+                        raise
+                    logger.info("LLM rejected json_schema mode; retrying with json_object")
+                    response = await self.chat(
+                        messages, params={"response_format": {"type": "json_object"}}, log_context=log_context,
+                    )
+        except TimeoutError as exc:
+            metrics.llm_error(LLMErrorCode.TIMEOUT)
+            raise self.normalize_error(exc, secrets=self._secrets) from None
         try:
-            return parse_json_object(response["content"])
+            model = response.get("model")
+            return parse_json_object(response["content"]), model if isinstance(model, str) and model else self.model
         except (ValueError, TypeError) as exc:
             logger.warning("LLM structured response could not be parsed model=%r finish_reason=%r error_type=%s",
                            self.model, response["finish_reason"], type(exc).__name__)

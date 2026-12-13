@@ -8,7 +8,13 @@ from uuid import UUID, uuid4
 
 import httpx
 from fastapi import HTTPException
-from pybotx import BubbleMarkup, CallbackNotReceivedError, InvalidBotXStatusCodeError
+from pybotx import (
+    BotXMethodCallbackNotFoundError,
+    BubbleMarkup,
+    CallbackNotReceivedError,
+    InvalidBotXStatusCodeError,
+)
+from pybotx.client.exceptions.callbacks import BotXMethodFailedCallbackReceivedError
 from sqlalchemy import or_, select, update
 from sqlalchemy.orm import undefer
 
@@ -32,12 +38,13 @@ from .agent_confirmations import (
     queue_pause,
     queue_question_update,
 )
-from .agent_events import accept_result
-from .agent_locks import _locked_action
+from .agent_events import accept_result, task_origin
+from .agent_locks import _locked_action, dialog_binding_matches
 from .agent_passes import target_label
 from .config import settings
 from .integrations import ExternalSystem
 from .models import (
+    Agent,
     AgentAction,
     AgentConfirmation,
     AgentConversation,
@@ -56,14 +63,40 @@ async def deliver_next_action(session_factory, bot_client) -> bool:
     """Deliver at most one pending action. Returns True when an action was handled."""
     now, token = _now(), uuid4()
     async with session_factory.begin() as session:
-        action = await session.scalar(
-            select(AgentAction)
-            .where(AgentAction.status == "pending", AgentAction.next_attempt_at <= now)
-            .order_by(AgentAction.id).limit(1)
-            .with_for_update(skip_locked=True)
-        )
+        due = (AgentAction.status == "pending", AgentAction.next_attempt_at <= now)
+        candidate = (await session.execute(select(
+            AgentAction.id, AgentAction.kind, AgentAction.conversation_id,
+        ).where(*due).order_by(AgentAction.next_attempt_at, AgentAction.id).limit(1))).first()
+        if candidate is None:
+            return False
+        checks_dialog = candidate.kind in {"send_message", "submit_task", "confirm_question"}
+        conversation = None
+        if checks_dialog:
+            # Clearing a dialog can null out message_ref on its actions. Take
+            # the dialog lock first, in the same order as that transaction.
+            conversation = await session.get(
+                AgentConversation, candidate.conversation_id, with_for_update={"key_share": True},
+            )
+        action = await session.scalar(select(AgentAction).where(
+            AgentAction.id == candidate.id, *due,
+        ).with_for_update(skip_locked=True))
         if action is None:
             return False
+        if checks_dialog:
+            version = await session.scalar(select(AgentEvent.context_version).join(
+                AgentPass, AgentPass.event_id == AgentEvent.id,
+            ).where(AgentPass.id == action.pass_id))
+            agent = await session.get(Agent, conversation.agent_id) if conversation is not None else None
+            if (conversation is None or version != conversation.context_version
+                    or not await dialog_binding_matches(session, agent, conversation)):
+                action.status, action.completed_at, action.last_error = "skipped", now, "dialog_changed"
+                if action.kind == "submit_task":
+                    task = await session.scalar(select(AgentTask).where(
+                        AgentTask.task_id == action.task_id,
+                    ).with_for_update())
+                    if task is not None and task.status == "pending":
+                        task.status, task.finished_at = "cancelled", now
+                return True
         action.status, action.locked_at, action.lock_token = "processing", now, token
         action.attempts += 1
         await session.flush()
@@ -96,6 +129,8 @@ async def _deliver_message(session_factory, snapshot: dict, token: UUID, bot_cli
                 delivered = await save_reply(
                     session, snapshot["chat_id"], payload["text"], delivery_key=snapshot["dedup_key"],
                 )
+        elif snapshot["kind"] == "confirm_question":
+            delivered = await _send_question(session_factory, bot_client, snapshot, token)
         else:
             delivered = await _send_botx_message(bot_client, snapshot)
     except Exception as exc:  # noqa: BLE001 - any failure must be recorded, not crash the loop
@@ -103,9 +138,14 @@ async def _deliver_message(session_factory, snapshot: dict, token: UUID, bot_cli
             snapshot["kind"] == "confirm_question" and isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout))
         ):
             # BotX cannot deduplicate a send whose outcome is unknown.
-            return await _finish_action(session_factory, snapshot, token, "uncertain", "timeout")
+            receipt = exc.sync_id if isinstance(exc, CallbackNotReceivedError) else None
+            return await _finish_action(session_factory, snapshot, token, "uncertain", "timeout", receipt)
         error = f"{type(exc).__name__}: {exc}"[:2000]
         if snapshot["kind"] == "confirm_question":
+            if isinstance(exc, BotXMethodFailedCallbackReceivedError):
+                return await _finish_action(
+                    session_factory, snapshot, token, "failed", error, close_question=True,
+                )
             rejected = isinstance(exc, InvalidBotXStatusCodeError) and 400 <= exc.response.status_code < 500
             not_connected = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
             if not (rejected or not_connected):
@@ -113,15 +153,63 @@ async def _deliver_message(session_factory, snapshot: dict, token: UUID, bot_cli
         if snapshot["attempts"] < settings.agent_message_max_attempts:
             logger.warning("Agent action %s send failed (attempt %s): %s", snapshot["id"], snapshot["attempts"], error)
             return await _reschedule_action(session_factory, snapshot, token, error, min(2 ** (snapshot["attempts"] - 1), 60))
-        return await _finish_action(session_factory, snapshot, token, "failed", error)
+        return await _finish_action(
+            session_factory, snapshot, token, "failed", error, close_question=True,
+        )
     delivered_id = _uuid(delivered)
     if snapshot["kind"] == "confirm_question" and delivered_id is None:
         return await _finish_action(session_factory, snapshot, token, "uncertain", "missing_message_id")
     return await _finish_action(session_factory, snapshot, token, "completed", None, delivered_id)
 
 
+async def _send_question(session_factory, bot_client, snapshot: dict, token: UUID) -> UUID | None:
+    payload = snapshot["payload"]
+    markup = {}
+    if payload.get("response_type", "boolean") == "boolean":
+        markup = {"bubbles": confirmation_bubbles(payload["pause_id"])}
+    sync_id = await asyncio.wait_for(bot_client.send_message(
+        bot_id=snapshot["bot_id"], chat_id=snapshot["chat_id"], body=payload["text"],
+        wait_callback=False, callback_timeout=20, **markup,
+    ), timeout=20)
+    if (sync_id := _uuid(sync_id)) is None:
+        return None
+    # CTS can deliver the question before the callback arrives. Make real replies
+    # match immediately and retain the ID across a restart during callback wait.
+    async with session_factory.begin() as session:
+        action = await _locked_action(session, snapshot, token)
+        if action is not None:
+            # Persist the send receipt even if the callback later fails: the
+            # question is in the chat and operators may need to reconcile it.
+            action.delivered_message_id = sync_id
+            await _bind_question_id(session, snapshot, sync_id)
+    try:
+        # The SDK alarm normally bounds this wait; keep an explicit deadline too
+        # in case the alarm was already consumed by another path.
+        callback = await asyncio.wait_for(
+            bot_client.wait_botx_method_callback(sync_id), timeout=20,
+        )
+    except (TimeoutError, BotXMethodCallbackNotFoundError) as exc:
+        # The question was delivered; only its receipt is missing.
+        raise CallbackNotReceivedError(sync_id) from exc
+    if callback.status == "error":
+        raise BotXMethodFailedCallbackReceivedError(callback)
+    return sync_id
+
+
 def _pause_key(snapshot: dict) -> tuple[str, UUID]:
     return snapshot["task_id"], UUID(snapshot["payload"]["pause_id"])
+
+
+async def _bind_question_id(session, snapshot: dict, sync_id: UUID) -> None:
+    # Use the same task lock as pause admission and terminal callbacks.
+    await session.scalar(select(AgentTask.id).where(
+        AgentTask.task_id == snapshot["task_id"],
+    ).with_for_update())
+    pause = await session.get(AgentConfirmation, _pause_key(snapshot))
+    if pause is not None and pause.question_message_id is None:
+        pause.question_message_id = sync_id
+        if pause.closed_at is not None:
+            await queue_question_update(session, pause, closed_question_text(pause))
 
 
 async def _deliver_question(session_factory, snapshot: dict, token: UUID, bot_client) -> bool:
@@ -164,15 +252,11 @@ async def _deliver_confirmation_update(session_factory, snapshot: dict, token: U
 
 async def _send_botx_message(bot_client, snapshot: dict) -> UUID | None:
     payload = snapshot["payload"]
-    markup = {}
-    if snapshot["kind"] == "confirm_question" and payload.get("response_type", "boolean") == "boolean":
-        markup = {"bubbles": confirmation_bubbles(payload["pause_id"])}
     if (reply_to := _uuid(payload.get("reply_to_message_id"))) is not None:
         try:
             return await asyncio.wait_for(bot_client.reply_message(
                 bot_id=snapshot["bot_id"], sync_id=reply_to, body=payload["text"],
                 metadata={"agent_action": snapshot["dedup_key"]},
-                **markup,
             ), timeout=20)
         except InvalidBotXStatusCodeError as exc:
             if (exc.response.status_code != 404
@@ -181,7 +265,7 @@ async def _send_botx_message(bot_client, snapshot: dict) -> UUID | None:
             logger.info("Agent action %s: BotX reply_event returned HTTP 404; sending to chat %s",
                         snapshot["id"], snapshot["chat_id"])
     return await asyncio.wait_for(bot_client.send_message(
-        bot_id=snapshot["bot_id"], chat_id=snapshot["chat_id"], body=payload["text"], **markup,
+        bot_id=snapshot["bot_id"], chat_id=snapshot["chat_id"], body=payload["text"],
     ), timeout=20)
 
 
@@ -205,6 +289,8 @@ async def _task_client(session_factory, task_id: str, endpoint: str | None = Non
         if task.a2a_target.get("shared_connection"):
             if system.protocol != "a2a" or target.endpoint is not None:
                 raise TaskSubmissionRejected("a2a_target_unavailable", "Внешняя система агента A2A больше не доступна.", 404)
+            if task.status == "pending" and (not target.slug or target.slug != task.a2a_target.get("slug")):
+                raise TaskSubmissionRejected("a2a_target_unavailable", "Слаг выбранного агента A2A изменился.", 404)
             address, auth_type, secret = system.outbound_url, system.outbound_auth_type, system.outbound_token
             source = system.a2a_source
         else:
@@ -496,9 +582,10 @@ async def _reject_task(session_factory, snapshot: dict, token: UUID,
             if await session.scalar(select(AgentEvent.id).where(AgentEvent.source_key == source_key)) is None:
                 session.add(AgentEvent(
                     conversation_id=current.conversation_id, source_key=source_key, kind="result",
+                    context_version=current.context_version,
                     not_before=_now(),
                     payload={"task_id": current.task_id, "status": "failed",
-                             "initiator_huid": current.initiator_huid, **outcome},
+                             **task_origin(current), **outcome},
                 ))
         action.status, action.lock_token, action.locked_at = "failed", None, None
         action.last_error, action.completed_at = f"{code}: {message}"[:2000], _now()
@@ -518,7 +605,8 @@ async def _reschedule_action(session_factory, snapshot: dict, token: UUID, error
 
 
 async def _finish_action(session_factory, snapshot: dict, token: UUID, status: str,
-                         error: str | None, delivered: UUID | None = None) -> bool:
+                         error: str | None, delivered: UUID | None = None, *,
+                         close_question: bool = False) -> bool:
     async with session_factory.begin() as session:
         action = await _locked_action(session, snapshot, token)
         if action is None:
@@ -526,24 +614,33 @@ async def _finish_action(session_factory, snapshot: dict, token: UUID, status: s
         action.status, action.lock_token, action.locked_at = status, None, None
         action.last_error, action.completed_at = error, _now()
         if delivered is not None:
+            # ``uncertain`` keeps the ID so operators can reconcile a send whose
+            # receipt was lost; the status still marks it unconfirmed.
             action.delivered_message_id = delivered
             if action.kind == "confirm_question":
-                # Terminal callbacks and the message receipt serialize on the task.
-                await session.scalar(select(AgentTask.id).where(AgentTask.task_id == action.task_id).with_for_update())
-                pause = await session.get(AgentConfirmation, _pause_key(snapshot))
-                if pause is not None:
-                    pause.question_message_id = delivered
-                    if pause.closed_at is not None:
-                        await queue_question_update(session, pause, closed_question_text(pause))
-            if action.message_ref:
+                await _bind_question_id(session, snapshot, delivered)
+            if status == "completed" and action.message_ref:
                 outgoing = await session.get(AgentMessage, action.message_ref)
                 if outgoing is not None:
                     outgoing.message_id = delivered
+        if close_question and action.kind == "confirm_question":
+            await _close_failed_question(session, snapshot)
     if status == "completed":
         logger.info("Agent action %s delivered (%s)", snapshot["id"], snapshot["kind"])
     else:
         logger.warning("Agent action %s ended as %s: %s", snapshot["id"], status, error)
     return True
+
+
+async def _close_failed_question(session, snapshot: dict) -> None:
+    """Close an undeliverable pause so a reply cannot land after delivery failed."""
+    # Same task lock order as pause admission and terminal callbacks.
+    await session.scalar(select(AgentTask.id).where(
+        AgentTask.task_id == snapshot["task_id"],
+    ).with_for_update())
+    pause = await session.get(AgentConfirmation, _pause_key(snapshot))
+    if pause is not None:
+        await close_pause(session, pause, closed_question_text(pause))
 
 
 async def retry_action(session, action_id: int) -> AgentAction:
@@ -567,6 +664,10 @@ async def retry_action(session, action_id: int) -> AgentAction:
             action.attempts = 0
             if task is not None and task.status == "poll_failed":
                 task.status, task.result, task.finished_at = "submitted", None, None
+        if action.kind == "confirm_question":
+            pause = await session.get(AgentConfirmation, (action.task_id, UUID(action.payload["pause_id"])))
+            if pause is not None and pause.closed_at is None and pause.decision_event_id is None:
+                pause.question_message_id = None
     action.status, action.lock_token, action.locked_at = "pending", None, None
     if action.kind == "confirm_question":
         action.payload = action.payload | {"send_started": False}

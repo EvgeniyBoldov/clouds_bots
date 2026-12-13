@@ -36,12 +36,16 @@ def _content(event: PortalEvent) -> str | None:
     raise ValueError(f"Unsupported portal event kind: {event.kind}")
 
 
-async def enqueue_assignment_event(session, system_id: int, event: AssignmentCallback) -> None:
+async def enqueue_assignment_event(
+    session, system_id: int, event: AssignmentCallback, *, bot_scope: UUID | None = None,
+) -> None:
     run = await session.scalar(select(KopatychRun).where(
         KopatychRun.external_system_id == system_id, KopatychRun.run_id == event.run_id,
     ).with_for_update())
     if run is None:
         raise HTTPException(409, detail={"code": "binding_pending"})
+    if bot_scope is not None and run.bot_id != bot_scope:
+        raise HTTPException(404, detail={"code": "run_not_found"})
     if run.delivery_mode != "push":
         raise HTTPException(409, detail={"code": "delivery_mode_conflict"})
     payload = event.model_dump(mode="json")
@@ -86,7 +90,7 @@ def _callback_text(callback: AssignmentCallback) -> str:
     return content
 
 
-async def deliver_assignment_event(session_factory, bot_client, payload: dict) -> UUID:
+async def deliver_assignment_event(session_factory, bot_client, payload: dict, *, before_send=None) -> UUID:
     request_id, event_id = _event_key(payload)
     async with session_factory() as session:
         run = await session.get(KopatychRun, request_id)
@@ -100,6 +104,8 @@ async def deliver_assignment_event(session_factory, bot_client, payload: dict) -
             if not bot or not bot.enabled:
                 raise ValueError("Assignment BotX is disabled or unavailable")
     callback = AssignmentCallback.model_validate(event.payload)
+    if before_send is not None and run.bot_id is not None:
+        await before_send()
     return await _reply_to_assignment(session_factory, bot_client, run, event_id, _callback_text(callback))
 
 

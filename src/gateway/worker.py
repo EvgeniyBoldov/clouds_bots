@@ -7,6 +7,7 @@ future workers (for example a separate portal poller process).
 """
 import asyncio
 import logging
+from uuid import UUID
 
 from sqlalchemy import select, text
 
@@ -15,8 +16,8 @@ from .backend import agents, assignments, metrics
 from .backend.bot import account_provider
 from .backend.chats import reconcile_bot_chats_periodically
 from .backend.config import settings
-from .backend.models import Job
-from .runtime.jobs import process_jobs
+from .backend.models import Job, WorkRequest
+from .runtime.jobs import process_jobs, terminal_job_payload
 from .runtime.retention import cleanup_inbound_events_periodically
 from .services.bots import load_accounts
 
@@ -173,20 +174,25 @@ async def _supervise_loop(name: str, factory) -> None:
 
 async def _recover_jobs_and_process(bot_client):
     async with db.Session.begin() as session:
-        # Jobs that were mid-flight restart immediately: their retry delay
-        # belonged to the previous process. A job with a delivery receipt is
-        # not resent: the message may already be in the chat.
+        # Resume preparation immediately. Once the job tried an external
+        # effect or received a delivery receipt, park it for reconciliation.
         processing = (await session.scalars(
-            select(Job).where(Job.status == "processing")
+            select(Job).where(Job.status == "processing").with_for_update()
         )).all()
         for job in processing:
-            if job.payload and (job.payload.get("delivered_at") or job.payload.get("delivered_message_id")):
+            if any(job.payload.get(key) for key in ("effect_started", "delivered_at", "delivered_message_id")):
                 job.status = "uncertain"
                 job.retry_at = None
+                reason = ("worker_restarted_after_delivery" if job.payload.get("delivered_at")
+                          or job.payload.get("delivered_message_id") else "worker_restarted_during_delivery")
                 job.payload = {
-                    **job.payload,
-                    "delivery_error": "worker_restarted_after_delivery",
+                    **terminal_job_payload(job.payload),
+                    "delivery_error": reason,
                 }
+                if job.payload.get("kind") == "create_chat" and (work_id := job.payload.get("work_request_id")):
+                    work = await session.get(WorkRequest, UUID(work_id), with_for_update=True)
+                    if work is not None and work.status == "pending":
+                        work.status, work.error = "uncertain", reason
             else:
                 job.status = "pending"
                 job.retry_at = None

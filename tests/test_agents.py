@@ -12,30 +12,39 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from cryptography.fernet import Fernet
-from pybotx import CallbackNotReceivedError, InvalidBotXStatusCodeError
+from fastapi import HTTPException
+from pybotx import (
+    BotXMethodCallbackNotFoundError,
+    CallbackNotReceivedError,
+    InvalidBotXStatusCodeError,
+)
 from pybotx.auth import build_botx_jwt_v2
 from pybotx.models.message.incoming_message import BotAPIIncomingMessage
+from pybotx.models.method_callbacks import BotAPIMethodFailedCallback
 from sqlalchemy import event, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import undefer
 
-from gateway import db, main
+from gateway import db, main, worker
 from gateway.backend import (
     a2a,
     a2a_run_token,
     agent_delivery,
     agent_events,
     agent_llm,
+    agent_locks,
     agent_passes,
     agent_worker,
     agents,
+    assignment_delivery,
+    assignment_polling,
     botx_client,
     http_clients,
     integrations,
 )
-from gateway.backend.bot import account_provider, incoming_message
+from gateway.backend.bot import account_provider, incoming_message, make_bot
 from gateway.backend.integrations import ExternalSystem, HandlerRequest
 from gateway.backend.llm_client import LLMErrorCode, LLMOutputError, LLMProviderError
 from gateway.backend.models import (
@@ -54,8 +63,10 @@ from gateway.backend.models import (
     Bot,
     Chat,
     ExternalA2AAgent,
+    InboundEvent,
     InternalBot,
     Job,
+    KopatychRun,
     Message,
     NotificationIntegration,
     NotificationRoute,
@@ -63,9 +74,12 @@ from gateway.backend.models import (
     UserGrant,
     WorkRequest,
 )
+from gateway.backend.portal import AssignmentCallback, PortalEvent
 from gateway.bots.base import BaseBot
+from gateway.routers import inbound
 from gateway.runtime import dispatch, jobs
 from gateway.services.bots import bot_account
+from gateway.services.messages import clear_chat_history
 
 
 @compiles(JSONB, "sqlite")
@@ -116,12 +130,15 @@ class FakeBotX:
         self.sent = []
         self.edits = []
 
-    async def send_message(self, *, bot_id, chat_id, body, bubbles=None):
+    async def send_message(self, *, bot_id, chat_id, body, bubbles=None, wait_callback=True, callback_timeout=None):
         message_id = uuid4()
         self.sent.append(SimpleNamespace(
             method="send", bot_id=bot_id, chat_id=chat_id, sync_id=None, body=body, message_id=message_id, bubbles=bubbles,
         ))
         return message_id
+
+    async def wait_botx_method_callback(self, sync_id):
+        return SimpleNamespace(status="ok")
 
     async def edit_message(self, *, bot_id, sync_id, body, bubbles):
         self.edits.append(SimpleNamespace(bot_id=bot_id, sync_id=sync_id, body=body, bubbles=list(bubbles)))
@@ -637,6 +654,8 @@ async def test_agent_answers_two_dialogs_delegates_and_wakes_on_all_three_reason
         timer = await one(session, AgentEvent, AgentEvent.kind == "timer")
         assert timer.status == "pending" and timer.payload == {
             "schedule_version": 2, "wake_at": datetime.fromisoformat(wake_at).isoformat(),
+            "initiator_huid": world.user_a, "initiator_name": None, "timezone": None,
+            "reply_to_message_id": str(first_message), "identity": {"ad_login": "alice", "ad_domain": "corp"},
         }
         assert timer.source_key == f"timer:{conv_a}:2"
     assert not await agents.process_next_event(world.sessions, llm)  # not due yet
@@ -1456,7 +1475,9 @@ async def test_agent_falls_back_to_direct_send_for_missing_reply_endpoint(
     async with world.sessions() as session:
         action = await one(session, AgentAction)
         assert action.status == action_status and action.attempts == 1
-        assert action.delivered_message_id == (sent_id if action_status == "completed" else None)
+        assert action.delivered_message_id == (
+            sent_id if action_status in {"completed", "uncertain"} else None
+        )
 
 
 async def test_restart_between_decision_and_send_delivers_each_action_once(world):
@@ -1753,6 +1774,8 @@ async def test_task_submission_gives_up_after_bounded_attempts_and_wakes_the_age
         wake = await one(session, AgentEvent, AgentEvent.kind == "result")
         assert wake.payload == {
             "task_id": task.task_id, "status": "failed", "initiator_huid": world.user_a,
+            "initiator_name": None, "timezone": None, "identity": None,
+            "reply_to_message_id": str(task.reply_to_message_id),
             "error": {"code": "delivery_failed", "message": "Исполнитель A2A не принял поручение после нескольких попыток."},
         }
     # The agent learns about the failure through a result wake, like any other outcome.
@@ -2623,6 +2646,7 @@ async def test_llm_connections_are_managed_and_checked_like_the_portal(world):
         assert (await admin.get(url)).json()[0]["agents"] == []
 
         # The check sends a minimal completion through the runtime adapter.
+        world.llm_endpoint.content = '{"message":"ok"}'
         check = await admin.post(f"{url}/{info['id']}/check")
         assert check.status_code == 200 and check.json()["status"] == "healthy"
         assert check.json()["model"] == "served-model" and check.json()["latency_ms"] >= 0
@@ -2630,8 +2654,9 @@ async def test_llm_connections_are_managed_and_checked_like_the_portal(world):
         assert request["url"] == "https://llm.test/v1/chat/completions"
         assert request["headers"]["authorization"] == "Bearer sk-llm-secret"
         assert request["body"]["model"] == "gpt-4o-mini"
-        assert request["body"]["messages"] == [{"role": "user", "content": "Hi"}] and request["body"]["max_tokens"] == 8
-        # A 429 proves the route, model and credentials; an auth failure does not.
+        assert request["body"]["response_format"]["type"] == "json_schema"
+        assert request["body"]["max_tokens"] == main.settings.agent_llm_max_tokens
+        # A rate limit prevents a complete check.
         world.llm_endpoint.scripted = [httpx.Response(429, headers={"Retry-After": "3"}, json={"error": {"message": "slow"}})]
         degraded = (await admin.post(f"{url}/{info['id']}/check")).json()
         assert degraded["status"] == "degraded" and "rate limit" in degraded["warning"]
@@ -3129,3 +3154,563 @@ async def test_external_work_scopes_a2a_credentials_and_blocks_queued_retry_afte
             assert task.status == "delivery_failed"
             work = await session.scalar(select(WorkRequest.credentials))
             assert work.startswith("fernet:") and raw_token not in work
+
+
+async def test_botx_ack_requires_committed_job_and_failed_command_can_retry(world, monkeypatch):
+    import gateway.backend.bot as bot_module
+
+    async with world.sessions.begin() as session:
+        account = await session.get(Bot, world.bot_id)
+        session.add(UserGrant(internal_bot_id=world.internal.id, user_id=world.user_a, permission="use"))
+    monkeypatch.setattr(account_provider, "_accounts", {})
+    account_provider.upsert(bot_account(account))
+    proof = build_botx_jwt_v2(bot_id=account.id, bot_host="cts.test", secret_key=account.secret_key)
+    raw = {
+        "bot_id": str(world.bot_id), "sync_id": str(uuid4()), "proto_version": 4, "source_sync_id": None,
+        "command": {"body": "hello", "command_type": "user", "data": {}, "metadata": {}},
+        "from": {"host": "cts.test", "user_huid": world.user_a, "group_chat_id": str(world.chat_a),
+                 "chat_type": "chat"},
+        "entities": [], "attachments": [],
+    }
+    isolated_bot = make_bot()
+    monkeypatch.setattr(inbound, "bot", isolated_bot)
+    record_chat = bot_module.record_chat
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def fail_once(*args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+            raise RuntimeError("simulated database write failure")
+        return await record_chat(*args, **kwargs)
+
+    monkeypatch.setattr(bot_module, "record_chat", fail_once)
+    headers = {"Authorization": f"Bearer {proof}"}
+    try:
+        async with admin_client() as client, asyncio.timeout(5):
+            assert (await client.post("/command", json=raw)).status_code == 401
+            first = asyncio.create_task(client.post("/command", json=raw, headers=headers))
+            try:
+                await entered.wait()
+                assert not first.done()
+            finally:
+                release.set()
+            assert (await first).status_code == 503
+            async with world.sessions() as session:
+                assert not await fetch(session, Job)
+                assert not await fetch(session, InboundEvent)
+            assert (await client.post("/command", json=raw, headers=headers)).status_code == 202
+            async with world.sessions() as session:
+                assert (await one(session, Job)).payload["message_id"] == raw["sync_id"]
+                assert (await one(session, InboundEvent)).message_id == raw["sync_id"]
+            assert (await client.post("/command", json=raw, headers=headers)).status_code == 202
+            async with world.sessions() as session:
+                assert len(await fetch(session, Job)) == 1
+    finally:
+        await isolated_bot.shutdown()
+
+
+async def test_rebinding_used_dialog_routes_to_new_agent_and_fences_previous_work(world):
+    await message(world, world.chat_a, "старый текст")
+    await process(world, ScriptedLLM({"message": "старый ответ", "task": {"text": "старое поручение"}}))
+    await message(world, world.chat_a, "старый запрос в очереди")
+    async with world.sessions.begin() as session:
+        new = Agent(name="Новый агент", prompt="Новый системный промпт.", prompt_revision=1)
+        session.add(new)
+        await session.flush()
+        session.add(AgentPromptRevision(agent_id=new.id, revision=1, prompt=new.prompt))
+    async with admin_client() as client:
+        response = await client.put(f"/api/v1/admin/internal-bots/{world.internal.id}", json={
+            "name": world.internal.name, "template_id": "echo", "agent_id": new.id,
+        })
+        assert response.status_code == 200, response.text
+
+    # Work already queued by the old agent must be skipped even before the first new message.
+    await deliver_all(world, world.botx)
+    assert not world.botx.sent and not world.portal.requests
+    assert await dispatch.dispatch_queued_message(world.internal, world.bot_id, world.chat_a, {
+        "kind": "message", "text": "новый вопрос", "sender_id": world.user_a,
+        "message_id": str(uuid4()),
+    }) == ""
+    llm = ScriptedLLM({"message": "новый ответ"})
+    await process(world, llm, world.botx, passes=2)
+    assert llm.system_prompt(0).startswith(new.prompt)
+    assert llm.transcript(0) == [] and llm.envelope(0)["tasks"] == []
+    assert [sent.body for sent in world.botx.sent] == ["новый ответ"]
+    async with world.sessions() as session:
+        assert (await one(session, AgentConversation)).agent_id == new.id
+        assert (await one(session, AgentTask)).status == "cancelled"
+
+
+async def test_clear_fences_a_running_pass_and_preexisting_queue(world):
+    await message(world, world.chat_a, "первый вопрос")
+    await process(world, ScriptedLLM({"message": "старый ответ в очереди"}))
+    await message(world, world.chat_a, "вопрос, который уже читает LLM")
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    class InFlightLLM(ScriptedLLM):
+        async def structured(self, *args, **kwargs):
+            entered.set()
+            await resume.wait()
+            return await super().structured(*args, **kwargs)
+
+    llm = InFlightLLM({"message": "ответ после очистки", "next_wake_at": in_an_hour(),
+                       "task": {"text": "устаревшее поручение"}})
+    async with asyncio.timeout(5):
+        running = asyncio.create_task(agents.process_next_event(world.sessions, llm))
+        try:
+            await entered.wait()
+            await message(world, world.chat_a, "старое событие в очереди")
+            clear_id = str(uuid4())
+            async with world.sessions.begin() as session:
+                session.add(InboundEvent(bot_id=world.bot_id, chat_id=world.chat_a, message_id=clear_id, payload={}))
+            assert "очищена" in await clear_chat_history(HandlerRequest(
+                str(world.bot_id), str(world.chat_a), "personal", world.user_a, clear_id, "/clear",
+            ))
+        finally:
+            resume.set()
+            await running
+
+    await deliver_all(world, world.botx)
+    assert await agents.process_next_event(world.sessions, ScriptedLLM())
+    async with world.sessions() as session:
+        assert not await fetch(session, AgentMessage)
+        assert not await fetch(session, AgentTask)
+        assert not await fetch(session, AgentEvent, AgentEvent.kind == "timer")
+        assert (await one(session, AgentConversation)).next_wake_at is None
+        assert (await one(session, AgentAction)).status == "skipped"
+    assert not world.botx.sent
+
+
+async def test_template_reply_with_lost_botx_callback_is_parked(world, monkeypatch):
+    calls = []
+
+    async def send_message(**kwargs):
+        calls.append(kwargs)
+        raise CallbackNotReceivedError(uuid4())
+
+    monkeypatch.setattr(world.botx, "send_message", send_message)
+    async with world.sessions.begin() as session:
+        session.add(Job(bot_id=world.bot_id, chat_id=world.chat_a, payload={
+            "kind": "message", "text": "/help", "command": "/help", "sender_id": world.user_a,
+            "message_id": str(uuid4()),
+        }))
+    task = asyncio.create_task(jobs.process_jobs(world.botx, world.sessions))
+    try:
+        async with asyncio.timeout(5):
+            while True:
+                async with world.sessions() as session:
+                    job = await one(session, Job)
+                    if job.status in {"failed", "uncertain", "completed"}:
+                        break
+                await asyncio.sleep(0)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert job.status == "uncertain" and len(calls) == job.attempts == 1
+
+
+async def test_restart_after_send_before_receipt_never_dispatches_same_notification(world, monkeypatch):
+    calls = []
+
+    async def send(*args):
+        calls.append(args)
+
+    async def stop_before_receipt(*args):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(jobs, "deliver_notification", send)
+    monkeypatch.setattr(jobs, "_mark_delivered", stop_before_receipt)
+    async with world.sessions.begin() as session:
+        session.add(Job(bot_id=world.bot_id, chat_id=world.chat_a, payload={
+            "kind": "notification", "text": "one notification",
+        }))
+    with pytest.raises(asyncio.CancelledError):
+        await jobs.process_jobs(world.botx, world.sessions)
+
+    async def resume_and_check(_):
+        assert await jobs._claim(world.sessions) is None
+
+    monkeypatch.setattr(worker, "process_jobs", resume_and_check)
+    await worker._recover_jobs_and_process(world.botx)
+    async with world.sessions() as session:
+        job = await one(session, Job)
+        assert job.status == "uncertain" and job.payload["delivery_error"] == "worker_restarted_during_delivery"
+    assert len(calls) == job.attempts == 1
+
+
+async def test_recovered_job_rejects_preceding_workers_claim(world, monkeypatch):
+    async with world.sessions.begin() as session:
+        session.add(Job(bot_id=world.bot_id, chat_id=world.chat_a, payload={
+            "kind": "notification", "text": "queued notification",
+        }))
+    first = await jobs._claim(world.sessions)
+
+    async def pause_recovered_worker(_):
+        pass
+
+    monkeypatch.setattr(worker, "process_jobs", pause_recovered_worker)
+    await worker._recover_jobs_and_process(world.botx)
+    second = await jobs._claim(world.sessions)
+    assert first.job_id == second.job_id and second.attempts == first.attempts + 1
+
+    with pytest.raises(RuntimeError, match="Lost job claim"):
+        await jobs._start_effect(world.sessions, first)
+    async with world.sessions() as session:
+        await jobs._persist(session, first, jobs.JobOutcome("failed"))
+    await jobs._start_effect(world.sessions, second)
+    async with world.sessions() as session:
+        job = await one(session, Job)
+        assert job.status == "processing" and job.payload["effect_started"] is True
+
+
+@pytest.mark.parametrize("create_uncertain", [False, True])
+async def test_work_request_retries_before_creation_and_records_its_outcome(world, monkeypatch, create_uncertain):
+    chat_id = uuid4()
+    calls = []
+
+    class CTS:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def find_user_by_email(self, mail):
+            calls.append("lookup")
+            if calls.count("lookup") == 1:
+                raise botx_client.BotXTimeoutError("lookup timeout") from httpx.ReadTimeout("lookup timeout")
+            return {"user_huid": world.user_a}
+
+        async def create_chat(self, name, chat_type, members):
+            calls.append("create")
+            if create_uncertain:
+                raise botx_client.BotXTimeoutError("create timeout") from httpx.ReadTimeout("create timeout")
+            return chat_id
+
+        async def add_chat_admins(self, current_chat, members):
+            assert current_chat == chat_id
+            calls.append("admins")
+            if calls.count("admins") == 1:
+                raise botx_client.BotXTimeoutError("admins timeout") from httpx.ReadTimeout("admins timeout")
+
+    monkeypatch.setattr(botx_client, "BotXClient", CTS)
+    async with world.sessions.begin() as session:
+        work = WorkRequest(integration_id=world.system_id, internal_bot_id=world.internal.id, bot_id=world.bot_id,
+                           launch_key="test", external_id="test", a2a_system_id=world.system_id,
+                           a2a_url="https://portal.test", parameters={}, credentials="test")
+        session.add(work)
+        await session.flush()
+        session.add(Job(bot_id=world.bot_id, chat_id=work.id, payload={
+            "kind": "create_chat", "request": {"chat_name": "Work", "users": [
+                {"mail": "user@example.test", "role": "admin"},
+            ]},
+            "bot_id": str(world.bot_id), "work_request_id": str(work.id),
+        }))
+
+    task = asyncio.create_task(jobs.process_jobs(world.botx, world.sessions))
+    try:
+        async with asyncio.timeout(5):
+            retry_checkpoints = [(1, None)] if create_uncertain else [(1, None), (2, chat_id)]
+            for attempts, expected_chat in retry_checkpoints:
+                while True:
+                    async with world.sessions.begin() as session:
+                        job = await one(session, Job)
+                        if job.attempts == attempts and job.status == "pending":
+                            current = await session.get(WorkRequest, work.id)
+                            assert current.status == "pending" and current.chat_id == expected_chat
+                            assert job.retry_at is not None
+                            job.retry_at = None
+                            break
+                    await asyncio.sleep(0)
+            while True:
+                async with world.sessions() as session:
+                    expected_job_status = "uncertain" if create_uncertain else "completed"
+                    if (await one(session, Job)).status == expected_job_status:
+                        current = await session.get(WorkRequest, work.id)
+                        if create_uncertain:
+                            assert current.status == "uncertain" and current.chat_id is None and current.error == "timeout"
+                        else:
+                            assert current.status == "active" and current.chat_id == chat_id
+                        break
+                await asyncio.sleep(0)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    expected_calls = ["lookup", "lookup", "create"]
+    if not create_uncertain:
+        expected_calls.extend(["admins", "admins"])
+    assert calls == expected_calls
+
+
+async def test_a2a_question_accepts_reply_when_only_delivery_callback_is_lost(world, monkeypatch):
+    await enable_confirmations(world)
+    _, task = await delegate(world)
+    await deliver_all(world, world.botx)
+    pause_id = uuid4()
+    awaiting_callback, release = asyncio.Event(), asyncio.Event()
+
+    async def lost_callback(sync_id):
+        awaiting_callback.set()
+        await release.wait()
+        raise CallbackNotReceivedError(sync_id)
+
+    monkeypatch.setattr(world.botx, "wait_botx_method_callback", lost_callback)
+    async with asyncio.timeout(5):
+        polling = asyncio.create_task(poll_confirmation(world, task, pause_id))
+        try:
+            await awaiting_callback.wait()
+            question = world.botx.sent[-1]
+            assert await confirmation_reply(world, question.message_id) == ""
+            async with world.sessions() as session:
+                assert (await one(session, AgentAction, AgentAction.kind == "confirm_response")).status == "pending"
+        finally:
+            release.set()
+            await polling
+    async with world.sessions() as session:
+        action = await one(session, AgentAction, AgentAction.kind == "confirm_question")
+        assert action.status == "uncertain" and action.delivered_message_id == question.message_id
+        assert (await one(session, AgentConfirmation)).question_message_id == question.message_id
+    assert len(world.portal.response_requests) == 1
+    assert world.portal.response_requests[0]["value"] is True
+
+
+async def test_a2a_question_marks_uncertain_when_callback_alarm_is_gone(world, monkeypatch):
+    await enable_confirmations(world)
+    _, task = await delegate(world)
+    await deliver_all(world, world.botx)
+    pause_id = uuid4()
+
+    async def missing_callback(sync_id):
+        raise BotXMethodCallbackNotFoundError(sync_id)
+
+    monkeypatch.setattr(world.botx, "wait_botx_method_callback", missing_callback)
+    await poll_confirmation(world, task, pause_id)
+    async with world.sessions() as session:
+        action = await one(session, AgentAction, AgentAction.kind == "confirm_question")
+        pause = await one(session, AgentConfirmation)
+        assert action.status == "uncertain" and action.last_error == "timeout"
+        assert action.delivered_message_id == pause.question_message_id
+    question = world.botx.sent[-1]
+    assert await confirmation_reply(world, question.message_id) == ""
+
+
+async def test_a2a_failed_delivery_callback_closes_the_open_pause(world, monkeypatch):
+    await enable_confirmations(world)
+    _, task = await delegate(world)
+    await deliver_all(world, world.botx)
+    pause_id = uuid4()
+    failed = BotAPIMethodFailedCallback(
+        sync_id=uuid4(), status="error", reason="internal", errors=[], error_data={},
+    )
+
+    async def failed_callback(sync_id):
+        return failed
+
+    monkeypatch.setattr(world.botx, "wait_botx_method_callback", failed_callback)
+    await poll_confirmation(world, task, pause_id)
+    async with world.sessions() as session:
+        action = await one(session, AgentAction, AgentAction.kind == "confirm_question")
+        pause = await one(session, AgentConfirmation)
+        assert action.status == "failed" and action.delivered_message_id == pause.question_message_id
+        assert pause.closed_at is not None and pause.question_message_id is not None
+    question = world.botx.sent[-1]
+    assert await confirmation_reply(world, question.message_id) == "Это подтверждение уже закрыто."
+    assert world.portal.response_requests == []
+
+
+async def test_a2a_poll_reenters_queue_behind_already_due_reply(world, monkeypatch):
+    await delegate(world)
+    await deliver_all(world, world.botx)
+    await message(world, world.chat_a, "ещё вопрос")
+    await process(world, ScriptedLLM({"message": "готовый ответ"}))
+    await make_actions_due(world)
+    now = datetime.now(UTC)
+    monkeypatch.setattr(agent_delivery, "_now", lambda: now)
+    assert await agents.deliver_next_action(world.sessions, world.botx)
+    assert len(world.portal.polls) == 1
+    now += timedelta(seconds=main.settings.agent_task_poll_seconds + 1)
+    assert await agents.deliver_next_action(world.sessions, world.botx)
+    assert len(world.portal.polls) == 1 and world.botx.sent[-1].body == "готовый ответ"
+
+
+async def test_live_llm_pass_renews_lease_past_reaper_cutoff(world, monkeypatch):
+    now = datetime.now(UTC)
+    monkeypatch.setattr(agent_events, "_now", lambda: now)
+    monkeypatch.setattr(agent_locks, "_now", lambda: now)
+    await message(world, world.chat_a, "долгий ответ")
+    enter_model, resume = asyncio.Event(), asyncio.Event()
+
+    class InFlightLLM(ScriptedLLM):
+        async def structured(self, *args, **kwargs):
+            enter_model.set()
+            await resume.wait()
+            return await super().structured(*args, **kwargs)
+
+    llm = InFlightLLM({"message": "ответ после продления"})
+    async with asyncio.timeout(5):
+        running = asyncio.create_task(agents.process_next_event(world.sessions, llm))
+        try:
+            await enter_model.wait()
+            now += timedelta(seconds=main.settings.agent_lock_stale_seconds + 1)
+            while True:
+                async with world.sessions() as session:
+                    row = await one(session, AgentEvent)
+                    if aware(row.locked_at) == now:
+                        token = row.lock_token
+                        break
+                await asyncio.sleep(0)
+            await agents.release_stale_locks(world.sessions)
+            async with world.sessions() as session:
+                row = await one(session, AgentEvent)
+                assert row.status == "processing" and row.lock_token == token
+        finally:
+            resume.set()
+            assert await running
+    async with world.sessions() as session:
+        row = await one(session, AgentEvent)
+        assert row.status == "done" and row.attempts == 1
+
+
+async def test_message_wake_uses_its_own_reply_target_and_preceding_context(world):
+    first, second = uuid4(), uuid4()
+    await message(world, world.chat_a, "first message", user=world.user_a, message_id=first)
+    await message(world, world.chat_a, "later message", user=world.user_b, message_id=second)
+    llm = ScriptedLLM({"message": "reply one"}, {"message": "reply two"})
+    await process(world, llm, world.botx, passes=2)
+    assert [sent.sync_id for sent in world.botx.sent] == [first, second]
+    assert llm.transcript(0) == []
+    assert llm.transcript(1) == [("user", "first message"), ("assistant", "reply one")]
+
+
+async def test_timer_keeps_initiator_after_another_user_writes(world):
+    first = uuid4()
+    await message(world, world.chat_a, "set timer", user=world.user_a, message_id=first)
+    await process(world, ScriptedLLM({"next_wake_at": in_an_hour()}))
+    await message(world, world.chat_a, "another user", user=world.user_b)
+    await fire_timers(world)
+    llm = ScriptedLLM({"task": {"text": "timer follow-up"}})
+    await process(world, llm)
+    assert llm.envelope(0)["wake"]["kind"] == "timer"
+    async with world.sessions() as session:
+        task = await one(session, AgentTask)
+        assert task.initiator_huid == world.user_a and task.reply_to_message_id == first
+
+
+async def test_same_group_chat_can_be_seen_on_replacement_botx(world):
+    await message(world, world.chat_a, "old transport")
+    new_bot = uuid4()
+    async with world.sessions.begin() as session:
+        session.add(Bot(id=new_bot, name="replacement"))
+        await session.flush()
+        internal = await session.get(InternalBot, world.internal.id)
+        internal.botx_id = new_bot
+    assert await agents.record_message_event(
+        world.sessions, agent_id=world.agent_id, internal_bot_id=world.internal.id,
+        bot_id=new_bot, chat_id=world.chat_a, chat_type="group", user_id=world.user_b,
+        message_id=str(uuid4()), text="new transport",
+    )
+    llm = ScriptedLLM({"message": "new reply"})
+    await process(world, llm, world.botx, passes=2)
+    assert llm.transcript(0) == []
+    assert len(world.botx.sent) == 1 and world.botx.sent[0].bot_id == new_bot
+
+
+async def test_unknown_llm_decision_fields_fail_the_pass(world):
+    await message(world, world.chat_a, "request")
+    await process(world, ScriptedLLM({"tasks": [{"text": "example"}]}, {"tasks": []}, {"tasks": []}))
+    async with world.sessions() as session:
+        assert (await one(session, AgentEvent)).status == "failed"
+        assert not await fetch(session, AgentAction)
+
+
+async def test_a2a_result_respects_bot_scope(world):
+    _, task = await delegate(world)
+    body = a2a.A2AResult(task_id=task.task_id, conversation_id=task.conversation_id,
+                         event_id="scope-test", status="succeeded", result={"text": "done"})
+    async with world.sessions.begin() as session:
+        with pytest.raises(HTTPException) as denied:
+            await agents.accept_result(session, world.system_id, body, bot_scope=uuid4())
+        assert denied.value.status_code == 404
+        assert not await fetch(session, AgentResult)
+        await agents.accept_result(session, world.system_id, body, bot_scope=world.bot_id)
+    async with world.sessions() as session:
+        assert (await one(session, AgentResult)).event_id == "scope-test"
+
+
+async def test_assignment_result_respects_bot_scope(world):
+    async with world.sessions.begin() as session:
+        run = KopatychRun(
+            run_id=uuid4(), bot_id=world.bot_id, internal_bot_id=world.internal.id, delivery_mode="push",
+            external_system_id=world.system_id, chat_id=world.chat_a, sender_id=world.user_a,
+            source_message_id=uuid4(), portal_url="https://portal.test",
+        )
+        session.add(run)
+    callback = AssignmentCallback(
+        run_id=run.run_id, event_id=uuid4(), sequence=1, kind="final", status="completed",
+        result={"text": "done"},
+    )
+    async with world.sessions.begin() as session:
+        with pytest.raises(HTTPException) as denied:
+            await assignment_delivery.enqueue_assignment_event(session, world.system_id, callback, bot_scope=uuid4())
+        assert denied.value.status_code == 404
+        assert not await fetch(session, Job)
+        await assignment_delivery.enqueue_assignment_event(session, world.system_id, callback, bot_scope=world.bot_id)
+    async with world.sessions() as session:
+        assert (await one(session, Job)).bot_id == world.bot_id
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_kopatych_poll_parks_delivery_when_ack_is_lost(world, monkeypatch, interrupted):
+    portal_event = PortalEvent(event_id=uuid4(), sequence=1, kind="completed", payload={"content": "one result"})
+    sent = []
+
+    async def events(run):
+        assert run.cursor == 0
+        return [portal_event]
+
+    async def reply_message(**kwargs):
+        sent.append(kwargs)
+        if interrupted:
+            raise asyncio.CancelledError
+        raise CallbackNotReceivedError(uuid4())
+
+    monkeypatch.setattr(assignment_polling, "_portal", lambda *args, **kwargs: SimpleNamespace(events=events))
+    async with world.sessions.begin() as session:
+        run = KopatychRun(
+            run_id=uuid4(), bot_id=world.bot_id, internal_bot_id=world.internal.id,
+            external_system_id=world.system_id, chat_id=world.chat_a, sender_id=world.user_a,
+            source_message_id=uuid4(), portal_url="https://portal.test",
+        )
+        session.add(run)
+    bot_client = SimpleNamespace(reply_message=reply_message)
+    failure = asyncio.CancelledError if interrupted else CallbackNotReceivedError
+    with pytest.raises(failure):
+        await assignment_polling._poll_run(world.sessions, bot_client, run.request_id)
+    await assignment_polling._poll_run(world.sessions, bot_client, run.request_id)
+    async with world.sessions() as session:
+        assert (await one(session, Job)).status == "uncertain"
+        assert (await one(session, KopatychRun)).status == "delivery_uncertain"
+    assert len(sent) == 1
+
+
+async def test_model_pass_deadline_unblocks_the_next_dialog(world):
+    class SlowLLM(ScriptedLLM):
+        timeout = 0.05
+
+        async def structured(self, *args, **kwargs):
+            await asyncio.Event().wait()
+
+    await message(world, world.chat_a, "slow")
+    await message(world, world.chat_b, "ready", user=world.user_b)
+    async with asyncio.timeout(3):
+        assert await agents.process_next_event(world.sessions, SlowLLM())
+        await process(world, ScriptedLLM({"message": "next dialog works"}), world.botx)
+    async with world.sessions() as session:
+        rows = await fetch(session, AgentEvent)
+        assert [row.status for row in rows] == ["failed", "done"]
+        assert rows[0].error == f"Agent pass deadline exceeded [{LLMErrorCode.TIMEOUT}]"
+    assert [sent.body for sent in world.botx.sent] == ["next dialog works"]

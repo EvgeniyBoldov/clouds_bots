@@ -16,12 +16,15 @@ from .models import AgentConversation
 
 
 async def stale_conversation_timers(session, agent_id: int, internal_bot_id: UUID | None) -> None:
-    """Dialogs the agent no longer serves keep their history but lose their timers."""
+    """Invalidate queued work in dialogs the agent no longer serves."""
     condition = (AgentConversation.internal_bot_id.isnot(None) if internal_bot_id is None
                  else AgentConversation.internal_bot_id != internal_bot_id)
     await session.execute(update(AgentConversation).where(
         AgentConversation.agent_id == agent_id, condition,
-    ).values(next_wake_at=None, schedule_version=AgentConversation.schedule_version + 1))
+    ).values(
+        next_wake_at=None, schedule_version=AgentConversation.schedule_version + 1,
+        context_version=AgentConversation.context_version + 1,
+    ))
 
 
 async def _loop(step, name: str) -> None:

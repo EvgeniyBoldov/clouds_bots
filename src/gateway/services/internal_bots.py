@@ -74,7 +74,7 @@ async def update_internal_bot_agent(session, record: InternalBot, req: InternalB
     """Attach, swap or detach the bot's agent; a swapped-out agent becomes unbound."""
     if "agent_id" not in req.model_fields_set:
         return
-    current = await session.scalar(select(Agent).where(Agent.internal_bot_id == record.id))
+    current = await session.scalar(select(Agent).where(Agent.internal_bot_id == record.id).with_for_update())
     if req.agent_id is not None and current is not None and current.id == req.agent_id:
         return
     agent = None
@@ -87,6 +87,7 @@ async def update_internal_bot_agent(session, record: InternalBot, req: InternalB
     if current is not None:
         current.internal_bot_id = None
         await agents.stale_conversation_timers(session, current.id, None)
+        await session.flush()
     if agent is not None:
         agent.internal_bot_id = record.id
 

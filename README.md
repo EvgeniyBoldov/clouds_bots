@@ -11,13 +11,13 @@ docker compose up --build
 
 Open `/` for the admin page and sign in with `GATEWAY_ADMIN_TOKEN`. The token must contain at least five characters. If it is empty, the admin API stays disabled. The admin page uses a 12-hour HttpOnly session cookie. Set `GATEWAY_ADMIN_COOKIE_SECURE=true` when HTTPS terminates before this service so browsers send the cookie only over HTTPS; it defaults to `false` for the included HTTP Compose setup. Existing API integrations can continue using `X-Admin-Token`. Health endpoints are `/health/` and `/health/ready`.
 
-The Compose stack binds the admin UI to `127.0.0.1` by default (`GATEWAY_BIND_ADDRESS`, `GATEWAY_HTTP_PORT`). Put it behind a TLS reverse proxy before exposing it to a network. Certificate verification is enabled by default for BotX, REST, A2A and LLMs. Set `GATEWAY_BOTX_VERIFY_TLS=false` explicitly to skip verification for BotX, `GATEWAY_EXTERNAL_VERIFY_TLS=false` for every REST and A2A connection, and `GATEWAY_AGENT_LLM_VERIFY_TLS=false` for LLMs, including connections with a saved CA bundle. External systems and LLMs otherwise use their saved TLS settings. `GATEWAY_ADMIN_READONLY_TOKEN` allows safe (GET/HEAD) admin calls without granting write access. `GET /metrics` returns Prometheus metrics: queue sizes by status (`gateway_queue_items`), outbound HTTP counters and histograms (`gateway_http_requests_total`, `gateway_http_request_duration_seconds`), ingress drops, LLM errors, worker heartbeats/restarts, and the legacy `gateway_pending_jobs` gauge. It accepts the admin token, the read-only token, or `GATEWAY_METRICS_TOKEN`. Set `GATEWAY_SECRET_ENCRYPTION_KEY` to encrypt stored credentials; see `.env.example`.
+The Compose stack binds the admin UI to `127.0.0.1` by default (`GATEWAY_BIND_ADDRESS`, `GATEWAY_HTTP_PORT`). Put it behind a TLS reverse proxy before exposing it to a network. Certificate verification is enabled by default for BotX, REST, A2A and LLMs. Set `GATEWAY_BOTX_VERIFY_TLS=false` explicitly to skip verification for BotX, `GATEWAY_EXTERNAL_VERIFY_TLS=false` for every REST and A2A connection, and `GATEWAY_AGENT_LLM_VERIFY_TLS=false` for LLMs, including connections with a saved CA bundle. External systems and LLMs otherwise use their saved TLS settings. `GATEWAY_ADMIN_READONLY_TOKEN` allows safe (GET/HEAD) admin calls without granting write access. `GET /metrics` returns Prometheus metrics: queue sizes by status (`gateway_queue_items` for jobs, agent events, agent actions and agent tasks), outbound HTTP counters and histograms (`gateway_http_requests_total`, `gateway_http_request_duration_seconds`), ingress drops, LLM errors, worker heartbeats/restarts (`gateway_worker_last_heartbeat_timestamp_seconds`, `gateway_worker_restarts_total`), the worker failure gauge (`gateway_worker_failed`), chat reconciliation (`gateway_chat_reconcile_total`), retention (`gateway_retention_deleted_total`), and the legacy `gateway_pending_jobs` gauge. It accepts the admin token, the read-only token, or `GATEWAY_METRICS_TOKEN`. Set `GATEWAY_SECRET_ENCRYPTION_KEY` to encrypt stored credentials; see `.env.example`.
 
 `GATEWAY_BOT_ACCOUNTS_JSON` is supported only as a legacy startup import. Add new bot accounts from the admin page with the `bot_id`, `cts_url`, `secret_key`, and name issued when the bot is registered in the eXpress admin console.
 
 ## pybotx integration status
 
-`src/gateway/backend/bot.py` uses pybotx's `BotAccountProvider` snapshot so newly registered credentials apply without restarting the process. It persists authorized personal messages, deduplicates events, answers personal chats, and routes group messages to the selected template, with default replies for structured contact mentions, replies to the bot, and slash commands. Personal messages and text addressed to the bot in a group require the user's `use` grant. A template can require the same grant for its group commands. Use `allowed_data=all` in eXpress admin.
+`src/gateway/backend/bot.py` uses pybotx's `BotAccountProvider` snapshot so newly registered credentials apply without restarting the process. It deduplicates events, persists authorized personal messages (and group messages when history is enabled), answers personal chats, and routes group messages to the selected template, with default replies for structured contact mentions, replies to the bot, and slash commands. Personal messages and text addressed to the bot in a group require the user's `use` grant. A template can require the same grant for its group commands. Use `allowed_data=all` in eXpress admin.
 
 The main app mounts the documented pybotx routes and runs a PostgreSQL polling worker that sends queued notification messages through the gateway's own BotX client (`src/gateway/backend/botx_client.py`); message and summary replies still go through pybotx's `Bot.send_message`. `gateway.backend.bot` supplies the shared collector and Bot instance.
 
@@ -33,11 +33,14 @@ src/gateway/
 ├── worker.py    — BaseWorker → SupervisedWorker → JobWorker
 ├── routers/     — FastAPI APIRouter по доменам: bots, internal_bots, agents,
 │                  llms, grants, integrations, inbound, messages, system
-├── services/    — доменные операции: bots, identity, integrations, messages
-├── runtime/     — dispatch входящих сообщений и обработка очереди jobs
+├── services/    — доменные операции: agents, bots, bootstrap, identity,
+│                  integrations, internal_bots, messages, work_requests
+├── runtime/     — dispatch входящих сообщений, обработка очереди jobs,
+│                  retention
 ├── backend/     — ядро: модели БД, BotX-клиент, агенты, LLM, поручения ML Portal
 ├── frontend/    — статика админки (admin.html / admin.css / admin.js)
-└── bots/        — шаблоны ботов и BaseBot (echo, example, kopatych, change-management)
+└── bots/        — шаблоны ботов и BaseBot (echo, example, kopatych,
+                   change-management)
 ```
 
 `main.py` намеренно остаётся тонкой точкой входа: исторические импорты
@@ -109,7 +112,7 @@ Notifications are delivered **only to the user's personal chat with the bot** �
 
 The `202` response of a user-targeted send includes the resolved `user_huid` and the selected `chat_id`. Routes with a chat allowlist apply to explicit `chat_id` sends; user-addressed notifications (`user_huid`, `email`, `run_id`) require a route without a chat allowlist. The gateway returns `202 Accepted` with a `job_id` and status `pending`. The worker sends through BotX and checks chat availability every `GATEWAY_CHAT_RECONCILE_SECONDS` seconds. If a personal chat becomes unavailable, the worker resolves the user's current chat on its next delivery attempt.
 
-Use `GET /api/v1/messages/123` with the same API key to read the current `status` and number of `attempts`. `completed` means BotX confirmed the send. `failed` means all three attempts failed. The existing `/api/v1/notifications` URLs still work. Each POST creates a new job. If BotX accepts a message but its confirmation times out, a worker retry can send it again.
+Use `GET /api/v1/messages/123` with the same API key to read the current `status` and number of `attempts`. `completed` means BotX confirmed the send. `failed` means all three attempts failed. The existing `/api/v1/notifications` URLs still work. Each POST creates a new job. If BotX accepted a message but its confirmation timed out (the send may already be in the chat), the job is recorded as `uncertain` and is never retried automatically; the operator can reconcile it from the delivery log.
 
 `POST /api/v1/chats` queues a group-chat creation on behalf of an internal bot: pass `chat_name` and `users`, each with a `mail` from the eXpress directory and a `role` of `admin` or `user`. The request is accepted only with a route-scoped integration key whose BotX connection has an internal bot — the key determines the BotX; the admin token is not accepted. The whole request JSON is stored in the job and later in the chat record (`metadata["chat_settings"]` of incoming messages), the worker resolves the mails on CTS, creates the chat, appoints `admin` members as chat administrators, and retries with a growing pause while BotX is unavailable (authorization failures fail immediately). The response is `202` with a `job_id`; poll `GET /api/v1/messages/{job_id}` for the `chat_id`, members and delivery status.
 

@@ -1,3 +1,4 @@
+import asyncio
 import errno
 import json
 import logging
@@ -101,7 +102,7 @@ async def test_explicit_llm_tls_bypass_takes_precedence_over_saved_ca(monkeypatc
         await llm.aclose()
 
 
-async def test_debug_llm_logs_full_http_exchange_with_test_credentials(caplog):
+async def test_debug_llm_logs_exchange_metadata_without_secrets_or_dialog_content(caplog):
     payload = {"error": {"message": "wire response with sk-test-secret"}}
     llm = make_llm(lambda request: httpx.Response(429, json=payload, headers={"X-Request-ID": "upstream-429"}))
     caplog.set_level(logging.DEBUG, logger="gateway.backend.llm_client")
@@ -117,9 +118,10 @@ async def test_debug_llm_logs_full_http_exchange_with_test_credentials(caplog):
     ]
     assert request.args[0] == response.args[0]
     assert "'pass_id': 12, 'attempt': 2" in request.message
-    assert "Bearer sk-test-secret" in request.message and "Проверка лога" in request.message
-    assert "upstream-429" in response.message and "wire response with sk-test-secret" in response.message
-    assert all("sk-test-secret" not in record.message for record in caplog.records if record.levelno >= logging.INFO)
+    assert "bytes=" in request.message and "status=429" in response.message
+    assert "sk-test-secret" not in caplog.text
+    assert "Проверка лога" not in caplog.text
+    assert "wire response" not in caplog.text
 
 
 async def test_structured_call_sends_json_schema_and_parses_fenced_json():
@@ -389,3 +391,44 @@ def test_project_provider_schema_keeps_schemas_used_from_preserved_branches():
         "type": "object", "properties": {"a": {"type": "string", "minLength": 1}},
     }
     assert project_provider_schema(True) is True
+
+
+async def test_structured_fallback_cannot_extend_deadline():
+    modes = []
+
+    async def provider(request):
+        mode = json.loads(request.content)["response_format"]["type"]
+        modes.append(mode)
+        if mode == "json_schema":
+            return httpx.Response(400, json={"error": {"message": "response_format is not supported"}})
+        await asyncio.Event().wait()
+
+    llm = OpenAICompatibleLLM(
+        base_url="https://model.test", api_key="test-key", model="m",
+        timeout=0.05, transport=httpx.MockTransport(provider),
+    )
+    try:
+        async with asyncio.timeout(3):
+            with pytest.raises(LLMProviderError) as failure:
+                await llm.structured([{"role": "user", "content": "request"}], SCHEMA)
+        assert failure.value.code is LLMErrorCode.TIMEOUT
+        assert modes == ["json_schema", "json_object"]
+    finally:
+        await llm.aclose()
+
+
+async def test_connection_check_rejects_model_without_structured_mode(monkeypatch):
+    requests = []
+
+    def provider(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if "response_format" in body:
+            return httpx.Response(400, json={"error": {"message": "response_format is not supported"}})
+        return completion("plain chat works")
+
+    llm = make_llm(provider)
+    monkeypatch.setattr(agent_llm, "make_llm", lambda record: llm)
+    result = await agent_llm.check_llm(AgentLLM(id=1))
+    assert result["status"] == "unavailable"
+    assert [body["response_format"]["type"] for body in requests] == ["json_schema", "json_object"]

@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import httpx
+from pybotx import InvalidBotXStatusCodeError
 from sqlalchemy import or_, select
 
 from . import metrics
@@ -19,8 +20,11 @@ from .portal import QUESTIONS, TERMINAL, PortalEvent, _portal
 logger = logging.getLogger("gateway.backend.assignments")
 
 
-async def _start_poll_delivery(session_factory, run: KopatychRun, event: PortalEvent, body: str) -> int:
+async def _start_poll_delivery(session_factory, run: KopatychRun, event: PortalEvent, body: str) -> int | None:
     async with session_factory.begin() as session:
+        current = await session.get(KopatychRun, run.request_id, with_for_update=True)
+        if current is None or current.status == "delivery_uncertain" or current.cursor >= event.sequence:
+            return None
         saved = await session.get(AssignmentEvent, (run.request_id, event.event_id))
         if saved is None:
             job = Job(
@@ -45,7 +49,12 @@ async def _start_poll_delivery(session_factory, run: KopatychRun, event: PortalE
                     payload=_assignment_job_payload(run, event.event_id, event.kind, body),
                 )
                 session.add(job)
-        # The poller owns these deliveries, including retries after a restart.
+        if run.bot_id is not None and job.status in {"polling", "uncertain"}:
+            job.status = "uncertain"
+            job.payload = {**job.payload, "delivery_error": "delivery_unconfirmed"}
+            current.status = "delivery_uncertain"
+            return None
+        # Persist intent before sending to BotX. Test chat writes are locally idempotent.
         job.status = "polling"
         job.attempts = (job.attempts or 0) + 1
         job.payload = {**job.payload, "delivery_error": None}
@@ -56,7 +65,7 @@ async def _start_poll_delivery(session_factory, run: KopatychRun, event: PortalE
 async def _poll_run(session_factory, bot_client, request_id: UUID) -> None:
     async with session_factory() as session:
         run = await session.get(KopatychRun, request_id)
-        if run is None or run.run_id is None or run.delivery_mode != "poll":
+        if run is None or run.run_id is None or run.delivery_mode != "poll" or run.status == "delivery_uncertain":
             return
         run_id = run.run_id
         if run.bot_id is not None:
@@ -90,14 +99,26 @@ async def _poll_run(session_factory, bot_client, request_id: UUID) -> None:
         message_id = None
         if content:
             job_id = await _start_poll_delivery(session_factory, run, event, content)
+            if job_id is None:
+                return
             try:
                 message_id = await _reply_to_assignment(session_factory, bot_client, run, event.event_id, content)
             except Exception as exc:
+                rejected = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)) or (
+                    isinstance(exc, InvalidBotXStatusCodeError)
+                    and 400 <= exc.response.status_code < 500 and exc.response.status_code != 408
+                )
+                uncertain = run.bot_id is not None and not rejected
                 async with session_factory.begin() as session:
+                    current = await session.get(KopatychRun, request_id, with_for_update=True)
                     job = await session.get(Job, job_id)
                     if job is not None:
-                        job.status = "failed"
-                        job.payload = {**job.payload, "delivery_error": "timeout" if isinstance(exc, TimeoutError) else "send_failed"}
+                        job.status = "uncertain" if uncertain else "failed"
+                        job.payload = {
+                            **job.payload, "delivery_error": "delivery_unconfirmed" if uncertain else "send_failed",
+                        }
+                    if current is not None and uncertain:
+                        current.status = "delivery_uncertain"
                 raise
         async with session_factory.begin() as session:
             current = await session.get(KopatychRun, request_id)
@@ -138,6 +159,7 @@ async def poll_portal_runs(session_factory, bot_client) -> None:
             async with session_factory.begin() as session:
                 ready = (await session.scalars(select(KopatychRun).where(
                     KopatychRun.delivery_mode == "poll", KopatychRun.run_id.is_not(None),
+                    KopatychRun.status != "delivery_uncertain",
                     or_(KopatychRun.terminal.is_(False), KopatychRun.pending_ack_id.is_not(None)),
                     KopatychRun.poll_after <= datetime.now(UTC),
                 ).order_by(KopatychRun.poll_after).limit(10))).all()

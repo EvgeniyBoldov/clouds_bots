@@ -7,12 +7,12 @@ from sqlalchemy import delete, or_, select
 
 from .. import db
 from ..backend.agent_events import conversation_key
+from ..backend.agent_locks import reset_conversation
 from ..backend.botx_client import BotXClientError
 from ..backend.chats import personal_chat_for_user
 from ..backend.integrations import HandlerRequest
 from ..backend.models import (
     AgentConversation,
-    AgentMessage,
     Bot,
     BotTestChat,
     Chat,
@@ -84,16 +84,7 @@ async def clear_chat_history(request: HandlerRequest) -> str:
             AgentConversation, conversation_key(bot_id, chat_id), with_for_update=True,
         )
         if conversation is not None:
-            await session.execute(delete(AgentMessage).where(
-                AgentMessage.conversation_id == conversation.conversation_id,
-            ))
-            # Reset the dialog state along with the history: replying to a
-            # now-deleted message would fail, and a scheduled timer would fire
-            # with an empty transcript. Bumping the schedule version makes
-            # pending timer events skip (see process_next_event).
-            conversation.reply_to_message_id = None
-            conversation.next_wake_at = None
-            conversation.schedule_version += 1
+            await reset_conversation(session, conversation)
         if inbound is not None:
             inbound.payload = {**inbound.payload, "history_cleared": True}
     return confirmation

@@ -104,9 +104,9 @@ async def test_notifications_are_queued_and_forwarded_after_incoming_jobs(monkey
                 Chat(bot_id=bot_id, chat_id=uuid4(), chat_type="group"),
             ])
         monkeypatch.setattr(dispatch, "dispatch_queued_reply", AsyncMock(return_value=HandlerResult(text="reply")))
-        deliver = AsyncMock(side_effect=[RuntimeError("BotX unavailable"), None] + [
-            RuntimeError("BotX unavailable") for _ in range(3)
-        ])
+        # A rejected send did not create a message and can be attempted again.
+        rejected_send = BotXHTTPError("POST", "https://cts.example.org", 422, "Rejected")
+        deliver = AsyncMock(side_effect=[rejected_send, None, rejected_send, rejected_send, rejected_send])
         monkeypatch.setattr(jobs, "deliver_notification", deliver)
         send = AsyncMock()
 
@@ -1098,20 +1098,21 @@ def test_job_classification_separates_connect_failures_from_lost_replies():
     # Never connected: the request cannot have reached BotX, so retrying is safe.
     connect = botx_client.BotXConnectionError("CTS is unreachable")
     connect.__cause__ = httpx.ConnectTimeout("connect timed out")
-    outcome = jobs._classify_failure(connect, 1, None)
+    outcome = jobs._classify_failure(connect, 1, None, effect_started=False)
     assert outcome.status == "pending" and outcome.delivery_error == "botx_unavailable"
 
     # Connected and sent, then the reply was lost: retrying would duplicate the message.
     lost = botx_client.BotXConnectionError("connection lost")
     lost.__cause__ = httpx.ReadTimeout("read timed out")
-    outcome = jobs._classify_failure(lost, 1, None)
+    outcome = jobs._classify_failure(lost, 1, None, effect_started=True)
     assert outcome.status == "uncertain" and outcome.retry_at is None
 
     # A bare wait_for timeout cannot tell whether BotX accepted the message either.
-    assert jobs._classify_failure(TimeoutError("wait_for"), 1, None).status == "uncertain"
+    assert jobs._classify_failure(TimeoutError("wait_for"), 1, None, effect_started=True).status == "uncertain"
 
-    # A definitive 5xx response is retryable; authorization errors are not.
+    # A proxy 5xx after starting a send may hide an accepted operation.
     server = botx_client.BotXHTTPError("POST", "https://cts.example.org", 502, "")
-    assert jobs._classify_failure(server, 1, None).status == "pending"
+    assert jobs._classify_failure(server, 1, None, effect_started=True).status == "uncertain"
+    assert jobs._classify_failure(server, 1, None, effect_started=False).status == "pending"
     denied = botx_client.BotXHTTPError("POST", "https://cts.example.org", 401, "")
-    assert jobs._classify_failure(denied, 1, None).status == "failed"
+    assert jobs._classify_failure(denied, 1, None, effect_started=True).status == "failed"
