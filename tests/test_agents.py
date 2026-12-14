@@ -7,12 +7,14 @@ import json
 import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
+from prometheus_client import REGISTRY
 from pybotx import (
     BotXMethodCallbackNotFoundError,
     CallbackNotReceivedError,
@@ -3714,3 +3716,358 @@ async def test_model_pass_deadline_unblocks_the_next_dialog(world):
         assert [row.status for row in rows] == ["failed", "done"]
         assert rows[0].error == f"Agent pass deadline exceeded [{LLMErrorCode.TIMEOUT}]"
     assert [sent.body for sent in world.botx.sent] == ["next dialog works"]
+
+
+@pytest.mark.parametrize("marker", ["effect_started", "delivered_message_id"])
+async def test_worker_restart_cascades_uncertain_to_work_request(world, monkeypatch, marker):
+    """Recovery parks a create_chat job and marks its WorkRequest uncertain."""
+    async with world.sessions.begin() as session:
+        work = WorkRequest(integration_id=world.system_id, internal_bot_id=world.internal.id, bot_id=world.bot_id,
+                           launch_key=f"recovery-{marker}", external_id="recovery", a2a_system_id=world.system_id,
+                           a2a_url="https://portal.test", parameters={}, credentials="test")
+        session.add(work)
+        await session.flush()
+        payload = {"kind": "create_chat", "request": {"chat_name": "Work", "users": []},
+                   "bot_id": str(world.bot_id), "work_request_id": str(work.id)}
+        payload[marker] = str(uuid4()) if marker == "delivered_message_id" else True
+        session.add(Job(bot_id=world.bot_id, chat_id=uuid4(), payload=payload, status="processing", attempts=1))
+
+    async def pause(_):
+        pass
+
+    monkeypatch.setattr(worker, "process_jobs", pause)
+    await worker._recover_jobs_and_process(world.botx)
+    async with world.sessions() as session:
+        job = await one(session, Job)
+        assert job.status == "uncertain"
+        expected = ("worker_restarted_after_delivery" if marker == "delivered_message_id"
+                    else "worker_restarted_during_delivery")
+        assert job.payload["delivery_error"] == expected
+        assert job.payload.get("effect_started") is None  # stripped by terminal_job_payload
+        work = await one(session, WorkRequest)
+        assert work.status == "uncertain" and work.error == expected
+
+
+async def test_supervised_worker_restarts_then_recovers(world, monkeypatch):
+    name = "qa-supervisor"
+    n = {"value": 0}
+
+    class W(worker.SupervisedWorker):
+        failed_after_restarts = 10
+
+        async def work(self):
+            n["value"] += 1
+            if n["value"] < 3:
+                raise RuntimeError("crash")
+            # The first successful run resets the failure gauge; the next
+            # iteration ends the supervised loop deterministically so the test
+            # cannot leave a never-ending worker task behind.
+            if n["value"] == 4:
+                raise asyncio.CancelledError
+
+    W.name = name
+    before_restarts = REGISTRY.get_sample_value("gateway_worker_restarts_total", {"worker": name}) or 0
+    w = W()
+    task = asyncio.create_task(w.run())
+    try:
+        async with asyncio.timeout(5):
+            while not task.done():
+                await asyncio.sleep(0)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert n["value"] == 4
+    assert REGISTRY.get_sample_value("gateway_worker_restarts_total", {"worker": name}) == before_restarts + 2
+    # A successful run resets the failure gauge.
+    assert REGISTRY.get_sample_value("gateway_worker_failed", {"worker": name}) == 0
+
+
+async def test_supervised_worker_sets_failed_gauge_after_threshold(world, monkeypatch):
+    name = "qa-supervisor-fail"
+    n = {"value": 0}
+
+    class W(worker.SupervisedWorker):
+        failed_after_restarts = 2
+
+        async def work(self):
+            if n["value"] >= 3:
+                raise asyncio.CancelledError
+            n["value"] += 1
+            raise RuntimeError("always crashes")
+
+    W.name = name
+    w = W()
+    task = asyncio.create_task(w.run())
+    try:
+        async with asyncio.timeout(5):
+            while REGISTRY.get_sample_value("gateway_worker_failed", {"worker": name}) != 1:
+                await asyncio.sleep(0)
+            while not task.done():
+                await asyncio.sleep(0)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert REGISTRY.get_sample_value("gateway_worker_failed", {"worker": name}) == 1
+    assert n["value"] == 3
+
+
+async def test_supervise_loop_restarts_a_crashed_component(world, monkeypatch):
+    name = "qa-loop"
+    calls = {"n": 0}
+
+    async def factory():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("crash")
+
+    before = REGISTRY.get_sample_value("gateway_worker_restarts_total", {"worker": name}) or 0
+    await worker._supervise_loop(name, factory)
+    assert calls["n"] == 2
+    assert REGISTRY.get_sample_value("gateway_worker_restarts_total", {"worker": name}) == before + 1
+
+
+async def test_singleton_job_worker_runs_directly_outside_postgres(world, monkeypatch):
+    calls = {"n": 0}
+
+    class StubWorker:
+        async def run(self):
+            calls["n"] += 1
+
+    monkeypatch.setattr(worker.db, "engine", SimpleNamespace(dialect=SimpleNamespace(name="sqlite")))
+    w = worker.SingleInstanceJobWorker(world.botx)
+    w.worker = StubWorker()
+    await w.work()
+    assert calls["n"] == 1
+
+
+async def test_a2a_question_rejected_send_is_rescheduled(world, monkeypatch):
+    await enable_confirmations(world)
+    _, task = await delegate(world)
+    await deliver_all(world, world.botx)
+    pause_id = uuid4()
+    response = httpx.Response(422, text="Rejected", request=httpx.Request("POST", "https://cts.test/notify"))
+
+    async def reject(*args, **kwargs):
+        raise InvalidBotXStatusCodeError(response)
+
+    monkeypatch.setattr(world.botx, "send_message", reject)
+    await poll_confirmation(world, task, pause_id)
+    async with world.sessions() as session:
+        action = await one(session, AgentAction, AgentAction.kind == "confirm_question")
+        assert action.status == "pending" and action.attempts == 1
+        assert "InvalidBotXStatusCodeError" in action.last_error
+
+
+async def test_a2a_question_connect_error_is_rescheduled(world, monkeypatch):
+    await enable_confirmations(world)
+    _, task = await delegate(world)
+    await deliver_all(world, world.botx)
+    pause_id = uuid4()
+
+    async def conn_error(*args, **kwargs):
+        raise httpx.ConnectError("no route to host")
+
+    monkeypatch.setattr(world.botx, "send_message", conn_error)
+    await poll_confirmation(world, task, pause_id)
+    async with world.sessions() as session:
+        action = await one(session, AgentAction, AgentAction.kind == "confirm_question")
+        assert action.status == "pending" and action.attempts == 1
+        assert "ConnectError" in action.last_error
+
+
+async def test_a2a_question_unclassified_send_failure_is_parked(world, monkeypatch):
+    await enable_confirmations(world)
+    _, task = await delegate(world)
+    await deliver_all(world, world.botx)
+    pause_id = uuid4()
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(world.botx, "send_message", boom)
+    await poll_confirmation(world, task, pause_id)
+    async with world.sessions() as session:
+        action = await one(session, AgentAction, AgentAction.kind == "confirm_question")
+        assert action.status == "uncertain"
+        assert "RuntimeError" in action.last_error
+
+
+async def test_persist_failure_is_retried_three_times_then_succeeds(world, monkeypatch):
+    async with world.sessions.begin() as session:
+        session.add(Job(bot_id=world.bot_id, chat_id=world.chat_a, payload={
+            "kind": "notification", "text": "persist me",
+        }))
+    monkeypatch.setattr(jobs, "deliver_notification", AsyncMock())
+    calls = {"n": 0}
+    real_persist = jobs._persist
+
+    async def flaky_persist(session, execution, outcome):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise RuntimeError("db write failed")
+        await real_persist(session, execution, outcome)
+
+    monkeypatch.setattr(jobs, "_persist", flaky_persist)
+    task = asyncio.create_task(jobs.process_jobs(world.botx, world.sessions))
+    try:
+        async with asyncio.timeout(5):
+            while True:
+                async with world.sessions() as session:
+                    job = await one(session, Job)
+                    if job.status in {"completed", "failed", "uncertain"}:
+                        break
+                await asyncio.sleep(0)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert calls["n"] == 3 and job.status == "completed"
+
+
+async def test_persist_failure_raises_after_three_attempts(world, monkeypatch):
+    async with world.sessions.begin() as session:
+        session.add(Job(bot_id=world.bot_id, chat_id=world.chat_a, payload={
+            "kind": "notification", "text": "persist me",
+        }))
+    monkeypatch.setattr(jobs, "deliver_notification", AsyncMock())
+
+    async def always_fail(session, execution, outcome):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(jobs, "_persist", always_fail)
+    with pytest.raises(RuntimeError, match="db down"):
+        await jobs.process_jobs(world.botx, world.sessions)
+
+
+async def test_agent_worker_loop_survives_a_failed_step(world, monkeypatch):
+    calls = {"n": 0}
+
+    async def step():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("boom")
+        raise asyncio.CancelledError
+
+    task = asyncio.create_task(agent_worker._loop(step, "qa-agent"))
+    try:
+        async with asyncio.timeout(5):
+            while not task.done():
+                await asyncio.sleep(0)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    # The first failure is logged and the loop continues to the next step.
+    assert calls["n"] == 2
+
+
+async def test_run_agent_worker_cancels_cleanly_and_closes_registry(world, monkeypatch):
+    monkeypatch.setattr(agent_worker, "release_stale_locks", AsyncMock(return_value=False))
+    monkeypatch.setattr(agent_worker, "process_next_event", AsyncMock(return_value=False))
+    monkeypatch.setattr(agent_worker, "deliver_next_action", AsyncMock(return_value=False))
+    closed = []
+    monkeypatch.setattr(agent_worker.LLMRegistry, "aclose", AsyncMock(side_effect=lambda: closed.append(True)))
+
+    task = asyncio.create_task(agent_worker.run_agent_worker(world.sessions, world.botx))
+    try:
+        async with asyncio.timeout(5):
+            # Give the TaskGroup a chance to spin the three loops.
+            for _ in range(20):
+                await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert closed == [True]
+    assert agent_worker.release_stale_locks.await_count >= 1
+    assert agent_worker.process_next_event.await_count >= 1
+    assert agent_worker.deliver_next_action.await_count >= 1
+
+
+async def test_supervise_loop_sets_failed_gauge_after_threshold(world, monkeypatch):
+    name = "qa-loop-fail"
+    n = {"value": 0}
+
+    async def factory():
+        n["value"] += 1
+        raise RuntimeError("crash")
+
+    task = asyncio.create_task(worker._supervise_loop(name, factory))
+    try:
+        async with asyncio.timeout(5):
+            while (REGISTRY.get_sample_value("gateway_worker_failed", {"worker": name}) or 0) != 1:
+                await asyncio.sleep(0)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert n["value"] >= worker.SupervisedWorker.failed_after_restarts
+    assert REGISTRY.get_sample_value("gateway_worker_failed", {"worker": name}) == 1
+
+
+async def test_credential_sync_worker_reloads_accounts(world, monkeypatch):
+    calls = {"loads": 0}
+    replaced = []
+
+    async def load(session):
+        calls["loads"] += 1
+        return ["account"]
+
+    monkeypatch.setattr(worker, "load_accounts", load)
+    monkeypatch.setattr(worker.account_provider, "replace_all", lambda accounts: replaced.append(accounts))
+    task = asyncio.create_task(worker.CredentialSyncWorker().work())
+    try:
+        async with asyncio.timeout(5):
+            while calls["loads"] < 2:
+                await asyncio.sleep(0)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert calls["loads"] >= 2 and replaced and replaced[-1] == ["account"]
+
+
+async def test_recover_jobs_and_work_spawns_all_loops(world, monkeypatch):
+    spawned = []
+
+    async def fake_supervise(name, factory):
+        spawned.append(name)
+
+    monkeypatch.setattr(worker, "_supervise_loop", fake_supervise)
+    await worker.recover_jobs_and_work(world.botx)
+    assert spawned == ["jobs", "portal", "chat_reconcile", "agent", "retention"]
+
+
+async def test_job_worker_delegates_to_recovery(world, monkeypatch):
+    called = []
+
+    async def rec(bot_client):
+        called.append(bot_client)
+
+    monkeypatch.setattr(worker, "recover_jobs_and_work", rec)
+    await worker.JobWorker(world.botx).work()
+    assert called == [world.botx]
+
+
+async def test_backward_compatible_worker_entry_points(world, monkeypatch):
+    ran = []
+
+    class Stub:
+        def __init__(self, bot_client):
+            pass
+
+        async def run(self):
+            ran.append("run")
+
+    monkeypatch.setattr(worker, "SingleInstanceJobWorker", Stub)
+    await worker.job_worker(world.botx)
+    assert ran == ["run"]
+
+    class StubWorker(worker.JobWorker):
+        async def run(self):
+            ran.append("job")
+
+    monkeypatch.setattr(worker, "JobWorker", StubWorker)
+    await worker.supervise_worker(world.botx)
+    assert ran == ["run", "job"]
