@@ -23,9 +23,9 @@ from sqlalchemy import or_, select, update
 
 from .. import db
 from ..backend import assignments, botx_client, metrics
-from ..backend.chats import personal_chat_for_user, record_chat
+from ..backend.chats import lock_chat, personal_chat_for_user, record_chat
 from ..backend.config import settings
-from ..backend.models import Bot, BotTestChat, Chat, InternalBot, Job, WorkRequest
+from ..backend.models import Bot, BotTestChat, Chat, ChatHistoryReset, InternalBot, Job, WorkRequest
 from ..backend.test_chat import save_reply
 from ..services.identity import botx_user_huid
 from . import dispatch
@@ -278,7 +278,8 @@ async def _run_test_message(
         )
     if internal_bot is not None:
         execution.test_reply = await dispatch.dispatch_queued_message(
-            internal_bot, execution.bot_id, execution.chat_id, execution.payload,
+            internal_bot, execution.bot_id, execution.chat_id,
+            {**execution.payload, "job_id": execution.job_id},
             session=session,
         )
 
@@ -334,7 +335,8 @@ async def _run_template_message(
         metrics.ingress_dropped("groups_disabled")
         return
     reply = await dispatch.dispatch_queued_reply(
-        internal_bot, execution.bot_id, execution.chat_id, execution.payload,
+        internal_bot, execution.bot_id, execution.chat_id,
+        {**execution.payload, "job_id": execution.job_id},
         session=session,
     )
     execution.output, execution.bubbles = reply.text or "", reply.bubbles
@@ -452,10 +454,13 @@ async def _persist(
                     "Подробности в журнале шлюза."
                 )
             if execution.test_reply:
-                await save_reply(
-                    session, execution.chat_id, execution.test_reply,
-                    delivery_key=f"job:{execution.job_id}",
-                )
+                await lock_chat(session, execution.bot_id, execution.chat_id)
+                reset = await session.get(ChatHistoryReset, (execution.bot_id, execution.chat_id))
+                if reset is None or execution.job_id >= reset.job_id:
+                    await save_reply(
+                        session, execution.chat_id, execution.test_reply,
+                        delivery_key=f"job:{execution.job_id}",
+                    )
         if execution.delivered_message_id is not None:
             await assignments.record_assignment_delivery(
                 session, execution.payload, execution.delivered_message_id

@@ -33,6 +33,7 @@ from gateway import db, main, worker
 from gateway.backend import (
     a2a,
     a2a_run_token,
+    agent_confirmations,
     agent_delivery,
     agent_events,
     agent_llm,
@@ -518,6 +519,66 @@ async def test_clear_in_admin_test_chat_removes_chat_and_agent_transcripts(world
         async with world.sessions() as session:
             assert [row.body for row in await fetch(session, AgentMessage)] == ["другой чат"]
             assert len(await fetch(session, Message, Message.chat_id == chat_id)) == 1
+
+
+async def test_personal_clear_retries_only_its_job_and_blocks_old_context(world, monkeypatch):
+    async def admit_reply(_session_factory, request):
+        if request.command == "/clear" and request.metadata["is_reply_to_bot"]:
+            pytest.fail("/clear must not be treated as an answer to an A2A question")
+
+    monkeypatch.setattr(agent_confirmations, "admit_a2a_reply", admit_reply)
+
+    async def enqueue(text, *, reply=None):
+        message_id = str(uuid4())
+        command = "/clear" if text == "/clear" else None
+        async with world.sessions.begin() as session:
+            session.add(InboundEvent(
+                bot_id=world.bot_id, chat_id=world.chat_a, message_id=message_id, payload={},
+            ))
+            job = Job(bot_id=world.bot_id, chat_id=world.chat_a, payload={
+                "kind": "message", "text": text, "command": command, "sender_id": world.user_a,
+                "sender_name": "Пользователь", "message_id": message_id, "reply": reply,
+                "is_reply_to_bot": reply is not None,
+                "retain_content": False,
+            })
+            session.add(job)
+            await session.flush()
+        return jobs.JobExecution(job.id, world.bot_id, world.chat_a, job.payload, 1)
+
+    async def run(execution):
+        async with world.sessions() as session:
+            await jobs._run_template_message(execution, session, world.botx, world.sessions)
+        return execution.output
+
+    old = await enqueue("старая история")
+    await run(old)
+    delayed = await enqueue("отложенное сообщение")
+    clear = await enqueue("/clear", reply={"message_id": str(uuid4()), "author_id": str(world.bot_id)})
+    confirmation = await run(clear)
+    assert confirmation == "История чата на платформе очищена."
+    await run(delayed)
+    assert not await agents.record_message_event(
+        world.sessions, agent_id=world.agent_id, internal_bot_id=world.internal.id,
+        bot_id=world.bot_id, chat_id=world.chat_a, chat_type="personal", user_id=world.user_a,
+        message_id=delayed.payload["message_id"], text=delayed.payload["text"], job_id=delayed.job_id,
+    )
+    quoted = await enqueue("новый вопрос", reply={
+        "message_id": old.payload["message_id"], "body": old.payload["text"],
+    })
+    await run(quoted)
+    async with world.sessions.begin() as session:
+        receipt = await one(session, InboundEvent, InboundEvent.message_id == clear.payload["message_id"])
+        await session.delete(receipt)
+    assert await run(clear) == confirmation
+    llm = ScriptedLLM({})
+    await process(world, llm, passes=2)
+    assert llm.transcript(0) == []
+    assert "reply_to" not in llm.envelope(0)["wake"]
+    async with world.sessions() as session:
+        assert [row.body for row in await fetch(session, AgentMessage)] == ["новый вопрос"]
+    assert await run(await enqueue("/clear")) == confirmation
+    async with world.sessions() as session:
+        assert not await fetch(session, AgentMessage)
 
 
 # --------------------------------------------------------------------------------------

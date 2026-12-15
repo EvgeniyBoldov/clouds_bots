@@ -171,6 +171,7 @@ async def handle_agent_text(request: HandlerRequest, *, text: str | None = None)
         identity={"ad_login": request.metadata.get("sender_ad_login"),
                   "ad_domain": request.metadata.get("sender_ad_domain")},
         test_chat=request.metadata.get("test_chat", False),
+        job_id=request.metadata.get("job_id"),
     )
     return None
 

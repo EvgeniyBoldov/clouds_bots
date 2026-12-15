@@ -41,6 +41,7 @@ from .agent_confirmations import (
 from .agent_events import accept_result, task_origin
 from .agent_locks import _locked_action, dialog_binding_matches
 from .agent_passes import target_label
+from .chats import lock_chat
 from .config import settings
 from .integrations import ExternalSystem
 from .models import (
@@ -105,6 +106,9 @@ async def deliver_next_action(session_factory, bot_client) -> bool:
             "payload": dict(action.payload), "bot_id": action.bot_id, "chat_id": action.chat_id,
             "task_id": action.task_id,
             "pass_id": action.pass_id,
+            "conversation_id": action.conversation_id,
+            "internal_bot_id": conversation.internal_bot_id if conversation is not None else None,
+            "context_version": conversation.context_version if conversation is not None else None,
         }
     if snapshot["kind"] == "send_message":
         return await _deliver_message(session_factory, snapshot, token, bot_client)
@@ -126,9 +130,16 @@ async def _deliver_message(session_factory, snapshot: dict, token: UUID, bot_cli
     try:
         if payload.get("test_chat"):
             async with session_factory.begin() as session:
-                delivered = await save_reply(
-                    session, snapshot["chat_id"], payload["text"], delivery_key=snapshot["dedup_key"],
-                )
+                # /clear takes the same lock before deleting test chat history.
+                await lock_chat(session, snapshot["internal_bot_id"], snapshot["chat_id"])
+                conversation = await session.get(AgentConversation, snapshot["conversation_id"])
+                skipped = conversation is None or snapshot["context_version"] != conversation.context_version
+                if not skipped:
+                    delivered = await save_reply(
+                        session, snapshot["chat_id"], payload["text"], delivery_key=snapshot["dedup_key"],
+                    )
+            if skipped:
+                return await _finish_action(session_factory, snapshot, token, "skipped", "dialog_changed")
         elif snapshot["kind"] == "confirm_question":
             delivered = await _send_question(session_factory, bot_client, snapshot, token)
         else:

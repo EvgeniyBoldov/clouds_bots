@@ -19,6 +19,7 @@ from .agent_confirmations import (
 from .agent_llm import LLMRegistry, describe_error
 from .agent_locks import _locked_event, dialog_binding_matches, renew_event_lock, reset_conversation
 from .agent_passes import AgentDecision, commit_decision, run_pass
+from .chats import lock_chat
 from .config import settings
 from .identity import display_name, safe_timezone
 from .llm_client import LLMErrorCode, LLMOutputError, LLMProviderError
@@ -32,8 +33,10 @@ from .models import (
     AgentPass,
     AgentResult,
     AgentTask,
+    ChatHistoryReset,
     ExternalA2AAgent,
     InternalBot,
+    Message,
 )
 from .work_requests import find_chat_work
 
@@ -65,8 +68,8 @@ async def record_message_event(session_factory, *, agent_id: int, internal_bot_i
                                chat_id: UUID, chat_type: str, user_id: str, message_id: str, text: str,
                                reply: dict | None = None, identity: dict | None = None,
                                sender_name: str | None = None, sender_timezone: str | None = None,
-                               test_chat: bool = False) -> bool:
-    """Register a user message as a dialog event. Returns False for an already registered message."""
+                               test_chat: bool = False, job_id: int | None = None) -> bool:
+    """Register a user message unless it was already registered or cleared."""
     source_id = _uuid(message_id)
     if source_id is None:
         return False
@@ -83,6 +86,11 @@ async def record_message_event(session_factory, *, agent_id: int, internal_bot_i
     for attempt in (1, 2):
         try:
             async with session_factory.begin() as session:
+                # Serialize admission with /clear, including the first message in a dialog.
+                await lock_chat(session, bot_id, chat_id)
+                reset = await session.get(ChatHistoryReset, (bot_id, chat_id))
+                if reset is not None and job_id and job_id <= reset.job_id:
+                    return False
                 agent = await session.get(Agent, agent_id, with_for_update=True)
                 if agent is None or agent.internal_bot_id != internal_bot_id:
                     return False
@@ -96,6 +104,23 @@ async def record_message_event(session_factory, *, agent_id: int, internal_bot_i
                     session, agent_id=agent_id, internal_bot_id=internal_bot_id, bot_id=bot_id,
                     chat_id=chat_id, chat_type=chat_type, test_chat=test_chat,
                 )
+                if reset is not None and referenced:
+                    # BotX can include a quote of a message still visible in eXpress.
+                    # After a reset, use a quote only if its source is in local history.
+                    quoted_id = referenced["message_id"]
+                    saved_body = await session.scalar(select(Message.body).where(
+                        Message.bot_id == bot_id, Message.chat_id == chat_id,
+                        Message.message_id == quoted_id,
+                    ).limit(1))
+                    if saved_body is None and (source := _uuid(quoted_id)) is not None:
+                        saved_body = await session.scalar(select(AgentMessage.body).where(
+                            AgentMessage.conversation_id == conversation.conversation_id,
+                            AgentMessage.message_id == source,
+                        ).limit(1))
+                    payload["referenced_context"] = (
+                        {"text": saved_body[:1000], "message_id": quoted_id}
+                        if saved_body is not None else None
+                    )
                 same_user = conversation.initiator_huid == user_id
                 # A later callback of the same speaker without a name keeps the known one.
                 sender_name = sender_name or (conversation.initiator_name if same_user else None)

@@ -18,7 +18,14 @@ from ..backend.integrations import (
     HandlerResult,
     HttpHandler,
 )
-from ..backend.models import Bot, Chat, InternalBot, Message, NotificationIntegration
+from ..backend.models import (
+    Bot,
+    Chat,
+    ChatHistoryReset,
+    InternalBot,
+    Message,
+    NotificationIntegration,
+)
 from ..bots.base import BaseBot, get_template
 
 logger = logging.getLogger(__name__)
@@ -242,10 +249,11 @@ async def _dispatch_internal_reply(
     backend = get_template(bot_record.template_id)
     handler_class = backend.bot_class if backend else BaseBot
     handler = handler_class()
-    answer = await handler.answer_a2a_question(request)
-    if answer is not None:
-        return HandlerResult(text=answer)
     command_name = handler_class.command_name(request)
+    if command_name != "/clear":
+        answer = await handler.answer_a2a_question(request)
+        if answer is not None:
+            return HandlerResult(text=answer)
     if command_name:
         if not backend or not (
             backend.bot_class.has_command(command_name)
@@ -290,6 +298,11 @@ async def dispatch_queued_reply(
     command_name = payload.get("command") or (
         "/summary" if payload.get("kind") == "summary" else None
     )
+    job_id = payload.get("job_id")
+    if job_id and command_name != "/clear":
+        reset = await session.get(ChatHistoryReset, (bot_id, chat_id))
+        if reset is not None and job_id < reset.job_id:
+            return HandlerResult()
     request = HandlerRequest(
         bot_id=str(bot_id),
         chat_id=str(chat_id),
@@ -301,6 +314,7 @@ async def dispatch_queued_reply(
         button_source_id=payload.get("button_source_id"),
         button_data=payload.get("button_data") or {},
         metadata={
+            "job_id": job_id,
             "is_mentioned": payload.get("is_mentioned", False),
             "is_reply_to_bot": payload.get("is_reply_to_bot", False),
             "test_chat": payload.get("kind") == "test_message",

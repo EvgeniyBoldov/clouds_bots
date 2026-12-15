@@ -96,6 +96,13 @@ class Message(Base):
     __table_args__ = (UniqueConstraint("bot_id", "message_id", "direction"), Index("ix_messages_history", "bot_id", "chat_id", "created_at"))
 
 
+class ChatHistoryReset(Base):
+    __tablename__ = "chat_history_resets"
+    bot_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    chat_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    job_id: Mapped[int] = mapped_column(Integer)
+
+
 class InboundEvent(Base):
     __tablename__ = "inbound_events"
     id: Mapped[int] = mapped_column(primary_key=True)

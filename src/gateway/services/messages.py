@@ -9,13 +9,14 @@ from .. import db
 from ..backend.agent_events import conversation_key
 from ..backend.agent_locks import reset_conversation
 from ..backend.botx_client import BotXClientError
-from ..backend.chats import personal_chat_for_user
+from ..backend.chats import lock_chat, personal_chat_for_user
 from ..backend.integrations import HandlerRequest
 from ..backend.models import (
     AgentConversation,
     Bot,
     BotTestChat,
     Chat,
+    ChatHistoryReset,
     InboundEvent,
     Job,
     KopatychRun,
@@ -33,6 +34,7 @@ logger = logging.getLogger("gateway")
 async def clear_chat_history(request: HandlerRequest) -> str:
     bot_id, chat_id = uuid.UUID(request.bot_id), uuid.UUID(request.chat_id)
     confirmation = "История чата на платформе очищена."
+    job_id = request.metadata.get("job_id")
     async with db.Session.begin() as session:
         # In a personal chat the ingress already required a "use" grant before
         # the message was queued, so the command needs no second check here.
@@ -46,6 +48,14 @@ async def clear_chat_history(request: HandlerRequest) -> str:
             ).limit(1))
             if grant is None:
                 return "У вас нет права очищать историю этого чата."
+
+        await lock_chat(session, bot_id, chat_id)
+        reset = await session.get(ChatHistoryReset, (bot_id, chat_id))
+        if reset is not None and job_id:
+            if job_id == reset.job_id:
+                return confirmation
+            if job_id < reset.job_id:
+                return "История уже очищена более поздней командой."
 
         test_chat = request.metadata.get("test_chat", False)
         inbound = None
@@ -75,6 +85,16 @@ async def clear_chat_history(request: HandlerRequest) -> str:
         elif inbound is not None:
             # In a chat with history disabled only the callback receipt is stored.
             cutoff = Message.created_at <= inbound.created_at
+        elif job_id and not test_chat:
+            # Retention can remove the callback before a delayed job runs.
+            queued_at = await session.scalar(select(Job.created_at).where(
+                Job.id == job_id, Job.bot_id == bot_id, Job.chat_id == chat_id,
+                Job.payload["message_id"].as_string() == request.message_id,
+                Job.payload["command"].as_string() == "/clear",
+            ))
+            if queued_at is None:
+                return "История чата не найдена."
+            cutoff = Message.created_at <= queued_at
         else:
             # The test chat command itself is removed on the first execution.
             return "История чата не найдена."
@@ -87,6 +107,11 @@ async def clear_chat_history(request: HandlerRequest) -> str:
             await reset_conversation(session, conversation)
         if inbound is not None:
             inbound.payload = {**inbound.payload, "history_cleared": True}
+        if job_id:
+            if reset is None:
+                session.add(ChatHistoryReset(bot_id=bot_id, chat_id=chat_id, job_id=job_id))
+            else:
+                reset.job_id = job_id
     return confirmation
 
 
