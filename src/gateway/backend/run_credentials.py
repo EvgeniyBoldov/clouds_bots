@@ -6,7 +6,7 @@ from uuid import UUID
 from fastapi import HTTPException
 from sqlalchemy import select
 
-from . import botx_client
+from . import botx_client, credential_trace
 from .a2a import A2AClient
 from .a2a_run_token import (
     CHAT_RUN_CREDENTIALS_KEY,
@@ -100,6 +100,10 @@ async def _run_credentials_for_task(
     session_factory, task: AgentTask, client: A2AClient,
 ) -> list[dict[str, str]] | None:
     """Build credentials for this submission attempt using the task's stored scope."""
+    trace_ids = {
+        "task_id": task.task_id, "chat_id": task.chat_id,
+        "work_request_id": task.work_request_id, "a2a_integration_id": client.system.id,
+    }
     if task.work_request_id is not None:
         entries = await credentials_for_submission(session_factory, task, client.system.id, client.url)
         if (
@@ -107,18 +111,24 @@ async def _run_credentials_for_task(
             or not client.url.startswith("https://") or not client.system.effective_verify_tls
         ):
             raise RunCredentialError("Work credentials require a verified HTTPS Bearer A2A connection.")
-        return build_task_credentials(
-            integration_token=client.system.token, task_id=task.task_id, entries=entries,
+    else:
+        entries = None
+        if task.bot_id is not None:
+            async with session_factory() as session:
+                chat = await session.scalar(select(Chat).where(
+                    Chat.bot_id == task.bot_id, Chat.chat_id == task.chat_id,
+                ))
+            if chat is not None:
+                entries = chat_run_credential_entries(chat.settings or {})
+    if credential_trace.enabled():
+        credential_trace.trace(
+            "gateway_a2a_credentials_loaded", **trace_ids,
+            storage="work_request" if task.work_request_id is not None else "chat",
+            credentials=[
+                credential_trace.credential_fields(entry["source_slug"], entry["auth_type"], entry["payload"])
+                for entry in map(normalize_entry, entries or [])
+            ],
         )
-    if task.bot_id is None:
-        return None
-    async with session_factory() as session:
-        chat = await session.scalar(select(Chat).where(
-            Chat.bot_id == task.bot_id, Chat.chat_id == task.chat_id,
-        ))
-    if chat is None:
-        return None
-    entries = chat_run_credential_entries(chat.settings or {})
     if entries is None:
         return None
     integration_token = client.system.token

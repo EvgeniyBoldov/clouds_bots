@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from .. import db
-from ..backend import secrets
+from ..backend import credential_trace, secrets
 from ..backend.a2a import a2a_tasks_url
 from ..backend.a2a_run_token import RunCredentialError, build_task_credentials, normalize_entry
 from ..backend.integrations import HandlerRequest
@@ -90,12 +90,22 @@ def _encrypt_credentials(request: StartWorkRequest) -> str:
 
 
 async def start(request: StartWorkRequest, token: NotificationToken | None) -> dict:
+    entries = [
+        credential_trace.credential_fields(entry.source_slug, entry.auth_type, entry.payload)
+        for entry in request.credentials
+    ] if credential_trace.enabled() else []
+    credential_trace.trace(
+        "gateway_work_request", route="/api/v1/work-requests", launch_key=request.launch_key,
+        bot_id=token.bot_id if token else None, integration_id=token.integration_id if token else None,
+        member_roles=[user.role for user in request.users], credentials=entries,
+    )
     if token is None:
         raise HTTPException(401, "Integration token required")
     if token.bot_id is None:
         raise HTTPException(422, "A route-scoped token is required")
     if request.bot_id is not None and request.bot_id != token.bot_id:
         raise HTTPException(403, "bot_id does not match the token's BotX route")
+    job_id = None
     async with db.Session.begin() as session:
         if not await allows_notification(session, token, token.bot_id, None, user_targeted=True):
             raise HTTPException(403, "System is not authorized to act on this BotX")
@@ -126,13 +136,16 @@ async def start(request: StartWorkRequest, token: NotificationToken | None) -> d
                 async with session.begin_nested():
                     session.add(work)
                     await session.flush()
-                    session.add(Job(
+                    job = Job(
                         bot_id=token.bot_id, chat_id=work.id, notification_token_id=token.id,
                         payload={
                             "kind": "create_chat", "bot_id": str(token.bot_id),
                             "work_request_id": str(work.id), "request": chat.model_dump(mode="json"),
                         },
-                    ))
+                    )
+                    session.add(job)
+                    await session.flush()
+                    job_id = job.id
             except IntegrityError as exc:
                 # Only a launch_key race is retried; FK/CHECK violations must surface.
                 if "launch_key" not in str(getattr(exc, "orig", exc)).lower():
@@ -144,7 +157,14 @@ async def start(request: StartWorkRequest, token: NotificationToken | None) -> d
             token.bot_id, request.external_id, parameters
         ):
             raise HTTPException(409, "Launch key is already bound to another request")
-        return public_status(work)
+        result = public_status(work)
+        system_id = work.a2a_system_id
+    credential_trace.trace(
+        "gateway_work_committed", http_status=202, work_request_id=result["request_id"],
+        job_id=job_id, reused=job_id is None, status=result["status"], chat_id=result["chat_id"],
+        a2a_integration_id=system_id, submitted_credentials=entries,
+    )
+    return result
 
 
 async def context_for_message(request: HandlerRequest) -> WorkContext | None:

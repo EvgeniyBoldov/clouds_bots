@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 import httpx
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, model_validator
 
-from . import http_clients
+from . import credential_trace, http_clients
 from .agent_common import logger
 from .config import settings
 from .http_activity import observe_http
@@ -202,7 +202,24 @@ class A2AClient:
 
     async def submit(self, payload: dict) -> str:
         """POST the task; returns the accepted task_id. Transport errors propagate for retries."""
+        if credential_trace.enabled():
+            credential_trace.trace(
+                "gateway_a2a_post", task_id=payload["task_id"], conversation_id=payload.get("conversation_id"),
+                integration_id=self.system.id, connector=self.system.source,
+                a2a_bearer_fp=credential_trace.fingerprint(self.system.token) if self.system.auth_type == "bearer" else None,
+                agent=payload.get("agent"), body_fields=sorted(payload),
+                data_fields=sorted(payload.get("data") or {}),
+                credentials=[{
+                    "source_slug": item["source_slug"], "auth_type": item["auth_type"],
+                    "blob_fp": credential_trace.fingerprint(item["token"]),
+                } for item in (payload.get("credentials") or [])],
+            )
         response = await self._request("POST", self.url, payload["task_id"], payload=payload)
+        if credential_trace.enabled():
+            credential_trace.trace(
+                "gateway_a2a_post_response", task_id=payload["task_id"], http_status=response.status_code,
+                response_bytes=len(response.content),
+            )
         if response.status_code == 202:
             try:
                 accepted = AcceptedTask.model_validate(response.json())

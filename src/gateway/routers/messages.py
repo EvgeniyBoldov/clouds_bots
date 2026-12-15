@@ -6,7 +6,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 
 from .. import db
-from ..backend import botx_client
+from ..backend import botx_client, credential_trace
 from ..backend.models import (
     Bot,
     Chat,
@@ -226,6 +226,12 @@ async def create_group_chat(
         )
         session.add(job)
         await session.flush()
+    credential_trace.trace(
+        "gateway_chat_request_committed", route="/api/v1/chats", http_status=202,
+        job_id=job.id, bot_id=bot_id, integration_id=token.integration_id,
+        status="pending", member_roles=[user.role for user in req.users],
+        accepts_run_credentials=False,
+    )
     return {"job_id": job.id, "status": "pending"}
 
 
@@ -274,8 +280,13 @@ async def start_work(
     try:
         data = StartWorkRequest.model_validate_json(await request.body())
     except ValidationError:
+        credential_trace.trace("gateway_work_rejected", http_status=422, reason="invalid_request")
         raise HTTPException(422, "Invalid work request") from None
-    return await work_requests.start(data, token)
+    try:
+        return await work_requests.start(data, token)
+    except HTTPException as exc:
+        credential_trace.trace("gateway_work_rejected", http_status=exc.status_code, launch_key=data.launch_key)
+        raise
 
 
 @router.get("/api/v1/work-requests/{request_id}")

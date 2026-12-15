@@ -22,7 +22,7 @@ from pybotx.client.exceptions.base import BaseClientError
 from sqlalchemy import or_, select, update
 
 from .. import db
-from ..backend import assignments, botx_client, metrics
+from ..backend import assignments, botx_client, credential_trace, metrics
 from ..backend.chats import lock_chat, personal_chat_for_user, record_chat
 from ..backend.config import settings
 from ..backend.models import Bot, BotTestChat, Chat, ChatHistoryReset, InternalBot, Job, WorkRequest
@@ -121,6 +121,11 @@ async def process_create_chat_job(
         if not bot or not bot.enabled or not bot.cts_url or not bot.secret_key:
             raise ValueError("Chat-creation BotX is unavailable")
     work_id = uuid.UUID(payload["work_request_id"]) if payload.get("work_request_id") else None
+    trace_ids = {"job_id": execution.job_id if execution else None, "work_request_id": work_id, "bot_id": bot_id}
+    credential_trace.trace(
+        "gateway_chat_job_started", **trace_ids, attempt=execution.attempts if execution else None,
+        member_count=len(request["users"]),
+    )
     chat_id = uuid.UUID(payload["chat_id"]) if payload.get("chat_id") else None
     members: list[dict] = payload.get("members", [])
     if work_id:
@@ -148,6 +153,7 @@ async def process_create_chat_job(
                 request["chat_name"], "group_chat",
                 [uuid.UUID(member["user_huid"]) for member in members],
             )
+            credential_trace.trace("gateway_botx_chat_created", **trace_ids, chat_id=chat_id)
             if work_id or execution is not None:
                 # Persist the chat before administrator setup so recovery can resume there.
                 async with session_factory.begin() as session:
@@ -170,6 +176,7 @@ async def process_create_chat_job(
         admins = [uuid.UUID(member["user_huid"]) for member in members if member["role"] == "admin"]
         if admins:
             await client.add_chat_admins(chat_id, admins)
+            credential_trace.trace("gateway_botx_admins_added", **trace_ids, chat_id=chat_id, count=len(admins))
     async with session_factory.begin() as session:
         chat = await record_chat(session, bot_id, chat_id, "group")
         chat.settings = {
@@ -177,6 +184,7 @@ async def process_create_chat_job(
             "create_request": request,
             "create_members": members,
         }
+    credential_trace.trace("gateway_chat_committed", **trace_ids, chat_id=chat_id, member_count=len(members))
     return chat_id, members
 
 
@@ -626,6 +634,13 @@ async def process_jobs(bot_client, session_factory=None):
             logger.error(
                 "Job %s failed permanently after %d attempts",
                 execution.job_id, execution.attempts,
+            )
+        if execution.kind == "create_chat":
+            credential_trace.trace(
+                "gateway_chat_job_outcome", job_id=execution.job_id, attempt=execution.attempts,
+                work_request_id=execution.payload.get("work_request_id"),
+                chat_id=execution.created_chat_id, status=outcome.status,
+                error_code=outcome.delivery_error, retry_at=outcome.retry_at,
             )
         for attempt in range(1, 4):
             try:

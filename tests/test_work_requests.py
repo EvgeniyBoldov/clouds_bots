@@ -192,7 +192,9 @@ async def test_encrypt_credentials_validates_key_and_payload(monkeypatch):
     assert broken_key.value.status_code == 503
 
 
-async def test_start_creates_the_chat_job_and_reuses_the_launch(work_world):
+async def test_start_creates_the_chat_job_and_reuses_the_launch(work_world, monkeypatch, caplog):
+    monkeypatch.setenv("RUN_CREDENTIAL_TRACE", "1")
+    caplog.set_level("INFO", logger="gateway.backend.credential_trace")
     created = await work_requests.start(start_request(), work_world.token)
     assert created["status"] == "pending" and created["chat_id"] is None
     repeated = await work_requests.start(start_request(), work_world.token)
@@ -204,6 +206,12 @@ async def test_start_creates_the_chat_job_and_reuses_the_launch(work_world):
     assert work.external_id == "CHG-42"
     assert job.payload["kind"] == "create_chat"
     assert job.payload["work_request_id"] == str(work.id)
+    assert "stage=gateway_work_committed" in caplog.text
+    assert f"job_id={job.id} reused=False" in caplog.text
+    assert "job_id=None reused=True" in caplog.text
+    assert "'source_slug': 'external-system'" in caplog.text
+    assert "'token_fp': '" in caplog.text
+    assert "raw-token" not in caplog.text
 
     with pytest.raises(HTTPException) as conflict:
         await work_requests.start(start_request(external_id="CHG-43"), work_world.token)
