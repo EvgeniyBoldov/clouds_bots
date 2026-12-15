@@ -5,7 +5,7 @@ from cryptography.fernet import Fernet
 from pydantic import ValidationError
 from sqlalchemy import Column, Integer, MetaData, Table, create_engine, select
 
-from gateway import main
+from gateway import main, security
 from gateway.backend import secrets as secret_store
 from gateway.backend.config import Settings
 from gateway.backend.secrets import EncryptedText
@@ -194,3 +194,114 @@ async def test_readonly_admin_token_only_reads(monkeypatch):
             headers={"X-Admin-Token": "admin-secret"},
         )
         assert full.status_code == 200
+
+
+async def test_admin_session_cookie_roundtrip_and_logout(monkeypatch):
+    monkeypatch.setattr(main.settings, "admin_token", "admin-secret")
+    transport = httpx.ASGITransport(app=main.app)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        assert (await client.get("/api/v1/admin/session")).status_code == 401
+
+        login = await client.post("/api/v1/admin/login", json={"token": "admin-secret"})
+        assert login.status_code == 200
+        assert login.json() == {"authenticated": True}
+        assert login.headers["cache-control"] == "no-store"
+        cookie = login.cookies[main.ADMIN_SESSION_COOKIE]
+        assert cookie
+
+        session = await client.get("/api/v1/admin/session")
+        assert session.status_code == 200 and session.json() == {"authenticated": True}
+
+        logout = await client.post("/api/v1/admin/logout")
+        assert logout.status_code == 204
+        assert (await client.get("/api/v1/admin/session")).status_code == 401
+
+
+def test_admin_session_signature_is_time_bounded(monkeypatch):
+    monkeypatch.setattr(security.settings, "admin_token", "admin-secret")
+    now = 1_800_000_000
+    monkeypatch.setattr(security.time, "time", lambda: now)
+
+    def cookie(timestamp: int) -> str:
+        value = str(timestamp)
+        return f"{value}.{security._session_signature(value)}"
+
+    assert security._valid_admin_session(None) is False
+    assert security._valid_admin_session("garbage") is False
+    assert security._valid_admin_session(cookie(now)) is True
+    assert security._valid_admin_session(cookie(now + 120)) is False
+    assert security._valid_admin_session(cookie(now - security.ADMIN_SESSION_TTL - 1)) is False
+    assert security._valid_admin_session(f"{now}.deadbeef") is False
+
+    monkeypatch.setattr(security.settings, "admin_token", "")
+    assert security._valid_admin_session(cookie(now)) is False
+
+
+def test_login_retry_after_forgets_stale_windows(monkeypatch):
+    monkeypatch.setattr(security.settings, "admin_login_lock_seconds", 60)
+    now = 1_000.0
+    monkeypatch.setattr(security.time, "monotonic", lambda: now)
+
+    security._LOGIN_FAILURES["locked"] = (3, now - 100, now + 30)
+    assert security._login_retry_after("locked") == 30
+
+    security._LOGIN_FAILURES["expired"] = (3, now - 100, now - 1)
+    assert security._login_retry_after("expired") == 0
+    assert "expired" not in security._LOGIN_FAILURES
+
+    security._LOGIN_FAILURES["stale"] = (1, now - 120, 0.0)
+    assert security._login_retry_after("stale") == 0
+    assert "stale" not in security._LOGIN_FAILURES
+
+
+def test_record_login_failure_restarts_a_stale_window(monkeypatch):
+    monkeypatch.setattr(security.settings, "admin_login_max_attempts", 3)
+    monkeypatch.setattr(security.settings, "admin_login_lock_seconds", 60)
+    now = 1_000.0
+    monkeypatch.setattr(security.time, "monotonic", lambda: now)
+
+    security._LOGIN_FAILURES["key"] = (2, now - 120, now - 1)
+    security._record_login_failure("key")
+    count, started, locked_until = security._LOGIN_FAILURES["key"]
+    assert count == 1 and started == now and locked_until == 0.0
+
+
+async def test_metrics_and_notification_tokens_are_checked(monkeypatch):
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    monkeypatch.setattr(security.settings, "metrics_token", "metrics-secret")
+    monkeypatch.setattr(security.settings, "admin_token", "admin-secret")
+    monkeypatch.setattr(security.settings, "notification_token", "env-secret")
+    request = Request({"type": "http", "method": "GET", "headers": []})
+
+    assert await security.authorized_metrics(
+        request, x_admin_token=None, x_metrics_token="metrics-secret",
+    ) is None
+    with pytest.raises(HTTPException):
+        await security.authorized_metrics(request, x_admin_token=None, x_metrics_token="wrong")
+    assert await security.authorized_metrics(
+        request, x_admin_token="admin-secret", x_metrics_token=None,
+    ) is None
+
+    assert await security.authorized_notification(
+        request, x_api_key="env-secret", x_notification_token=None, x_admin_token=None,
+    ) is None
+    with pytest.raises(HTTPException):
+        await security.authorized_notification(
+            request, x_api_key="bad-key", x_notification_token=None, x_admin_token=None,
+        )
+    # The hidden X-Notification-Token header is used when X-API-Key is absent.
+    assert await security.authorized_notification(
+        request, x_api_key=None, x_notification_token="env-secret",
+        x_admin_token=None,
+    ) is None
+
+
+def test_secret_encryption_key_must_be_a_valid_fernet_key():
+    with pytest.raises(ValidationError, match="ASCII"):
+        Settings(_env_file=None, secret_encryption_key="ключ")
+    with pytest.raises(ValidationError, match="Fernet key"):
+        Settings(_env_file=None, secret_encryption_key="not-a-key")
+    assert Settings(_env_file=None, secret_encryption_key="").secret_encryption_key == ""

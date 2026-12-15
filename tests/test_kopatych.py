@@ -360,3 +360,22 @@ async def test_assignment_callback_routes_only_through_the_durable_binding(monke
             with suppress(asyncio.CancelledError):
                 await worker
         await engine.dispose()
+
+
+def test_kopatych_help_and_cancel_commands(monkeypatch):
+    from gateway.bots import kopatych
+
+    bot = kopatych.KopatychBot()
+    message = HandlerRequest(
+        bot_id="123e4567-e89b-12d3-a456-426655440000",
+        chat_id="123e4567-e89b-12d3-a456-426655440001",
+        chat_type="group", user_id="123e4567-e89b-12d3-a456-426655440002",
+        message_id="message-1", text="/help", command="/help",
+    )
+    assert "/cancel" in asyncio.run(bot.dispatch(message)).text
+
+    cancelled = AsyncMock(return_value="Поручение отменено.")
+    monkeypatch.setattr(kopatych, "cancel_assignment", cancelled)
+    cancel = HandlerRequest(**{**message.__dict__, "text": "/cancel", "command": "/cancel"})
+    assert asyncio.run(bot.dispatch(cancel)).text == "Поручение отменено."
+    cancelled.assert_awaited_once_with(cancel)

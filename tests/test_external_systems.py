@@ -443,3 +443,65 @@ async def test_http_diagnostics_use_head_and_hide_credentials(gateway_client, mo
     assert "fixture-secret" not in journal.text and "secret-param" not in journal.text and "private" not in journal.text
     entry, = journal.json()["entries"]
     assert (entry["method"], entry["http_status"], entry["parent_id"]) == ("HEAD", 401, request_id)
+
+
+async def test_admin_integration_routes_and_tokens_report_missing_rows(gateway_client):
+    client, _sessions = gateway_client
+    root = "/api/v1/admin/notification-integrations"
+    system = {
+        "name": "Portal", "description": "A2A", "slug": "portal", "protocol": "a2a",
+        "outbound_url": "https://portal.test/api/v1/a2a/tasks",
+        "outbound_auth_type": "bearer", "outbound_token": "portal-token",
+    }
+    system_id = (await client.post(root, json=system)).raise_for_status().json()["id"]
+    agents = f"{root}/{system_id}/a2a-agents"
+    missing = 9_999_999
+
+    assert (await client.put(f"{root}/{missing}", json=system)).status_code == 404
+    assert (await client.patch(f"{root}/{missing}/access-token", json={
+        "outbound_auth_type": "none",
+    })).status_code == 404
+    assert (await client.delete(f"{root}/{missing}")).status_code == 404
+    assert (await client.post(f"{root}/{missing}/check")).status_code == 404
+    assert (await client.post(f"{root}/{missing}/check-http")).status_code == 404
+    assert (await client.get(f"{root}/{missing}/logs")).status_code == 404
+
+    assert (await client.put(f"{agents}/{missing}", json={
+        "name": "Agent", "description": "Desc", "slug": "agent",
+    })).status_code == 404
+    assert (await client.delete(f"{agents}/{missing}")).status_code == 404
+
+    agent_id = (await client.post(agents, json={
+        "name": "Agent", "description": "Desc", "slug": "agent",
+    })).raise_for_status().json()["id"]
+    assert (await client.delete(f"{agents}/{agent_id}")).status_code == 204
+    assert (await client.delete(f"{agents}/{agent_id}")).status_code == 404
+
+    assert (await client.patch(f"{root}/{system_id}/access-token", json={
+        "outbound_auth_type": "bearer", "outbound_token": "rotated",
+    })).status_code == 204
+
+    bot_id = uuid4()
+    async with _sessions.begin() as session:
+        session.add(Bot(id=bot_id, name="BotX"))
+    route_url = f"{root}/{system_id}/routes/{bot_id}"
+    assert (await client.put(f"{root}/{missing}/routes/{bot_id}", json={
+        "chat_ids": [],
+    })).status_code == 404
+    assert (await client.put(f"{root}/{system_id}/routes/{uuid4()}", json={
+        "chat_ids": [],
+    })).status_code == 404
+    assert (await client.put(route_url, json={"chat_ids": [str(uuid4())]})).status_code == 200
+    assert (await client.delete(f"{root}/{missing}/routes/{bot_id}")).status_code == 404
+    assert (await client.delete(route_url)).status_code == 204
+    assert (await client.delete(route_url)).status_code == 204
+
+    assert (await client.post(f"{root}/{missing}/tokens")).status_code == 404
+    token_id = (await client.post(f"{root}/{system_id}/tokens")).raise_for_status().json()["id"]
+    assert (await client.delete(f"{root}/{missing}/tokens/{token_id}")).status_code == 404
+    other_id = (await client.post(root, json={
+        "name": "Other", "description": "Other", "slug": "other", "protocol": "rest",
+    })).raise_for_status().json()["id"]
+    assert (await client.delete(f"{root}/{other_id}/tokens/{token_id}")).status_code == 404
+    assert (await client.delete(f"{root}/{system_id}/tokens/{token_id}")).status_code == 204
+    assert (await client.delete(f"{root}/{system_id}/tokens/{token_id}")).status_code == 204

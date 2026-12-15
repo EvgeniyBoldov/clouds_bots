@@ -392,3 +392,38 @@ async def test_example_rest_command_and_explicit_agent_text(monkeypatch):
     assert (await bot.dispatch(status)).text == "Состояние сервиса — ok"
     ask = replace(request("/ask Проверь статус", "/ask"), chat_type="personal")
     assert (await bot.dispatch(ask)).text is None
+
+
+def test_change_management_requires_admin_and_delegates_work(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from gateway.bots.change_management import ChangeManagementBot
+    from gateway.schemas import ChatMemberRequest, CreateChatRequest
+
+    bot = ChangeManagementBot()
+    user = ChatMemberRequest(mail="user@example.org", role="user")
+    admin = ChatMemberRequest(mail="admin@example.org", role="admin")
+    chat = CreateChatRequest(chat_name="Work", users=[admin])
+    assert bot.prepare_work_chat("REQ-1", chat) is chat
+    with pytest.raises(HTTPException) as failure:
+        bot.prepare_work_chat("REQ-1", CreateChatRequest(chat_name="Work", users=[user]))
+    assert failure.value.status_code == 422
+
+    members = [{"user_huid": "u1", "role": "admin"}, {"user_huid": "u2", "role": "user"}]
+    assert bot.can_manage_work(members, "u1") is True
+    assert bot.can_manage_work(members, "u2") is False
+
+    submit = AsyncMock(return_value=None)
+    monkeypatch.setattr(ChangeManagementBot, "submit_work_message", submit)
+    assert asyncio.run(bot.dispatch(request("/work", "/work"))).text == (
+        "Укажите поручение после /work."
+    )
+    assert asyncio.run(bot.dispatch(request("/work поручение", "/work"))).text is None
+    assert submit.await_args.kwargs["text"] == "поручение"
+
+    submit.reset_mock()
+    from dataclasses import replace
+
+    personal = replace(request("просто текст"), chat_type="personal")
+    assert asyncio.run(bot.dispatch(personal)).text is None
+    submit.assert_awaited_once()

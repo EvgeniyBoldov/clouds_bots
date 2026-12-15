@@ -49,3 +49,24 @@ async def test_encrypt_existing_encrypts_legacy_rows_once(monkeypatch, tmp_path)
             assert bot.secret_key == "legacy-secret"
     finally:
         await engine.dispose()
+
+
+async def test_encrypt_existing_requires_a_configured_key(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(settings, "secret_encryption_key", "")
+    with pytest.raises(SystemExit, match="GATEWAY_SECRET_ENCRYPTION_KEY"):
+        await encrypt_existing()
+
+
+def test_encrypt_credentials_entrypoint_prints_the_count(monkeypatch, capsys):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from gateway import encrypt_credentials
+
+    monkeypatch.setattr(
+        encrypt_credentials, "encrypt_existing", AsyncMock(return_value=3),
+    )
+    asyncio.run(encrypt_credentials.main())
+    assert "Encrypted 3 credential value(s)." in capsys.readouterr().out

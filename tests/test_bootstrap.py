@@ -100,3 +100,36 @@ async def test_load_accounts_skips_disabled_and_incomplete_bots(tmp_path, monkey
         assert [account.id for account in accounts] == [enabled]
     finally:
         await engine.dispose()
+
+
+def test_bootstrap_items_validate_the_json_shape(monkeypatch):
+    import pytest
+
+    from gateway.services.bootstrap import bootstrap_items
+
+    monkeypatch.setattr(settings, "bot_accounts_json", "{")
+    with pytest.raises(RuntimeError, match="valid JSON"):
+        bootstrap_items()
+
+    monkeypatch.setattr(settings, "bot_accounts_json", "{}")
+    with pytest.raises(TypeError, match="JSON array"):
+        bootstrap_items()
+
+    monkeypatch.setattr(settings, "bot_accounts_json", "[]")
+    assert bootstrap_items() == []
+
+
+async def test_seed_takes_the_advisory_lock_on_postgres(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from gateway.services import bootstrap
+
+    monkeypatch.setattr(
+        bootstrap.db, "engine", SimpleNamespace(dialect=SimpleNamespace(name="postgresql")),
+    )
+    monkeypatch.setattr(bootstrap, "bootstrap_items", list)
+    session = SimpleNamespace(execute=AsyncMock())
+    await bootstrap.seed_bot_accounts(session)
+    session.execute.assert_awaited_once()
+    assert "pg_advisory_xact_lock" in str(session.execute.await_args.args[0])

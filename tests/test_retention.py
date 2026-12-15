@@ -2,6 +2,7 @@
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -74,3 +75,64 @@ async def test_cleanup_records_a_metric_and_is_a_noop_when_empty(monkeypatch, tm
         assert metrics.RETENTION_DELETED.labels(table="inbound_events")._value.get() == before + 1
     finally:
         await engine.dispose()
+
+
+
+async def test_periodic_cleanup_records_heartbeats(monkeypatch):
+    import asyncio
+
+    from gateway.runtime import retention
+
+    calls = {"n": 0}
+
+    async def cleanup(_factory):
+        calls["n"] += 1
+        return 0
+
+    sleeps = {"n": 0}
+
+    async def paced_sleep(_delay):
+        sleeps["n"] += 1
+        if sleeps["n"] > 1:
+            raise asyncio.CancelledError
+
+    heartbeats = []
+    monkeypatch.setattr(retention, "cleanup_inbound_events", cleanup)
+    monkeypatch.setattr(retention.metrics, "heartbeat", heartbeats.append)
+    monkeypatch.setattr(retention.asyncio, "sleep", paced_sleep)
+
+    with pytest.raises(asyncio.CancelledError):
+        await retention.cleanup_inbound_events_periodically(object())
+    assert calls["n"] == 2
+    assert heartbeats == ["retention", "retention"]
+
+
+async def test_periodic_cleanup_logs_errors_and_reraises_cancellation(monkeypatch, caplog):
+    import asyncio
+    import logging
+
+    from gateway.runtime import retention
+
+    async def sleep(_delay):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(retention.asyncio, "sleep", sleep)
+
+    async def broken(_factory):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(retention, "cleanup_inbound_events", broken)
+    # The loop must survive the error and then stop on cancellation.
+    with (
+        caplog.at_level(logging.ERROR, logger="gateway"),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await retention.cleanup_inbound_events_periodically(object())
+    assert "retention failed" in caplog.text.lower()
+
+    async def cancelled(_factory):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(retention, "cleanup_inbound_events", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await retention.cleanup_inbound_events_periodically(object())
