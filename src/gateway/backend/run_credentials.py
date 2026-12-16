@@ -18,33 +18,8 @@ from .a2a_run_token import (
     stored_entry_payload,
 )
 from .agent_common import _uuid, logger
-from .config import settings
 from .models import AgentTask, Bot, Chat
 from .work_requests import credentials_for_submission
-
-
-def _user_record_shape(value: object, depth: int = 0) -> object:
-    """Show the directory response schema without logging field values."""
-    if isinstance(value, dict) and depth < 3:
-        return {key[:80]: _user_record_shape(item, depth + 1)
-                for key, item in list(value.items())[:30]}
-    if isinstance(value, list):
-        return {
-            "type": "list",
-            "count": len(value),
-            "items": [_user_record_shape(item, depth + 1) for item in value[:3]] if depth < 3 else [],
-        }
-    if isinstance(value, str):
-        stripped = value.strip()
-        if not stripped:
-            return "empty_string"
-        if "@" in stripped:
-            local, _, domain = stripped.partition("@")
-            return f"string_at_sign(local={bool(local)}, domain={bool(domain)})"
-        if "\\" in stripped:
-            return "backslash_qualified_string"
-        return "string_without_at_sign"
-    return type(value).__name__
 
 
 async def resolve_identity_mail(session_factory, task: AgentTask) -> str | None:
@@ -79,26 +54,12 @@ async def resolve_identity_mail(session_factory, task: AgentTask) -> str | None:
                                task.task_id, method, type(exc).__name__)
                 continue
             huid_match = bool(record and _uuid(record.get("user_huid")) == huid)
-            if settings.botx_user_lookup_trace:
-                logger.info(
-                    "A2A BotX user record task_id=%r method=%s huid_match=%s shape=%.6000r",
-                    task.task_id, method, huid_match, _user_record_shape(record),
-                )
-            raw_email = record.get("email") if record else None
-            email = raw_email.strip() if isinstance(raw_email, str) else ""
-            local, separator, domain = email.partition("@")
-            usable = huid_match and "@" in email and len(email) <= 320
+            email = botx_client.user_record_email(record) if record and huid_match else None
             logger.info(
-                "A2A initiator mail lookup task_id=%r method=%s record_found=%s huid_match=%s "
-                "email_field_present=%s email_value_type=%s email_nonempty=%s "
-                "email_has_local_part=%s email_has_domain=%s email_has_at=%s "
-                "alternate_email_fields=%r mail_usable=%s",
-                task.task_id, method, bool(record), huid_match, bool(record and "email" in record),
-                type(raw_email).__name__, bool(email), bool(local), bool(domain), bool(separator),
-                [key for key in ("mail", "emails", "userPrincipalName", "user_principal_name") if record and key in record],
-                usable,
+                "A2A initiator mail lookup task_id=%r method=%s record_found=%s huid_match=%s mail_usable=%s",
+                task.task_id, method, bool(record), huid_match, email is not None,
             )
-            if usable:
+            if email is not None:
                 return email
     return None
 

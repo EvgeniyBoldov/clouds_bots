@@ -174,10 +174,12 @@ async def test_resolve_identity_mail_requires_matching_huid(world, monkeypatch):
 
     Client.record = {"user_huid": str(user), "email": "not-an-email"}
     assert await run_credentials.resolve_identity_mail(world.sessions, task) is None
-    Client.huid_record = {"user_huid": str(user), "email": "user@example.org"}
+    Client.huid_record = {"user_huid": str(user), "emails": [" user@example.org "]}
     assert await run_credentials.resolve_identity_mail(world.sessions, task) == "user@example.org"
     without_ad = await task_for(world, initiator_huid=str(user))
     assert await run_credentials.resolve_identity_mail(world.sessions, without_ad) == "user@example.org"
+    Client.huid_record["emails"].append("other@example.org")
+    assert await run_credentials.resolve_identity_mail(world.sessions, without_ad) is None
 
     async with world.sessions.begin() as session:
         (await session.get(Bot, world.bot_id)).secret_key = None

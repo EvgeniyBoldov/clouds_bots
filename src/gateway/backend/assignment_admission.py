@@ -9,7 +9,7 @@ from sqlalchemy import or_, select, update
 
 from gateway import db
 
-from .botx_client import BotXClient
+from .botx_client import BotXClient, user_record_email
 from .config import settings
 from .integrations import HandlerRequest
 from .models import Bot, KopatychRun
@@ -42,8 +42,7 @@ async def _resolve_sender_mail(request: HandlerRequest) -> str | None:
         record = await client.find_user_by_ad(login, domain)
     if not record or _uuid(record.get("user_huid")) != UUID(request.user_id):
         return None
-    email = record.get("email")
-    return email.strip() if isinstance(email, str) and "@" in email else None
+    return user_record_email(record)
 
 
 def _answer(text: str, response_type: str | None) -> str | bool | None:

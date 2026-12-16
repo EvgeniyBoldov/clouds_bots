@@ -67,6 +67,29 @@ def _shorten(value: str) -> str:
     return flattened if len(flattened) <= _MAX_LOGGED_BODY else flattened[:_MAX_LOGGED_BODY] + "…"
 
 
+def user_record_email(record: dict) -> str | None:
+    """Read the primary email or the sole distinct address in the CTS list."""
+    def normalize(value: object) -> str | None:
+        if not isinstance(value, str):
+            return None
+        address = value.strip()
+        local, _, domain = address.partition("@")
+        if local and domain and address.count("@") == 1 and len(address) <= 320 and not any(
+            char.isspace() for char in address
+        ):
+            return address
+        return None
+
+    primary = normalize(record.get("email"))
+    if primary is not None:
+        return primary
+    emails = record.get("emails")
+    if not isinstance(emails, list):
+        return None
+    addresses = {email.casefold(): email for value in emails if (email := normalize(value)) is not None}
+    return next(iter(addresses.values())) if len(addresses) == 1 else None
+
+
 class BotXClient:
     """Direct async client for a single bot's endpoints on one CTS server."""
 

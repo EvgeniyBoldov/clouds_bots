@@ -75,7 +75,6 @@ class Settings(BaseSettings):
     agent_event_max_attempts: int = Field(default=5, ge=1)
     agent_task_max_attempts: int = Field(default=8, ge=1)
     agent_task_poll_seconds: float = Field(default=5.0, gt=0)
-    botx_user_lookup_trace: bool = False
     log_level: str = "INFO"
 
     @field_validator("secret_encryption_key")
