@@ -171,6 +171,9 @@ class FakeCTS:
     async def find_user_by_ad(self, login, domain):
         self.lookups.append((login, domain))
 
+    async def find_user_by_huid(self, huid):
+        return None
+
 
 class FakePortal:
     """Pochemuchka's ``POST /api/v1/a2a/tasks`` with the CONTRACT.md validation and idempotency."""
@@ -373,6 +376,8 @@ async def world(monkeypatch, tmp_path):
     def route(request: httpx.Request) -> httpx.Response:
         if request.url.host == "portal.test":
             return portal.handler(request)
+        if request.url.host == "cts.test":
+            return httpx.Response(404)
         return llm_endpoint.handler(request)
 
     real_client = httpx.AsyncClient
@@ -1939,7 +1944,7 @@ async def test_task_user_carries_the_initiator_identity(world):
         assert task.initiator_timezone == "Asia/Novosibirsk"
 
 
-async def test_task_submission_resolves_initiator_mail_when_identity_is_not_linked(world, monkeypatch):
+async def test_task_submission_resolves_initiator_mail_before_first_post(world, monkeypatch):
     world.portal.linked.clear()
     cts = FakeCTS()
     created = []
@@ -1957,13 +1962,11 @@ async def test_task_submission_resolves_initiator_mail_when_identity_is_not_link
     monkeypatch.setattr(botx_client, "BotXClient", fake_client)
     _llm, task = await delegate(world, identity={"ad_login": "alice", "ad_domain": "corp"})
     await deliver_all(world, world.botx)
-    # The first attempt was refused for a missing mail; the second carried the resolved mail.
     assert [r["user"] for r in world.portal.requests] == [
-        {"clouds": world.user_a, "ad_login": "alice", "ad_domain": "corp"},
         {"clouds": world.user_a, "ad_login": "alice", "ad_domain": "corp", "mail": "alice@corp.test"},
     ]
     assert cts.lookups == [("alice", "corp")]
-    assert created == [{"bot_id": world.bot_id, "cts_url": "https://cts.test", "secret_key": "cts-secret"}]
+    assert created == [{"bot_id": world.bot_id, "cts_url": "https://cts.test", "secret_key": "cts-secret", "timeout": 5.0}]
     async with world.sessions() as session:
         stored = await session.get(AgentTask, task.id)
         assert stored.status == "submitted" and stored.initiator_mail == "alice@corp.test"

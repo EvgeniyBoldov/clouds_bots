@@ -17,29 +17,38 @@ from .a2a_run_token import (
     parse_stored_entry,
     stored_entry_payload,
 )
-from .agent_common import _uuid
+from .agent_common import _uuid, logger
 from .models import AgentTask, Bot, Chat
 from .work_requests import credentials_for_submission
 
 
 async def resolve_identity_mail(session_factory, task: AgentTask) -> str | None:
-    """Resolve the initiator's mail from CTS by AD login/domain, verifying the HUID matches."""
+    """Resolve the initiator's mail from CTS and verify the returned HUID."""
     identity = task.initiator_identity or {}
     login, domain = identity.get("ad_login"), identity.get("ad_domain")
-    if not (login and domain and task.initiator_huid):
+    huid = _uuid(task.initiator_huid)
+    if huid is None:
         return None
     async with session_factory() as session:
         bot = await session.get(Bot, task.bot_id)
     if bot is None or not bot.cts_url or not bot.secret_key:
         return None
-    async with botx_client.BotXClient(
-        bot_id=bot.id, cts_url=bot.cts_url, secret_key=bot.secret_key,
-    ) as client:
-        record = await client.find_user_by_ad(login, domain)
-    if not record or _uuid(record.get("user_huid")) != _uuid(task.initiator_huid):
+    try:
+        async with botx_client.BotXClient(
+            bot_id=bot.id, cts_url=bot.cts_url, secret_key=bot.secret_key, timeout=5.0,
+        ) as client:
+            if login and domain:
+                record = await client.find_user_by_ad(login, domain)
+            else:
+                record = await client.find_user_by_huid(huid)
+    except botx_client.BotXClientError as exc:
+        logger.warning("A2A initiator mail lookup failed task_id=%r error=%s", task.task_id, type(exc).__name__)
+        return None
+    if not record or _uuid(record.get("user_huid")) != huid:
         return None
     email = record.get("email")
-    return email.strip() if isinstance(email, str) and "@" in email else None
+    email = email.strip() if isinstance(email, str) else ""
+    return email if "@" in email and len(email) <= 320 else None
 
 
 def chat_run_credential_entries(settings: dict) -> list[dict] | None:

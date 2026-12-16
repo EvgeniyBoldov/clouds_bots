@@ -380,30 +380,22 @@ async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
                 if exc.status_code != 404:
                     raise
         if not recovered:
+            # The initiator is part of the task's idempotency key. Resolve
+            # email once, before the first POST, and reuse it on retries.
+            if snapshot["attempts"] == 1 and client.system.auth_type == "bearer" and not task.initiator_mail:
+                mail = await resolve_identity_mail(session_factory, task)
+                if mail is not None:
+                    async with session_factory.begin() as session:
+                        action = await _locked_action(session, snapshot, token)
+                        stored = await session.get(AgentTask, task.id, with_for_update=True)
+                        if action is None or stored is None or stored.status != "pending":
+                            return True
+                        stored.initiator_mail = task.initiator_mail = mail
             stage = "prepare_credentials"
             credentials = await _run_credentials_for_task(session_factory, task, client)
             body = task_payload(task, client.source, credentials=credentials)
             stage = "submit"
-            try:
-                await client.submit(body)
-            except TaskSubmissionRejected as exc:
-                if exc.status_code != 403 or exc.code != "identity_not_linked" or task.initiator_mail:
-                    raise
-                logger.debug("A2A resolving initiator mail before retry task_id=%r action_id=%s",
-                             task.task_id, snapshot["id"])
-                mail = await resolve_identity_mail(session_factory, task)
-                if mail is None:
-                    raise
-                async with session_factory.begin() as session:
-                    stored = await session.get(AgentTask, task.id)
-                    if stored is not None:
-                        stored.initiator_mail = mail
-                body["user"]["mail"] = mail
-                if task.work_request_id is not None:
-                    stage = "prepare_credentials"
-                    body["credentials"] = await _run_credentials_for_task(session_factory, task, client)
-                    stage = "submit"
-                await client.submit(body)
+            await client.submit(body)
     except TaskSubmissionRejected as exc:
         http_status = exc.status_code if stage in {"submit", "recover_poll"} else None
         logger.warning("A2A submission rejected pass_id=%s action_id=%s task_id=%r stage=%s "
