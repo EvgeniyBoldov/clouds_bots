@@ -28,27 +28,40 @@ async def resolve_identity_mail(session_factory, task: AgentTask) -> str | None:
     login, domain = identity.get("ad_login"), identity.get("ad_domain")
     huid = _uuid(task.initiator_huid)
     if huid is None:
+        logger.info("A2A initiator mail lookup skipped task_id=%r reason=invalid_huid", task.task_id)
         return None
     async with session_factory() as session:
         bot = await session.get(Bot, task.bot_id)
     if bot is None or not bot.cts_url or not bot.secret_key:
+        logger.info(
+            "A2A initiator mail lookup skipped task_id=%r bot_id=%s reason=cts_not_configured "
+            "bot_found=%s cts_url_present=%s bot_secret_present=%s",
+            task.task_id, task.bot_id, bot is not None, bool(bot and bot.cts_url), bool(bot and bot.secret_key),
+        )
         return None
-    try:
-        async with botx_client.BotXClient(
-            bot_id=bot.id, cts_url=bot.cts_url, secret_key=bot.secret_key, timeout=5.0,
-        ) as client:
-            if login and domain:
-                record = await client.find_user_by_ad(login, domain)
-            else:
-                record = await client.find_user_by_huid(huid)
-    except botx_client.BotXClientError as exc:
-        logger.warning("A2A initiator mail lookup failed task_id=%r error=%s", task.task_id, type(exc).__name__)
-        return None
-    if not record or _uuid(record.get("user_huid")) != huid:
-        return None
-    email = record.get("email")
-    email = email.strip() if isinstance(email, str) else ""
-    return email if "@" in email and len(email) <= 320 else None
+    async with botx_client.BotXClient(
+        bot_id=bot.id, cts_url=bot.cts_url, secret_key=bot.secret_key, timeout=5.0,
+    ) as client:
+        lookups = []
+        if login and domain:
+            lookups.append(("ad", client.find_user_by_ad, (login, domain)))
+        lookups.append(("huid", client.find_user_by_huid, (huid,)))
+        for method, lookup, args in lookups:
+            try:
+                record = await lookup(*args)
+            except botx_client.BotXClientError as exc:
+                logger.warning("A2A initiator mail lookup failed task_id=%r method=%s error=%s",
+                               task.task_id, method, type(exc).__name__)
+                continue
+            huid_match = bool(record and _uuid(record.get("user_huid")) == huid)
+            email = record.get("email") if huid_match else None
+            email = email.strip() if isinstance(email, str) else ""
+            usable = "@" in email and len(email) <= 320
+            logger.info("A2A initiator mail lookup task_id=%r method=%s record_found=%s huid_match=%s mail_usable=%s",
+                        task.task_id, method, bool(record), huid_match, usable)
+            if usable:
+                return email
+    return None
 
 
 def chat_run_credential_entries(settings: dict) -> list[dict] | None:

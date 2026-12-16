@@ -139,9 +139,6 @@ async def task_for(world, **overrides) -> AgentTask:
 
 
 async def test_resolve_identity_mail_requires_matching_huid(world, monkeypatch):
-    task = await task_for(world, initiator_identity={})
-    assert await run_credentials.resolve_identity_mail(world.sessions, task) is None
-
     user = uuid.uuid4()
     task = await task_for(world, initiator_huid=str(user), initiator_identity={
         "ad_login": "login", "ad_domain": "corp",
@@ -149,6 +146,7 @@ async def test_resolve_identity_mail_requires_matching_huid(world, monkeypatch):
 
     class Client:
         record = None
+        huid_record = None
 
         def __init__(self, **_kwargs):
             pass
@@ -163,6 +161,10 @@ async def test_resolve_identity_mail_requires_matching_huid(world, monkeypatch):
             assert (login, domain) == ("login", "corp")
             return Client.record
 
+        async def find_user_by_huid(self, huid):
+            assert huid == user
+            return Client.huid_record
+
     monkeypatch.setattr(run_credentials.botx_client, "BotXClient", Client)
     Client.record = {"user_huid": str(user), "email": " user@example.org "}
     assert await run_credentials.resolve_identity_mail(world.sessions, task) == "user@example.org"
@@ -172,6 +174,10 @@ async def test_resolve_identity_mail_requires_matching_huid(world, monkeypatch):
 
     Client.record = {"user_huid": str(user), "email": "not-an-email"}
     assert await run_credentials.resolve_identity_mail(world.sessions, task) is None
+    Client.huid_record = {"user_huid": str(user), "email": "user@example.org"}
+    assert await run_credentials.resolve_identity_mail(world.sessions, task) == "user@example.org"
+    without_ad = await task_for(world, initiator_huid=str(user))
+    assert await run_credentials.resolve_identity_mail(world.sessions, without_ad) == "user@example.org"
 
     async with world.sessions.begin() as session:
         (await session.get(Bot, world.bot_id)).secret_key = None

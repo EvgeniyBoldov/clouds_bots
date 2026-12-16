@@ -382,7 +382,23 @@ async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
         if not recovered:
             # The initiator is part of the task's idempotency key. Resolve
             # email once, before the first POST, and reuse it on retries.
-            if snapshot["attempts"] == 1 and client.system.auth_type == "bearer" and not task.initiator_mail:
+            if task.initiator_mail:
+                mail_lookup = "reuse_saved_mail"
+            elif client.system.auth_type != "bearer":
+                mail_lookup = "skip_non_bearer"
+            elif snapshot["attempts"] != 1:
+                mail_lookup = "skip_retry"
+            else:
+                mail_lookup = "resolve_from_botx"
+            identity = task.initiator_identity or {}
+            logger.info(
+                "A2A initiator identity task_id=%r bot_id=%s attempt=%s huid_present=%s "
+                "name_present=%s ad_login_present=%s ad_domain_present=%s mail_lookup=%s",
+                task.task_id, task.bot_id, snapshot["attempts"], bool(task.initiator_huid),
+                bool(task.initiator_name), bool(identity.get("ad_login")), bool(identity.get("ad_domain")),
+                mail_lookup,
+            )
+            if mail_lookup == "resolve_from_botx":
                 mail = await resolve_identity_mail(session_factory, task)
                 if mail is not None:
                     async with session_factory.begin() as session:
@@ -394,6 +410,16 @@ async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
             stage = "prepare_credentials"
             credentials = await _run_credentials_for_task(session_factory, task, client)
             body = task_payload(task, client.source, credentials=credentials)
+            logger.info(
+                "A2A submission identity task_id=%r integration_id=%s agent=%r auth_type=%s "
+                "user_fields=%r mail_present=%s allow_confirmation=%s allow_input=%s "
+                "credential_storage=%s credential_sources=%r",
+                task.task_id, client.system.id, body.get("agent"), client.system.auth_type,
+                sorted(body["user"]), "mail" in body["user"],
+                bool(body.get("allow_confirmation")), bool(body.get("allow_input")),
+                "work_request" if task.work_request_id is not None else "chat",
+                [(item["source_slug"], item["auth_type"]) for item in (credentials or ())],
+            )
             stage = "submit"
             await client.submit(body)
     except TaskSubmissionRejected as exc:
