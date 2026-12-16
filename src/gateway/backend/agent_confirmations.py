@@ -14,10 +14,12 @@ from .assignment_admission import _answer
 from .integrations import HandlerRequest
 from .models import (
     Agent,
+    AgentA2ATarget,
     AgentAction,
     AgentConfirmation,
     AgentConversation,
     AgentTask,
+    ExternalA2AAgent,
     InternalBot,
     UserGrant,
 )
@@ -169,15 +171,27 @@ async def admit_a2a_reply(session_factory, request: HandlerRequest) -> str | Non
         task = await session.scalar(select(AgentTask).where(
             AgentTask.task_id == question.task_id,
         ).with_for_update())
-        integration_id = await session.scalar(select(
-            func.coalesce(Agent.external_system_id, InternalBot.external_system_id),
+        route = (await session.execute(select(
+            Agent.id, func.coalesce(Agent.external_system_id, InternalBot.external_system_id),
         ).select_from(InternalBot).join(Agent, Agent.internal_bot_id == InternalBot.id).join(
             AgentConversation, AgentConversation.agent_id == Agent.id,
         ).where(
             InternalBot.id == _uuid(request.internal_bot_id), InternalBot.botx_id == bot_id,
             AgentConversation.conversation_id == task.conversation_id,
             AgentConversation.context_version == task.context_version,
-        )) if task is not None else None
+        ))).first() if task is not None else None
+        integration_id = None
+        if route is not None:
+            agent_id, integration_id = route
+            if task.a2a_target is not None:
+                integration_id = await session.scalar(select(ExternalA2AAgent.integration_id)
+                    .join(AgentA2ATarget, AgentA2ATarget.target_id == ExternalA2AAgent.id)
+                    .where(
+                        AgentA2ATarget.agent_id == agent_id,
+                        ExternalA2AAgent.id == task.a2a_target["id"],
+                        ExternalA2AAgent.slug == task.a2a_target.get("slug"),
+                        ExternalA2AAgent.endpoint.is_(None),
+                    ))
         if (
             task is None or task.status != "submitted" or task.pass_id is None
             or task.internal_bot_id != _uuid(request.internal_bot_id)

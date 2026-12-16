@@ -382,7 +382,8 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
                                pass_.id, event.id)
             else:
                 confirmation_eligible = (
-                    a2a_target is None and snapshot["kind"] == "message"
+                    (a2a_target is None or a2a_target.get("shared_connection") is True)
+                    and snapshot["kind"] == "message"
                     and conversation.bot_id is not None and event.payload.get("chat_type") in {"personal", "group"}
                     and _uuid(initiator) is not None and _uuid(event.payload.get("message_id")) is not None
                 )

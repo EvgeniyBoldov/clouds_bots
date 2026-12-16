@@ -300,19 +300,18 @@ async def _task_client(session_factory, task_id: str, endpoint: str | None = Non
         if task.a2a_target.get("shared_connection"):
             if system.protocol != "a2a" or target.endpoint is not None:
                 raise TaskSubmissionRejected("a2a_target_unavailable", "Внешняя система агента A2A больше не доступна.", 404)
-            if task.status == "pending" and (not target.slug or target.slug != task.a2a_target.get("slug")):
+            if (task.status == "pending" or task.allow_confirmation or task.allow_input) and (
+                not target.slug or target.slug != task.a2a_target.get("slug")
+            ):
                 raise TaskSubmissionRejected("a2a_target_unavailable", "Слаг выбранного агента A2A изменился.", 404)
-            address, auth_type, secret = system.outbound_url, system.outbound_auth_type, system.outbound_token
-            source = system.a2a_source
+            connection = ExternalSystem.from_record(system)
         else:
-            address, auth_type, secret = target.endpoint, "bearer", target.token
-            source = target.a2a_source
-        if not address:
+            connection = ExternalSystem(
+                target.integration_id, target.name, target.endpoint, "bearer", target.token,
+                verify_tls=system.verify_tls, source=target.a2a_source,
+            ) if target.endpoint else None
+        if connection is None:
             raise TaskSubmissionRejected("a2a_target_unavailable", "Адрес приёма поручения A2A изменился.", 404)
-        connection = ExternalSystem(
-            target.integration_id, target.name, address, auth_type, secret,
-            verify_tls=system.verify_tls, source=source,
-        )
     elif system and system.protocol != "rest" and system.outbound_url:
         connection = ExternalSystem.from_record(system)
     else:

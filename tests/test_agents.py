@@ -52,6 +52,7 @@ from gateway.backend.integrations import ExternalSystem, HandlerRequest
 from gateway.backend.llm_client import LLMErrorCode, LLMOutputError, LLMProviderError
 from gateway.backend.models import (
     Agent,
+    AgentA2ATarget,
     AgentAction,
     AgentConfirmation,
     AgentConversation,
@@ -968,7 +969,8 @@ def waiting_input(task, pause_id):
     })
 
 
-async def test_a2a_input_resumes_same_task_then_waits_for_separate_confirmation(world):
+@pytest.mark.parametrize("direct", [False, True])
+async def test_a2a_input_resumes_same_task_then_waits_for_separate_confirmation(world, direct):
     await enable_confirmations(world)
     world.portal.supports_input = True
     path = "/api/v1/admin/notification-integrations"
@@ -983,11 +985,33 @@ async def test_a2a_input_resumes_same_task_then_waits_for_separate_confirmation(
     async with world.sessions.begin() as session:
         internal = await session.get(InternalBot, world.internal.id)
         internal.template_id = world.internal.template_id = "example"
+        target_id = None
+        if direct:
+            system = await session.get(NotificationIntegration, world.system_id)
+            system.protocol = "a2a"
+            target = ExternalA2AAgent(
+                integration_id=world.system_id, name="Аналитика", slug="analytics", description="Анализ",
+            )
+            session.add(target)
+            await session.flush()
+            target_id = target.id
+            agent = await session.get(Agent, world.agent_id)
+            agent.a2a_targets_configured = True
+            agent.external_system_id = internal.external_system_id = None
+            session.add(AgentA2ATarget(agent_id=agent.id, target_id=target_id))
 
-    llm, task = await delegate(world)
+    if direct:
+        llm = ScriptedLLM({"message": "Спрошу.", "task": {"text": "задача", "target": target_id}})
+        await message(world, world.chat_a, "сделай")
+        await process(world, llm)
+        async with world.sessions() as session:
+            task = await one(session, AgentTask)
+    else:
+        llm, task = await delegate(world)
     await deliver_all(world, world.botx)
     [submitted] = world.portal.requests
     assert submitted["allow_confirmation"] is submitted["allow_input"] is True
+    assert submitted.get("agent") == ("analytics" if direct else None)
     pause_id = uuid4()
     for _ in range(2):
         world.portal.poll_responses.append(waiting_input(task, pause_id))
@@ -1034,6 +1058,11 @@ async def test_a2a_input_resumes_same_task_then_waits_for_separate_confirmation(
     new_question = world.botx.sent[-1]
     assert new_question.message_id != question.message_id and new_question.bubbles is not None
     assert "уточнение уже закрыто" in await confirmation_reply(world, question.message_id, value="путь")
+    if direct:
+        assert await confirmation_reply(world, new_question.message_id, value="да") == ""
+        await deliver_all(world, world.botx)
+        assert world.portal.response_requests[-1]["value"] is True
+        assert world.portal.response_requests[-1]["pause_id"] == str(boolean_pause_id)
     assert len(world.portal.requests) == len(llm.calls) == 1
 
 
@@ -2040,6 +2069,7 @@ async def test_group_reply_answers_in_thread_and_carries_referenced_context(worl
 
 @pytest.mark.parametrize("own_endpoint", [False, True])
 async def test_agent_routes_to_one_of_its_configured_external_agents(world, own_endpoint):
+    world.portal.supports_confirmation = world.portal.supports_input = True
     systems = "/api/v1/admin/notification-integrations"
     system_url = f"{systems}/{world.system_id}"
     catalog = f"{system_url}/a2a-agents"
@@ -2106,8 +2136,8 @@ async def test_agent_routes_to_one_of_its_configured_external_agents(world, own_
             "endpoint": legacy_url,
         } | ({} if own_endpoint else {"shared_connection": True})
         assert world.portal.requests[0]["agent"] == "analytics"
-        assert "allow_confirmation" not in world.portal.requests[0]
-        assert "allow_input" not in world.portal.requests[0]
+        assert world.portal.requests[0].get("allow_confirmation", False) is not own_endpoint
+        assert world.portal.requests[0].get("allow_input", False) is not own_endpoint
         if not own_endpoint:
             (await admin.put(system_url, json={
                 "name": "Почемучка", "description": "Портал поручений",
