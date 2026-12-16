@@ -1707,6 +1707,7 @@
         form.elements.a2a_source.value = record?.a2a_source || '';
         form.elements.a2a_confirmation_enabled.checked = Boolean(record?.a2a_confirmation_enabled);
         form.elements.a2a_input_enabled.checked = Boolean(record?.a2a_input_enabled);
+        document.getElementById('integration-a2a-source-field').open = record?.protocol === 'a2a';
         form.elements.verify_tls.checked = record?.verify_tls ?? true;
         form.dataset.savedAuthType = record?.outbound_token_set ? record.outbound_auth_type : '';
         updateIntegrationConnectionFields(form);
@@ -2679,9 +2680,13 @@
   integrationForm.elements.slug.addEventListener('input', event => {
     event.target.value = cleanSlugInput(event.target.value);
   });
-  for (const field of ['protocol', 'outbound_auth_type']) {
-    integrationForm.elements[field].addEventListener('change', () => updateIntegrationConnectionFields(integrationForm));
-  }
+  integrationForm.elements.protocol.addEventListener('change', () => {
+    if (integrationForm.elements.protocol.value === 'a2a') {
+      document.getElementById('integration-a2a-source-field').open = true;
+    }
+    updateIntegrationConnectionFields(integrationForm);
+  });
+  integrationForm.elements.outbound_auth_type.addEventListener('change', () => updateIntegrationConnectionFields(integrationForm));
   for (const section of ['botx', 'bots', 'integrations']) recordEditors[section] = bindRecordDialog(section);
   recordEditors.ai = openAgentDialog;
   recordEditors.llm = openLLMDialog;
