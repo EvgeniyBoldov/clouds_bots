@@ -411,11 +411,15 @@ async def _deliver_task(session_factory, snapshot: dict, token: UUID) -> bool:
             credentials = await _run_credentials_for_task(session_factory, task, client)
             body = task_payload(task, client.source, credentials=credentials)
             logger.info(
-                "A2A submission identity task_id=%r integration_id=%s agent=%r auth_type=%s "
-                "user_fields=%r mail_present=%s allow_confirmation=%s allow_input=%s "
+                "A2A submission identity task_id=%r conversation_id=%r bot_id=%s chat_id=%s user_huid=%s "
+                "integration_id=%s agent=%r auth_type=%s "
+                "user_fields=%r mail_present=%s data_fields=%r referenced_context_fields=%r "
+                "allow_confirmation=%s allow_input=%s "
                 "credential_storage=%s credential_sources=%r",
-                task.task_id, client.system.id, body.get("agent"), client.system.auth_type,
-                sorted(body["user"]), "mail" in body["user"],
+                task.task_id, body["conversation_id"], task.bot_id, task.chat_id, _uuid(task.initiator_huid),
+                client.system.id, body.get("agent"), client.system.auth_type,
+                sorted(body["user"]), "mail" in body["user"], sorted(body["data"]),
+                sorted(body["data"].get("referenced_context") or {}),
                 bool(body.get("allow_confirmation")), bool(body.get("allow_input")),
                 "work_request" if task.work_request_id is not None else "chat",
                 [(item["source_slug"], item["auth_type"]) for item in (credentials or ())],
