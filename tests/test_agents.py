@@ -2136,8 +2136,8 @@ async def test_agent_routes_to_one_of_its_configured_external_agents(world, own_
             "endpoint": legacy_url,
         } | ({} if own_endpoint else {"shared_connection": True})
         assert world.portal.requests[0]["agent"] == "analytics"
-        assert world.portal.requests[0].get("allow_confirmation", False) is not own_endpoint
-        assert world.portal.requests[0].get("allow_input", False) is not own_endpoint
+        assert world.portal.requests[0]["allow_confirmation"] is True
+        assert world.portal.requests[0]["allow_input"] is True
         if not own_endpoint:
             (await admin.put(system_url, json={
                 "name": "Почемучка", "description": "Портал поручений",

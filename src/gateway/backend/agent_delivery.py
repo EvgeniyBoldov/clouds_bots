@@ -309,6 +309,8 @@ async def _task_client(session_factory, task_id: str, endpoint: str | None = Non
             connection = ExternalSystem(
                 target.integration_id, target.name, target.endpoint, "bearer", target.token,
                 verify_tls=system.verify_tls, source=target.a2a_source,
+                a2a_confirmation_enabled=system.a2a_confirmation_enabled,
+                a2a_input_enabled=system.a2a_input_enabled,
             ) if target.endpoint else None
         if connection is None:
             raise TaskSubmissionRejected("a2a_target_unavailable", "Адрес приёма поручения A2A изменился.", 404)
