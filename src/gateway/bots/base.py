@@ -78,15 +78,13 @@ class BaseBot:
     Class flags let the ingress adapt without knowing template ids:
     ``requires_grant_in_groups`` extends the personal-chat ``use`` grant to group
     commands. ``needs_sender_identity`` includes sender AD details for commands.
-    ``legacy_summary`` enables the built-in ``/summary``. ``supports_work`` enables
-    launches through the work requests API.
+    ``legacy_summary`` enables the built-in ``/summary``.
     """
 
     template_id = ""
     requires_grant_in_groups = False
     needs_sender_identity = False
     legacy_summary = True
-    supports_work = False
 
     def prepare_work_chat(self, external_id: str, chat: CreateChatRequest) -> CreateChatRequest:
         """Choose the chat parameters for an external launch."""

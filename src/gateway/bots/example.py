@@ -19,7 +19,6 @@ from .base import BaseBot, command, register_template
 class ExampleBot(BaseBot):
     # Команды в группе требуют use. Для чтения работ действуют правила шаблона.
     requires_grant_in_groups = True
-    supports_work = True
 
     @command("/help", "Показать команды шаблона")
     async def help(self, request: HandlerRequest) -> HandlerResult:

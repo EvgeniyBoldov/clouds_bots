@@ -118,14 +118,14 @@ async def start(request: StartWorkRequest, token: NotificationToken | None) -> d
         if work is None:
             bot = await session.get(Bot, token.bot_id)
             internal = await session.scalar(select(InternalBot).where(InternalBot.botx_id == token.bot_id))
-            registration = get_template(internal.template_id) if internal else None
             if not bot or not bot.enabled or not bot.cts_url or not bot.secret_key:
                 raise HTTPException(404, "Bot not found or not connected")
-            if not registration or not internal.groups_enabled or not registration.bot_class.supports_work:
+            if internal is None or not internal.groups_enabled:
                 raise HTTPException(409, "The internal bot does not support group work")
-            chat = registration.bot_class().prepare_work_chat(
-                request.external_id, CreateChatRequest.model_validate(parameters)
-            )
+            chat = CreateChatRequest.model_validate(parameters)
+            registration = get_template(internal.template_id)
+            if registration is not None:
+                chat = registration.bot_class().prepare_work_chat(request.external_id, chat)
             system_id, url = await _outbound_route(session, internal)
             work = WorkRequest(
                 integration_id=token.integration_id, internal_bot_id=internal.id, bot_id=token.bot_id,

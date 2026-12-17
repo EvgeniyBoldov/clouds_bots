@@ -84,7 +84,6 @@ return self.bubble_reply(
 | `requires_grant_in_groups = True` | Требовать пользовательский `use` grant для slash-команд шаблона в группе |
 | `needs_sender_identity = True` | Запрашивать перенос AD login/domain в запрос, когда ingress поддерживает эти данные |
 | `legacy_summary = True` | Включить системную `/summary`, если шаблон не объявляет одноимённую команду |
-| `supports_work = True` | Маркер поддержки внешнего запуска групповых работ в шаблоне |
 | `prepare_work_chat(external_id, chat)` | Проверить/преобразовать параметры комнаты при запуске работы |
 | `can_manage_work(members, user_id)` | Определить, может ли HUID давать задания или закрыть работу |
 | `work_for_message(request)` | Получить безопасный `WorkContext` по BotX и чату, с `request_id`, `external_id`, `status`, `members` |

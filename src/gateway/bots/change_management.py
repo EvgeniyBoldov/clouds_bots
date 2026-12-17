@@ -14,7 +14,6 @@ from .base import BaseBot, command, register_template
     description="Работы по заявке в групповом чате с поручениями в Почемучку.",
 )
 class ChangeManagementBot(BaseBot):
-    supports_work = True
     legacy_summary = False
 
     def prepare_work_chat(self, external_id: str, chat: CreateChatRequest) -> CreateChatRequest:
