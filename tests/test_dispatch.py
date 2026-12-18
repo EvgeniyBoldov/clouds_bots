@@ -255,7 +255,7 @@ class AsyncMockValue:
         return self.value
 
 
-async def test_resolve_external_system_handles_command_and_bot_bindings(
+async def test_resolve_external_system_requires_an_explicit_command_binding(
     session, caplog, monkeypatch,
 ):
     missing = SimpleNamespace(name="/cmd", external_system="missing")
@@ -269,7 +269,7 @@ async def test_resolve_external_system_handles_command_and_bot_bindings(
     command_no_url = SimpleNamespace(name="/cmd", external_system="no-url")
     with caplog.at_level(logging.WARNING, logger="gateway.runtime.dispatch"):
         assert await dispatch._resolve_external_system(session, command_no_url, None) is None
-    assert "has no outbound URL" in caplog.text
+    assert "is unavailable to command /cmd for this bot" in caplog.text
 
     system = NotificationIntegration(
         name="Portal", description="", slug="portal",
@@ -280,7 +280,7 @@ async def test_resolve_external_system_handles_command_and_bot_bindings(
     session.add(Bot(id=bot_id, name="bot"))
     await session.commit()
 
-    bound = InternalBot(name="Bound", template_id="echo", external_system_id=system.id,
+    bound = InternalBot(name="Bound", template_id="echo",
                         accesses=[BotSystemAccess(system_id=system.id, auth_type="none")])
     session.add(bound)
     await session.flush()
@@ -289,21 +289,7 @@ async def test_resolve_external_system_handles_command_and_bot_bindings(
     )
     assert connection is not None and connection.slug == "portal"
 
-    # Internal bots that point at a deleted integration are configuration errors.
-    orphan = InternalBot(name="Orphan", template_id="echo", external_system_id=9999)
-    with caplog.at_level(logging.WARNING, logger="gateway.runtime.dispatch"):
-        assert await dispatch._resolve_external_system(session, None, orphan) is None
-    assert "which does not exist" in caplog.text
-
-    no_url_internal = InternalBot(
-        name="NoUrl", template_id="echo", external_system_id=no_url.id,
-    )
-    with caplog.at_level(logging.WARNING, logger="gateway.runtime.dispatch"):
-        assert await dispatch._resolve_external_system(session, None, no_url_internal) is None
-    assert "has no outbound URL" in caplog.text
-
-    resolved = await dispatch._resolve_external_system(session, None, bound)
-    assert resolved is not None and resolved.slug == "portal"
+    assert await dispatch._resolve_external_system(session, None, bound) is None
     assert await dispatch._resolve_external_system(session, None, Bot(id=bot_id, name="plain")) is None
 
 

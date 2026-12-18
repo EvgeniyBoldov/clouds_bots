@@ -106,32 +106,6 @@ async def test_validate_connection_reports_missing_and_busy_bots(world):
             )
 
 
-async def test_update_system_requires_an_existing_integration(world):
-    row = await record(world)
-    async with world["sessions"].begin() as session:
-        await internal_bots.update_internal_bot_system(session, row, bot_request())
-        assert row.external_system_id is None
-
-        with pytest.raises(HTTPException) as missing:
-            await internal_bots.update_internal_bot_system(session, row, bot_request(
-                external_system_id=9999,
-            ))
-        assert missing.value.status_code == 404
-
-        system_id = (await session.execute(
-            text("SELECT id FROM notification_integrations")
-        )).scalar()
-        await internal_bots.update_internal_bot_system(session, row, bot_request(
-            external_system_id=system_id,
-        ))
-        assert row.external_system_id == system_id
-
-        await internal_bots.update_internal_bot_system(session, row, bot_request(
-            external_system_id=None,
-        ))
-        assert row.external_system_id is None
-
-
 async def test_update_agent_attaches_swaps_and_detaches(world, monkeypatch):
     stale = AsyncMock()
     monkeypatch.setattr(internal_bots.agents, "stale_conversation_timers", stale)

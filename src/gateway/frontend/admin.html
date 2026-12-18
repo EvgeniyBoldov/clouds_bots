@@ -244,7 +244,6 @@
           <details id="access-options" class="integration-log form-field-wide">
             <summary>Дополнительные настройки</summary>
             <label class="check-label"><input type="checkbox" name="enabled" checked> Доступ активен</label>
-            <label class="check-label"><input type="checkbox" name="use_by_default"> Использовать систему по умолчанию</label>
             <label class="field-label" id="access-source-field">Источник A2A
               <input name="source" maxlength="97" pattern="[a-z0-9][a-z0-9_\-]{0,47}(:[a-z0-9][a-z0-9_\-]{0,47})?" placeholder="clouds:express">
             </label>
@@ -430,12 +429,12 @@
             <p class="field-help">Чтобы запустить агента, выберите сохранённое LLM-подключение.</p>
           </div>
           <fieldset class="route-settings form-field-wide">
-            <legend>Исполнители A2A</legend>
-            <label id="agent-default-a2a" class="check-label" hidden>
-              <input type="checkbox" name="default_a2a"> Использовать систему бота по умолчанию
+            <legend>Поручения A2A</legend>
+            <label class="field-label">Планировщик A2A
+              <select name="planner_system_id"></select>
             </label>
             <div id="agent-a2a-targets" class="a2a-target-options"></div>
-            <p class="field-help">Модель получает имена и описания выбранных исполнителей и может назначить одного на поручение.</p>
+            <p class="field-help">Выберите систему для поручений планировщику или отметьте конкретных исполнителей.</p>
           </fieldset>
           <div class="form-field form-field-wide" id="agent-prompt-section">
             <h3>Промпт и ревизия</h3>
@@ -579,7 +578,7 @@
       <template id="help-integrations">
         <section>
           <h3>Запросить внешнее API из бота</h3>
-          <p>Сохраните адрес API в карточке системы. В карточке бота нажмите «Внешний доступ», выберите систему и способ авторизации. Систему по умолчанию можно указать в дополнительных настройках доступа. Команды шаблона могут обращаться к конкретной системе по её слагу. Шаблон бота определяет, когда отправлять запрос и как обработать ответ.</p>
+          <p>Сохраните адрес API в карточке системы. В карточке бота нажмите «Внешний доступ», выберите систему и способ авторизации. Команды шаблона могут обращаться к конкретной системе по её слагу. Шаблон бота определяет, когда отправлять запрос и как обработать ответ.</p>
           <p>Системы типа A2A принимают поручения агентов: добавьте в их карточке исполнителей — исполнители используют адрес системы и доступ бота.</p>
           <p>Нажмите «Проверить подключение» в карточке системы, чтобы запустить обе проверки. HTTP-проверка отправляет HEAD без авторизации, а TCP-проверка проверяет доступность порта.</p>
         </section>

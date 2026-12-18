@@ -37,7 +37,6 @@ def internal_bot_info(record: InternalBot, agent: Agent | None = None) -> dict:
             for item in record.accesses
         ],
         "group_history_enabled": record.groups_enabled,
-        "external_system_id": record.external_system_id,
         "agent_id": agent.id if agent else None,
         "agent_name": agent.name if agent else None,
     }
@@ -99,13 +98,6 @@ async def update_internal_bot_accesses(
             item.auth_header_name = data.auth_header_name
         item.source = data.source
         item.enabled = data.enabled
-    if "external_system_id" not in req.model_fields_set:
-        return
-    if req.external_system_id is not None and not await session.get(
-        NotificationIntegration, req.external_system_id
-    ):
-        raise HTTPException(404, "Внешняя система не найдена.")
-    record.external_system_id = req.external_system_id
 
 
 async def update_internal_bot_agent(session, record: InternalBot, req: InternalBotRequest):

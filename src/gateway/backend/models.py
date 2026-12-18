@@ -45,9 +45,6 @@ class InternalBot(Base):
     template_id: Mapped[str] = mapped_column(String(64), default="echo")
     default_handler: Mapped[str] = mapped_column(String(100), default="echo")
     botx_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("bots.id", ondelete="SET NULL"), unique=True)
-    external_system_id: Mapped[int | None] = mapped_column(
-        ForeignKey("notification_integrations.id", ondelete="SET NULL"),
-    )
     a2a_confirmation_enabled: Mapped[bool | None] = mapped_column(Boolean)
     a2a_input_enabled: Mapped[bool | None] = mapped_column(Boolean)
     accesses: Mapped[list["BotSystemAccess"]] = relationship(lazy="selectin", passive_deletes=True, cascade="all, delete-orphan")
@@ -303,6 +300,9 @@ class Agent(Base):
     )
     llm_id: Mapped[int | None] = mapped_column(
         ForeignKey("agent_llms.id", ondelete="SET NULL"), nullable=True,
+    )
+    planner_system_id: Mapped[int | None] = mapped_column(
+        ForeignKey("notification_integrations.id", ondelete="SET NULL"),
     )
     a2a_targets_configured: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     prompt: Mapped[str] = mapped_column(Text)

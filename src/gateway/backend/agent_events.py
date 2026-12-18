@@ -37,6 +37,7 @@ from .models import (
     ChatHistoryReset,
     ExternalA2AAgent,
     InternalBot,
+    NotificationIntegration,
     Message,
 )
 from .work_requests import find_chat_work
@@ -298,8 +299,18 @@ async def process_next_event(session_factory, llm) -> bool:
         work = None
         if conversation.bot_id is not None:
             work = await find_chat_work(session, conversation.bot_id, conversation.chat_id)
-        targets = [] if work is not None and work.status != "active" else None
-        if agent.a2a_targets_configured and targets is None:
+        planner_system_id = agent.planner_system_id if not agent.a2a_targets_configured else None
+        if work is not None and (work.status != "active" or work.a2a_system_id != planner_system_id):
+            planner_system_id = None
+        if planner_system_id is not None and not await session.scalar(select(BotSystemAccess.id)
+            .join(NotificationIntegration, NotificationIntegration.id == BotSystemAccess.system_id)
+            .where(BotSystemAccess.internal_bot_id == conversation.internal_bot_id,
+                   BotSystemAccess.system_id == planner_system_id, BotSystemAccess.enabled,
+                   or_(NotificationIntegration.protocol == "a2a", NotificationIntegration.protocol.is_(None)),
+                   NotificationIntegration.outbound_url.is_not(None))):
+            planner_system_id = None
+        targets = None if planner_system_id else []
+        if agent.a2a_targets_configured and (work is None or work.status == "active"):
             allowed = (
                 select(ExternalA2AAgent).join(AgentA2ATarget)
                 .join(BotSystemAccess, BotSystemAccess.system_id == ExternalA2AAgent.integration_id)
@@ -338,6 +349,7 @@ async def process_next_event(session_factory, llm) -> bool:
             "conversation_id": conversation.conversation_id, "chat_type": conversation.chat_type,
             "internal_bot_id": conversation.internal_bot_id, "bot_id": conversation.bot_id,
             "chat_id": conversation.chat_id, **origin, "llm_id": agent.llm_id, "a2a_targets": targets,
+            "planner_system_id": planner_system_id,
             "work": {"external_id": work.external_id, "status": work.status} if work else None,
         }
     if snapshot["kind"] == "result":

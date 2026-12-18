@@ -56,7 +56,6 @@ async def portal_world(monkeypatch, tmp_path):
         internal = InternalBot(
             accesses=[BotSystemAccess(system_id=system.id, auth_type="bearer", token="portal-token", source="clouds:express")],
             name="Копатыч", template_id="kopatych", botx_id=bot_id,
-            external_system_id=system.id,
         )
         session.add(internal)
     system_id, internal_id = system.id, internal.id

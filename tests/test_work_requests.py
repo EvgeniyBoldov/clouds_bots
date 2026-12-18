@@ -15,8 +15,10 @@ from gateway.backend.integrations import HandlerRequest
 from gateway.backend.models import (
     BotSystemAccess,
     Agent,
+    AgentA2ATarget,
     Base,
     Bot,
+    ExternalA2AAgent,
     InternalBot,
     Job,
     NotificationIntegration,
@@ -54,12 +56,11 @@ async def work_world(monkeypatch, tmp_path):
         internal = InternalBot(
             accesses=[BotSystemAccess(system_id=system.id, auth_type="bearer", token="portal-token")],
             name="Work", template_id="change-management", botx_id=bot_id,
-            external_system_id=system.id,
         )
         session.add(internal)
         await session.flush()
         agent = Agent(
-            name="Agent", internal_bot_id=internal.id,
+            name="Agent", internal_bot_id=internal.id, planner_system_id=system.id,
             prompt="",
         )
         session.add(agent)
@@ -135,10 +136,7 @@ async def test_start_validates_the_bot_and_template(work_world):
         bot = await session.get(Bot, work_world.bot_id)
         bot.enabled = True
         (await session.get(InternalBot, work_world.internal.id)).template_id = "echo"
-    with pytest.raises(HTTPException) as unsupported:
-        await work_requests.start(start_request(launch_key="launch-2"), work_world.token)
-    assert unsupported.value.status_code == 409
-    assert "does not support" in unsupported.value.detail
+    assert (await work_requests.start(start_request(launch_key="launch-2"), work_world.token))["status"] == "pending"
 
     async with work_world.sessions.begin() as session:
         internal = await session.get(InternalBot, work_world.internal.id)
@@ -223,7 +221,7 @@ async def test_start_creates_the_chat_job_and_reuses_the_launch(work_world, monk
     assert conflict.value.status_code == 409
 
 
-async def test_outbound_route_uses_the_bot_system(work_world):
+async def test_outbound_route_uses_the_agent_planner(work_world):
     other = NotificationIntegration(
         name="Agent portal", description="", protocol="a2a",
         outbound_url="https://agent.test/api/v1/a2a/tasks",
@@ -232,7 +230,7 @@ async def test_outbound_route_uses_the_bot_system(work_world):
         session.add(other)
         await session.flush()
         bot = await session.get(InternalBot, work_world.internal.id)
-        bot.external_system_id = other.id
+        (await session.get(Agent, work_world.agent.id)).planner_system_id = other.id
         bot.accesses.append(BotSystemAccess(system_id=other.id, auth_type="bearer", token="agent-token"))
     async with work_world.sessions() as session:
         internal = await session.get(InternalBot, work_world.internal.id)
@@ -242,12 +240,42 @@ async def test_outbound_route_uses_the_bot_system(work_world):
 
 async def test_outbound_route_rejects_an_agent_without_a_system(work_world):
     async with work_world.sessions.begin() as session:
-        (await session.get(InternalBot, work_world.internal.id)).external_system_id = None
+        (await session.get(Agent, work_world.agent.id)).planner_system_id = None
     async with work_world.sessions() as session:
         internal = await session.get(InternalBot, work_world.internal.id)
         with pytest.raises(HTTPException) as failure:
             await work_requests._outbound_route(session, internal)
     assert failure.value.status_code == 409
+
+
+async def test_work_requires_a_slug_when_the_agent_has_two_a2a_systems(work_world):
+    async with work_world.sessions.begin() as session:
+        bot = await session.get(InternalBot, work_world.internal.id)
+        agent = await session.get(Agent, work_world.agent.id)
+        agent.planner_system_id = None
+        agent.a2a_targets_configured = True
+        first = await session.get(NotificationIntegration, work_world.system.id)
+        first.slug = "portal"
+        second = NotificationIntegration(
+            name="Second portal", description="", slug="other", protocol="a2a",
+            outbound_url="https://other.test/api/v1/a2a/tasks",
+        )
+        session.add(second)
+        await session.flush()
+        bot.accesses.append(BotSystemAccess(system_id=second.id, auth_type="bearer", token="second-token"))
+        for system in (first, second):
+            target = ExternalA2AAgent(name="Executor", description="", slug="executor", integration_id=system.id)
+            session.add(target)
+            await session.flush()
+            session.add(AgentA2ATarget(agent_id=agent.id, target_id=target.id))
+        second_id = second.id
+    with pytest.raises(HTTPException, match="a2a_system_slug") as ambiguous:
+        await work_requests.start(start_request(), work_world.token)
+    assert ambiguous.value.status_code == 409
+    result = await work_requests.start(start_request(a2a_system_slug="other"), work_world.token)
+    async with work_world.sessions() as session:
+        saved = await session.get(WorkRequest, result["request_id"])
+        assert saved.a2a_system_id == second_id
 
 
 async def test_context_for_message_requires_a_group_chat_and_matching_bot(work_world):

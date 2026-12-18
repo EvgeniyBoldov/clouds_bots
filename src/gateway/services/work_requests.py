@@ -14,9 +14,12 @@ from .. import db
 from ..backend import credential_trace, secrets
 from ..backend.a2a import a2a_tasks_url
 from ..backend.a2a_run_token import RunCredentialError, build_task_credentials, normalize_entry
-from ..backend.integrations import HandlerRequest, bot_connection
+from ..backend.integrations import HandlerRequest
 from ..backend.models import (
     Agent,
+    AgentA2ATarget,
+    BotSystemAccess,
+    ExternalA2AAgent,
     Bot,
     InternalBot,
     Job,
@@ -57,16 +60,30 @@ def public_status(work: WorkRequest) -> dict:
     }
 
 
-async def _outbound_route(session, internal: InternalBot) -> tuple[int, str]:
+async def _outbound_route(session, internal: InternalBot, slug: str | None = None) -> tuple[int, str]:
     agent = await session.scalar(select(Agent).where(Agent.internal_bot_id == internal.id))
-    system_id = internal.external_system_id if agent else None
-    system = await session.get(NotificationIntegration, system_id) if system_id else None
-    connection = await bot_connection(session, system, internal.id)
-    if (
-        not system or system.protocol != "a2a" or not system.outbound_url
-        or not connection or connection.auth_type != "bearer" or not connection.token
-    ):
+    if agent is None:
         raise HTTPException(409, "Configure a Bearer A2A connection for the work bot's agent")
+    allowed_systems = select(ExternalA2AAgent.integration_id).join(AgentA2ATarget).where(
+        AgentA2ATarget.agent_id == agent.id,
+    )
+    route = select(NotificationIntegration).join(
+        BotSystemAccess, BotSystemAccess.system_id == NotificationIntegration.id,
+    ).where(
+        BotSystemAccess.internal_bot_id == internal.id, BotSystemAccess.enabled,
+        BotSystemAccess.auth_type == "bearer", BotSystemAccess.token.is_not(None),
+        NotificationIntegration.protocol == "a2a", NotificationIntegration.outbound_url.is_not(None),
+        NotificationIntegration.id.in_(allowed_systems) if agent.a2a_targets_configured
+        else NotificationIntegration.id == agent.planner_system_id,
+    )
+    if slug is not None:
+        route = route.where(NotificationIntegration.slug == slug)
+    systems = (await session.scalars(route.limit(2))).all()
+    if not systems:
+        raise HTTPException(409, "Configure a Bearer A2A connection for the work bot's agent")
+    if len(systems) > 1:
+        raise HTTPException(409, "Specify a2a_system_slug to select the A2A system for this work")
+    system, = systems
     try:
         url = a2a_tasks_url(system.outbound_url, allow_custom_path=True)
     except ValueError as exc:
@@ -110,7 +127,10 @@ async def start(request: StartWorkRequest, token: NotificationToken | None) -> d
     async with db.Session.begin() as session:
         if not await allows_notification(session, token, token.bot_id, None, user_targeted=True):
             raise HTTPException(403, "System is not authorized to act on this BotX")
-        parameters = request.model_dump(mode="json", include={"chat_name", "users"})
+        chat_parameters = request.model_dump(mode="json", include={"chat_name", "users"})
+        parameters = dict(chat_parameters)
+        if request.a2a_system_slug is not None:
+            parameters["a2a_system_slug"] = request.a2a_system_slug
         lookup = select(WorkRequest).where(
             WorkRequest.integration_id == token.integration_id,
             WorkRequest.launch_key == request.launch_key,
@@ -123,11 +143,11 @@ async def start(request: StartWorkRequest, token: NotificationToken | None) -> d
                 raise HTTPException(404, "Bot not found or not connected")
             if internal is None or not internal.groups_enabled:
                 raise HTTPException(409, "The internal bot does not support group work")
-            chat = CreateChatRequest.model_validate(parameters)
+            chat = CreateChatRequest.model_validate(chat_parameters)
             registration = get_template(internal.template_id)
             if registration is not None:
                 chat = registration.bot_class().prepare_work_chat(request.external_id, chat)
-            system_id, url = await _outbound_route(session, internal)
+            system_id, url = await _outbound_route(session, internal, request.a2a_system_slug)
             work = WorkRequest(
                 integration_id=token.integration_id, internal_bot_id=internal.id, bot_id=token.bot_id,
                 launch_key=request.launch_key, external_id=request.external_id, parameters=parameters,

@@ -89,7 +89,6 @@ class BotAccessRequest(BaseModel):
 
 class InternalBotAccessRequest(BaseModel):
     accesses: list[BotAccessRequest] | None = None
-    external_system_id: int | None = Field(default=None, ge=1, le=2_147_483_647)
 
 
 class InternalBotRequest(InternalBotAccessRequest):
@@ -109,6 +108,7 @@ class AgentRequest(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     model_config = {"extra": "forbid"}
     llm_id: int | None = Field(default=None, ge=1, le=2_147_483_647)
+    planner_system_id: int | None = Field(default=None, gt=0)
     a2a_target_ids: list[int] | None = Field(default=None, max_length=20)
     prompt: str | None = Field(default=None, min_length=1, max_length=200_000)
     expected_revision: int | None = Field(default=None, ge=1)
@@ -382,6 +382,7 @@ class WorkCredentialInput(BaseModel):
 class StartWorkRequest(CreateChatRequest):
     model_config = ConfigDict(extra="forbid")
 
+    a2a_system_slug: str | None = Field(default=None, pattern=EXTERNAL_SLUG_PATTERN)
     launch_key: str = Field(min_length=1, max_length=255)
     external_id: str = Field(min_length=1, max_length=255)
     credentials: list[WorkCredentialInput] = Field(min_length=1, max_length=16, repr=False)

@@ -24,7 +24,7 @@ from ..services.agents import (
     agent_author,
     agent_info,
     agent_target_ids,
-    replace_agent_targets,
+    update_agent_routes,
     validate_agent_llm,
     validate_agent_prompt,
 )
@@ -75,7 +75,7 @@ async def create_agent(req: AgentRequest):
         )
         session.add(agent)
         await session.flush()
-        await replace_agent_targets(session, agent, req.a2a_target_ids)
+        await update_agent_routes(session, agent, req)
         session.add(AgentPromptRevision(
             agent_id=agent.id,
             revision=1,
@@ -197,8 +197,7 @@ async def update_agent(agent_id: AgentPathId, req: AgentRequest):
             ))
         agent.name = name
         agent.llm_id = req.llm_id
-        if "a2a_target_ids" in req.model_fields_set:
-            await replace_agent_targets(session, agent, req.a2a_target_ids)
+        await update_agent_routes(session, agent, req)
         await session.flush()
         # updated_at is server-generated and expired after the write.
         await session.refresh(agent)

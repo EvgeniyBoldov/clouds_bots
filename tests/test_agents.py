@@ -400,12 +400,12 @@ async def world(monkeypatch, tmp_path):
         await session.flush()
         internal = InternalBot(
             accesses=[BotSystemAccess(system_id=system.id, auth_type="bearer", token="portal-token", source="clouds:express")],
-            name="Агент", template_id="agent", botx_id=bot_id, external_system_id=system.id,
+            name="Агент", template_id="agent", botx_id=bot_id,
         )
         session.add(internal)
         await session.flush()
         agent = Agent(
-            name="Помощник", internal_bot_id=internal.id,
+            name="Помощник", internal_bot_id=internal.id, planner_system_id=system.id,
             prompt="Ты — помощник команды.", prompt_revision=1, updated_by="admin",
         )
         session.add(agent)
@@ -928,7 +928,7 @@ async def test_a2a_input_resumes_same_task_then_waits_for_separate_confirmation(
             target_id = target.id
             agent = await session.get(Agent, world.agent_id)
             agent.a2a_targets_configured = True
-            internal.external_system_id = None
+            agent.planner_system_id = None
             session.add(AgentA2ATarget(agent_id=agent.id, target_id=target_id))
 
     if direct:
@@ -1901,9 +1901,9 @@ async def test_task_submission_without_resolvable_identity_fails_with_the_portal
 
 
 async def test_task_without_portal_connection_fails_visibly(world):
+    _llm, task = await delegate(world)
     async with world.sessions.begin() as session:
         (await session.get(NotificationIntegration, world.system_id)).outbound_url = None
-    _llm, task = await delegate(world)
     await deliver_all(world, world.botx)
     assert world.portal.requests == []
     async with world.sessions() as session:
@@ -2770,7 +2770,7 @@ async def test_bot_dialog_attaches_the_agent_brain(world):
         second = (await admin.post(bots_url, json={"name": "Второй", "template_id": "agent"})).json()
         first_body = {
             "name": "Агент", "template_id": "agent", "botx_id": str(world.bot_id),
-            "external_system_id": world.system_id, "agent_id": world.agent_id,
+            "agent_id": world.agent_id,
         }
         second_body = {"name": "Второй", "template_id": "agent"}
 

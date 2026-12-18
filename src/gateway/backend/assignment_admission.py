@@ -11,8 +11,8 @@ from gateway import db
 
 from .botx_client import BotXClient, user_record_email
 from .config import settings
-from .integrations import HandlerRequest
-from .models import Bot, KopatychRun
+from .integrations import HandlerRequest, bot_connection
+from .models import Bot, KopatychRun, NotificationIntegration
 from .portal import PortalClient, _destination, _portal, _uuid
 
 logger = logging.getLogger("gateway.backend.assignments")
@@ -192,9 +192,12 @@ async def _handle_assignment_reply(request: HandlerRequest, *, cancel: bool = Fa
             KopatychRun.sender_id == request.user_id, KopatychRun.terminal.is_(False),
             KopatychRun.run_id.is_not(None), target,
         ))
-    client = _request_client(request, stored_url=run.portal_url) if run is not None else None
-    if (run is None or client is None or request.internal_bot_id != str(run.internal_bot_id)
-            or client.system.id != run.external_system_id):
+        if run is None or request.internal_bot_id != str(run.internal_bot_id):
+            return "Активное поручение для этого ответа не найдено."
+        system = await session.get(NotificationIntegration, run.external_system_id)
+        connection = await bot_connection(session, system, run.internal_bot_id)
+    client = _portal(connection, stored_url=run.portal_url) if connection else None
+    if client is None:
         return "Активное поручение для этого ответа не найдено."
     if cancel:
         await client.cancel(run.run_id, request.message_id, request.user_id)

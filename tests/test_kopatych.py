@@ -41,7 +41,7 @@ def test_legacy_durable_runs_transport_logs_a_deprecation_warning(caplog):
     assert "deprecated" in caplog.text
 
 
-async def kopatych_request(internal: InternalBot, bot_id, chat_id, payload: dict) -> HandlerRequest:
+async def kopatych_request(internal: InternalBot, bot_id, chat_id, payload: dict, *, system=None) -> HandlerRequest:
     """Собрать запрос Копатыча с привязанной внешней системой.
 
     Обычный текст больше не доходит до шаблонов из маршрутизации сообщений:
@@ -49,9 +49,10 @@ async def kopatych_request(internal: InternalBot, bot_id, chat_id, payload: dict
     принимает только команды. Механика поручений вынесена из бота в
     ``gateway.backend.assignments``, поэтому тесты вызывают её напрямую.
     """
-    async with db.Session() as session:
-        system = await session.get(NotificationIntegration, internal.external_system_id)
-        connection = await bot_connection(session, system, internal.id)
+    connection = None
+    if system is not None:
+        async with db.Session() as session:
+            connection = await bot_connection(session, system, internal.id)
     return HandlerRequest(
         bot_id=str(bot_id), chat_id=str(chat_id),
         chat_type="group" if payload.get("is_group") else "personal",
@@ -87,7 +88,7 @@ async def test_kopatych_round_trip_and_ack_recovery(monkeypatch, tmp_path):
         await session.flush()
         internal = InternalBot(
             accesses=[BotSystemAccess(system_id=system.id, auth_type="bearer", token="fixture-connector-token", source="clouds:express")],
-            name="Копатыч", template_id="kopatych", botx_id=bot_id, external_system_id=system.id,
+            name="Копатыч", template_id="kopatych", botx_id=bot_id,
         )
         session.add(internal)
 
@@ -171,11 +172,12 @@ async def test_kopatych_round_trip_and_ack_recovery(monkeypatch, tmp_path):
         }
 
     try:
-        assert await assignments.admit_assignment(await kopatych_request(internal, bot_id, chat_id, payload())) is None
+        assert await assignments.admit_assignment(await kopatych_request(internal, bot_id, chat_id, payload(), system=system)) is None
         assert not requests
         specific = payload(mention=True)
-        assert await assignments.admit_assignment(await kopatych_request(internal, bot_id, chat_id, specific)) is None
-        assert await assignments.admit_assignment(await kopatych_request(internal, bot_id, chat_id, specific)) is None
+        request = await kopatych_request(internal, bot_id, chat_id, specific, system=system)
+        assert await assignments.admit_assignment(request) is None
+        assert await assignments.admit_assignment(request) is None
         assert sum(path == base for _, path, _ in requests) == 2
         async with sessions() as session:
             run = await session.scalar(select(KopatychRun))

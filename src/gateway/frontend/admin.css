@@ -300,7 +300,6 @@ input::placeholder { color: #9b9fb0; }
 .copy-status { color: var(--muted); font-size: 12px; }
 .copy-status:empty { display: none; }
 .inline-button { padding: 2px 4px; border: 0; border-radius: 3px; background: transparent; color: #4d40ab; font-size: 12px; text-decoration: underline; text-underline-offset: 3px; }
-.graph-links { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 6px; padding: 0; list-style: none; font-size: 12px; }
 .graph-node-label strong { overflow: visible; white-space: normal; overflow-wrap: anywhere; font-size: 12px; }
 .field-help, .panel-heading p, .data-main small, .muted, .command-list li span, .login-footnote { color: var(--muted); font-size: 12px; }
 .status-tag { color: #22603f; font-size: 12px; }

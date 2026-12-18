@@ -432,7 +432,6 @@
         ], relationshipGraph({ name: bot.name, type: 'botx' }, {
           left: systems.map(system => ({ name: system.name, section: 'integrations', id: system.id, type: 'system', edge: 'send' })),
           right: handler,
-          showLinkList: false,
         })),
         deliveryLog(`/api/v1/admin/botx/${bot.bot_id}/logs`),
       );
@@ -477,7 +476,6 @@
       ? 'Доступы ко всем доступным системам уже добавлены.' : 'Добавьте внешнюю систему с адресом API.';
     accessFields.auth_type.value = item?.auth_type || 'bearer';
     accessFields.enabled.checked = item?.enabled ?? true;
-    accessFields.use_by_default.checked = Boolean(item && bot.external_system_id === item.system_id);
     accessFields.source.value = item?.source || '';
     refreshAccessFields(true);
     accessDialog.showModal();
@@ -529,8 +527,6 @@
       auth_header_name: auth === 'api_key' ? accessHeader.value.trim() || null : null,
       token: accessFields.token.value || undefined,
     }] };
-    if (accessFields.use_by_default.checked) body.external_system_id = systemId;
-    else if (bot.external_system_id === systemId) body.external_system_id = null;
     await api(`/api/v1/admin/internal-bots/${bot.id}/accesses`, {
       method: 'PATCH', body: JSON.stringify(body),
     });
@@ -551,7 +547,7 @@
       const auth = item.auth_type === 'api_key' ? item.auth_header_name || 'X-API-Key' : outboundAuthLabels[item.auth_type];
       info.append(integrationText('strong', system.name), integrationText('small', [
         protocolLabels[system.protocol], auth,
-        item.enabled ? '' : 'Отключён', bot.external_system_id === system.id ? 'По умолчанию' : '',
+        item.enabled ? '' : 'Отключён',
       ].filter(Boolean).join(' · ')));
       const edit = integrationButton('Редактировать');
       edit.id = `edit-access-${bot.id}-${system.id}`;
@@ -601,9 +597,9 @@
       command.external_system === system.slug && command.protocol === system.protocol
     ) || [] : [];
     const delegates = agent && (agent.a2a_target_ids === null
-      ? system.protocol !== 'rest' && (bot.external_system_id) === system.id
+      ? agent.planner_system_id === system.id
       : system.a2a_agents.some(target => agent.a2a_target_ids?.includes(target.id)));
-    const usesLinkedSystem = bot.external_system_id === system.id || bot.accesses.some(item => item.system_id === system.id);
+    const usesLinkedSystem = bot.accesses.some(item => item.system_id === system.id);
     if (!commands.length && !delegates && !usesLinkedSystem) return null;
     const edge = delegates || system.protocol === 'a2a' ? 'a2a' : 'rest';
     return { edge, commands: edge === 'rest' ? commands.map(command => command.name) : [] };
@@ -657,7 +653,6 @@
           left: connection ? [{ name: connection.name, section: 'botx', id: connection.bot_id, type: 'botx', edge: 'exchange' }] : [],
           right: systems,
           above: brain ? [{ name: brain.name, section: 'ai', id: 'agent-' + brain.id, type: 'agent' }] : [],
-          showLinkList: false,
         })),
       );
       if (template?.commands.length) {
@@ -981,7 +976,7 @@
     return element;
   }
 
-  function relationshipGraph(center, { left = [], right = [], above = [], showLinkList = true } = {}) {
+  function relationshipGraph(center, { left = [], right = [], above = [] } = {}) {
     const panel = integrationText('figure', '', 'relationship-graph');
     const nodeWidth = 126;
     const nodeHeight = 62;
@@ -1007,8 +1002,9 @@
     };
     const descriptions = [];
     const relationTypes = new Set();
+    const hasLinks = [center, ...left, ...right, ...above].some(node => node.section);
     const svg = svgElement('svg', {
-      width, height, viewBox: `0 0 ${width} ${height}`, role: showLinkList ? 'img' : 'group',
+      width, height, viewBox: `0 0 ${width} ${height}`, role: hasLinks ? 'group' : 'img',
     });
     const edges = svgElement('g');
     const nodes = svgElement('g');
@@ -1127,15 +1123,6 @@
       scroller.setAttribute('aria-label', 'Схема связей с прокруткой');
     }
     panel.append(scroller);
-    if (showLinkList) {
-      const graphLinks = linkList([center, ...left, ...right, ...above]
-        .filter(node => node.section)
-        .map(node => recordLink(node.section, node.id, `${node.name} · ${graphTypes[node.type]}`)), '');
-      if (graphLinks instanceof HTMLElement) {
-        graphLinks.classList.add('graph-links');
-        panel.append(graphLinks);
-      }
-    }
     if (relationTypes.size) {
       const legend = integrationText('figcaption', '', 'graph-legend');
       for (const relation of relationTypes) {
@@ -1593,36 +1580,32 @@
     const credentials = recordDetails(`Входящие API-ключи · ${activeTokens.length}`, tokenList, issue);
     credentials.id = `system-tokens-${integration.id}`;
     credentials.open = Boolean(document.getElementById(credentials.id)?.open);
-    const connections = integration.routes.map(route => ({ name: route.bot_name, section: 'botx', id: route.bot_id, type: 'botx', edge: 'send' }));
-    const routeLinks = integration.routes.map(route => {
+    const connections = integration.routes.map(route => ({ name: route.bot_name, type: 'botx', edge: 'send' }));
+    const routeLabels = integration.routes.map(route => {
       const scope = route.chat_ids?.length ? ` · чатов в списке: ${route.chat_ids.length}` : ' · без ограничения по чатам';
-      const label = integrationText('span', '');
-      label.append(recordLink('botx', route.bot_id, route.bot_name), scope);
-      return label;
+      return route.bot_name + scope;
     });
     const clients = internalBots.flatMap(bot => {
       const template = templates.find(item => item.id === bot.template_id);
       const agent = agents.find(item => item.id === bot.agent_id);
       const link = botSystemLink(bot, integration, template, agent);
-      return link ? [{ name: bot.name, section: 'bots', id: bot.id, type: 'bot', ...link }] : [];
+      return link ? [{ name: bot.name, type: 'bot', ...link }] : [];
     });
     const diagnostics = systemDiagnostics(integration);
     const graph = relationshipGraph({ name: integration.name, type: 'system' }, {
       left: clients,
       right: connections,
       above: integration.protocol === 'a2a'
-        ? integration.a2a_agents.map(target => ({
-          name: target.name, type: 'a2a', section: 'integrations', id: `${integration.id}-target-${target.id}`,
-        })) : [],
+        ? integration.a2a_agents.map(target => ({ name: target.name, type: 'a2a' })) : [],
     });
     const removeSystem = integrationButton('Удалить', 'remove-button');
     removeSystem.addEventListener('click', () => deleteRecord(removeSystem, `Удалить внешнюю систему «${integration.name}»? Связи и API-ключи будут удалены.`, `${integrationsUrl}/${integration.id}`));
     const body = recordBody([
       ['Тип', protocolLabels[integration.protocol] || 'Прежнее подключение'],
-      ...(integration.outbound_url ? [['Адрес API', copyable(integration.outbound_url)]] : []),
+      ...(integration.outbound_url ? [['Адрес API', integration.outbound_url]] : []),
       ...(integration.slug ? [['Слаг', integration.slug]] : []),
       ...(integration.description ? [['Назначение', integrationText('span', integration.description, 'record-description')]] : []),
-      ...(routeLinks.length ? [['Маршруты уведомлений', linkList(routeLinks)]] : []),
+      ...(routeLabels.length ? [['Маршруты уведомлений', linkList(routeLabels)]] : []),
       ['Проверка подключения', diagnostics.results],
     ], graph);
     card.append(
@@ -1650,7 +1633,7 @@
       description.append(integrationText('summary', 'Подробнее'));
       if (target.description) description.append(integrationText('p', target.description, 'delivery-text'));
       if (users.length) description.append(
-        linkList(users.map(agent => recordLink('ai', 'agent-' + agent.id, agent.name))),
+        linkList(users.map(agent => agent.name)),
       );
       main.append(
         integrationText('strong', target.name),
@@ -2107,13 +2090,12 @@
     }
     for (const agent of agents) {
       const internal = internalBots.find(bot => bot.id === agent.internal_bot_id);
-      const system = integrations.find(item => item.id === (internal?.external_system_id));
+      const system = integrations.find(item => item.id === agent.planner_system_id);
       const activeSystems = new Set(internal?.accesses.filter(access => access.enabled).map(access => access.system_id));
       const targets = integrations.filter(item => item.protocol === 'a2a' && activeSystems.has(item.id))
         .flatMap(item => item.a2a_agents
           .filter(target => agent.a2a_target_ids?.includes(target.id))
           .map(target => ({ name: target.name, type: 'a2a', section: 'integrations', id: `${item.id}-target-${target.id}` })));
-      const legacy = agent.a2a_target_ids === null && system;
       const card = document.createElement('article');
       card.className = 'template-card record-card';
       const remove = integrationButton('Удалить', 'remove-button');
@@ -2133,14 +2115,13 @@
           ...(!internal ? [['Бот', 'Не привязан']] : []),
           ['LLM', agent.llm_id ? recordLink('ai', 'llm-' + agent.llm_id, agent.llm_name) : llm],
           ['Модель', agent.llm_model || 'Не выбрана'],
-          ...(legacy ? [['Система A2A по умолчанию', recordLink('integrations', system.id, system.name)]]
+          ...(system ? [['Планировщик A2A', recordLink('integrations', system.id, system.name)]]
             : targets.length ? [] : [['Исполнители A2A', 'Нет доступных исполнителей']]),
           ['Ревизия промпта', String(agent.prompt_revision)],
           ['Изменён', `${formatDate(agent.updated_at)} · ${agent.updated_by || '—'}`],
         ], internal ? relationshipGraph({ name: agent.name, type: 'agent' }, {
           left: [{ name: internal.name, section: 'bots', id: internal.id, type: 'bot', edge: 'brain' }],
           above: targets,
-          showLinkList: false,
         }) : null),
         agentJournal(agent),
       );
@@ -2437,10 +2418,14 @@
         group.hidden = choices.every(choice => choice.hidden);
       }
     });
-    const legacy = agentForm.elements.default_a2a;
-    const useDefault = record?.a2a_target_ids === null;
-    document.getElementById('agent-default-a2a').hidden = false;
-    legacy.checked = useDefault;
+    const planner = agentForm.elements.planner_system_id;
+    planner.replaceChildren(new Option('Без планировщика', ''));
+    for (const system of integrations) {
+      if (system.outbound_url && (system.protocol === 'a2a' || system.id === record?.planner_system_id)) {
+        planner.add(new Option(system.name, system.id));
+      }
+    }
+    planner.value = record?.planner_system_id || '';
     for (const system of integrations) {
       if (!system.a2a_agents.length) continue;
       const group = document.createElement('fieldset');
@@ -2472,10 +2457,10 @@
   }
 
   function setAgentTargetState() {
-    const legacy = agentForm.elements.default_a2a.checked;
-    agentForm.querySelectorAll('.a2a-target-group').forEach(group => { group.disabled = legacy; });
+    const hasPlanner = Boolean(agentForm.elements.planner_system_id.value);
+    agentForm.querySelectorAll('.a2a-target-group').forEach(group => { group.disabled = hasPlanner; });
   }
-  agentForm.elements.default_a2a.addEventListener('change', setAgentTargetState);
+  agentForm.elements.planner_system_id.addEventListener('change', setAgentTargetState);
 
   function showAgentFormError(message) {
     agentFormError.textContent = message;
@@ -2602,11 +2587,8 @@
       name: form.elements.name.value.trim(),
       llm_id: form.elements.llm_id.value || null,
     };
-    if (form.elements.default_a2a.checked) {
-      data.a2a_target_ids = null;
-    } else {
-      data.a2a_target_ids = new FormData(form).getAll('a2a_target_ids').map(Number);
-    }
+    data.planner_system_id = Number(form.elements.planner_system_id.value) || null;
+    data.a2a_target_ids = data.planner_system_id ? null : new FormData(form).getAll('a2a_target_ids').map(Number);
     // The prompt is sent with the revision it was loaded from, or omitted when untouched.
     if (!record || prompt !== agentLoadedPrompt) {
       data.prompt = prompt;

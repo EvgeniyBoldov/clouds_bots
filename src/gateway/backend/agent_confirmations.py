@@ -172,7 +172,7 @@ async def admit_a2a_reply(session_factory, request: HandlerRequest) -> str | Non
             AgentTask.task_id == question.task_id,
         ).with_for_update())
         route = (await session.execute(select(
-            Agent.id, InternalBot.external_system_id,
+            Agent.id, Agent.planner_system_id,
         ).select_from(InternalBot).join(Agent, Agent.internal_bot_id == InternalBot.id).join(
             AgentConversation, AgentConversation.agent_id == Agent.id,
         ).where(

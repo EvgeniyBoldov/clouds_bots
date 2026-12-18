@@ -41,6 +41,7 @@ def agent_info(
         "internal_bot_id": agent.internal_bot_id,
         "botx_id": internal_bot.botx_id if internal_bot else None,
         "llm_id": agent.llm_id,
+        "planner_system_id": agent.planner_system_id,
         "llm_name": llm.name if llm else None,
         "llm_connector": llm.connector if llm else None,
         "llm_model": llm.model if llm else None,
@@ -73,6 +74,25 @@ async def replace_agent_targets(session, agent: Agent, target_ids: list[int] | N
     session.add_all(
         AgentA2ATarget(agent_id=agent.id, target_id=target_id) for target_id in sorted(ids)
     )
+
+
+async def update_agent_routes(session, agent: Agent, req: AgentRequest):
+    if "planner_system_id" in req.model_fields_set:
+        system_id = req.planner_system_id
+        if system_id is not None:
+            system = await session.get(NotificationIntegration, system_id)
+            if not system or system.protocol == "rest" or not system.outbound_url:
+                raise HTTPException(422, "Выберите систему A2A с адресом API.")
+            if req.a2a_target_ids:
+                raise HTTPException(422, "Выберите планировщик или список исполнителей A2A.")
+            agent.planner_system_id = system_id
+            await replace_agent_targets(session, agent, None)
+            return
+        agent.planner_system_id = None
+    if "a2a_target_ids" in req.model_fields_set:
+        if req.a2a_target_ids is not None:
+            agent.planner_system_id = None
+        await replace_agent_targets(session, agent, req.a2a_target_ids)
 
 
 async def agent_target_ids(session, agent: Agent) -> list[int] | None:

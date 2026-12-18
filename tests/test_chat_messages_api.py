@@ -108,7 +108,7 @@ async def api_world(monkeypatch, tmp_path):
             await session.flush()
             internal = InternalBot(
                 name="Handler", template_id="echo", botx_id=bot_id,
-                external_system_id=system.id, groups_enabled=True,
+                groups_enabled=True,
             )
             session.add(internal)
             await session.flush()

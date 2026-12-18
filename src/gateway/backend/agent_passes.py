@@ -327,8 +327,9 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
                 a2a_target = {"id": target.id, "name": target.name, "slug": target.slug,
                               "endpoint": system.outbound_url}
             elif decision.task.target is None:
-                internal_bot = await session.get(InternalBot, conversation.internal_bot_id)
-                system_id = internal_bot.external_system_id if internal_bot else None
+                system_id = agent.planner_system_id
+                if system_id is None or system_id != snapshot.get("planner_system_id"):
+                    raise LLMOutputError("Маршрут планировщика A2A изменился.")
             else:
                 raise LLMOutputError("Настройка внешних агентов A2A изменилась.")
         pass_.status, pass_.model, pass_.finished_at = "decision_saved", model, now

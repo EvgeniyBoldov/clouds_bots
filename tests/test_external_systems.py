@@ -70,7 +70,7 @@ async def test_delete_cascades(gateway_client, target):
         system = NotificationIntegration(name="System", description="Notifications")
         session.add_all([bot, system])
         await session.flush()
-        handler = InternalBot(name="Handler", botx_id=bot_id, external_system_id=system.id)
+        handler = InternalBot(name="Handler", botx_id=bot_id)
         chat = Chat(bot_id=bot_id, chat_id=chat_id)
         session.add_all([handler, chat, NotificationRoute(integration_id=system.id, bot_id=bot_id)])
         await session.flush()
@@ -114,7 +114,6 @@ async def test_delete_cascades(gateway_client, target):
             assert remaining_handler is None
         else:
             assert remaining_handler.botx_id == (None if target == "botx" else bot_id)
-            assert remaining_handler.external_system_id == (None if target == "system" else system.id)
 
     if target in {"route", "route_replacement"}:
         assert (await client.put(route_url, json={"chat_ids": []})).status_code == 200
@@ -132,7 +131,7 @@ async def test_template_requests_use_only_the_linked_external_system(gateway_cli
     systems_url = "/api/v1/admin/notification-integrations"
     payload = {
         "name": "Status service",
-        "description": "Status information",
+        "description": "Status information", "slug": "status-service", "protocol": "rest",
         "outbound_url": f"{endpoint}/api?format=json",
     }
     created = await client.post(systems_url, json=payload)
@@ -168,21 +167,19 @@ async def test_template_requests_use_only_the_linked_external_system(gateway_cli
 
     @register_template("test-external", name="Test external system")
     class StatusBot(BaseBot):
-        @command("/status")
+        @command("/status", external_system="status-service")
         async def status(self, request):
-            if request.external_system is None:
-                return "unlinked"
             response = await request.external_system.request("GET", params={"check": "status"})
             return response.json()["status"]
 
     bots_url = "/api/v1/admin/internal-bots"
     bot_payload = {"name": "Status bot", "template_id": "test-external"}
     bot_response = await client.post(bots_url, json={
-        **bot_payload, "external_system_id": system_id,
+        **bot_payload,
         "accesses": [dict(system_id=system_id, auth_type="api_key", token="external-secret")],
     })
     assert bot_response.status_code == 201, bot_response.text
-    assert bot_response.json()["external_system_id"] == system_id
+    assert bot_response.json()["accesses"][0]["system_id"] == system_id
     bot_id = UUID(bot_response.json()["id"])
     bot_url = f"{bots_url}/{bot_id}"
 
@@ -204,9 +201,9 @@ async def test_template_requests_use_only_the_linked_external_system(gateway_cli
     assert await run_dispatch() == "running"
     assert requests[-1].headers["Authorization"] == "Basic " + base64.b64encode(b"user:pass word").decode()
     assert "X-API-Key" not in requests[-1].headers
-    assert (await client.put(bot_url, json=bot_payload)).json()["external_system_id"] == system_id
-    assert (await client.put(bot_url, json={**bot_payload, "external_system_id": None})).status_code == 200
-    assert await run_dispatch() == "unlinked"
+    disabled = dict(system_id=system_id, auth_type="basic", enabled=False)
+    (await client.patch(f"{bot_url}/accesses", json={"accesses": [disabled]})).raise_for_status()
+    assert "не настроена" in await run_dispatch()
     assert len(requests) == 2
 
 
@@ -522,7 +519,7 @@ async def test_bot_scoped_access(gateway_client):
     system_id = (await client.post(systems, json=system)).raise_for_status().json()["id"]
     ids = []
     for token in ("secret-A", "secret-B"):
-        payload = dict(name="Bot", template_id="echo", external_system_id=system_id, a2a_confirmation_enabled=True,
+        payload = dict(name="Bot", template_id="echo", a2a_confirmation_enabled=True,
                        accesses=[dict(system_id=system_id, auth_type="bearer", token=token)])
         response = (await client.post(bots, json=payload)).raise_for_status()
         assert token not in response.text
@@ -555,7 +552,6 @@ async def test_bot_scoped_access(gateway_client):
     assert response.status_code == 204
     records = (await client.get(bots)).raise_for_status().json()
     updated = next(row for row in records if row["id"] == str(ids[0]))
-    assert updated["external_system_id"] == system_id
     assert updated["template_id"] == "echo" and updated["a2a_confirmation_enabled"] is True
     async with sessions() as session:
         row = await session.get(NotificationIntegration, system_id)

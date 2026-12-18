@@ -135,26 +135,11 @@ async def _resolve_external_system(session, command_info, bot_record):
         connection = await bot_connection(session, system, bot_record.id if isinstance(bot_record, InternalBot) else None)
         if connection is None:
             logger.warning(
-                "External system %r is bound to command %s but has no outbound URL",
+                "External system %r is unavailable to command %s for this bot",
                 slug, command_info.name,
             )
         return connection
-    if isinstance(bot_record, InternalBot) and bot_record.external_system_id is not None:
-        system = await session.get(
-            NotificationIntegration, bot_record.external_system_id
-        )
-        if system is None:
-            logger.warning(
-                "Internal bot %s references external system id %s which does not exist",
-                bot_record.id, bot_record.external_system_id,
-            )
-            return None
-        if system.outbound_url:
-            return await bot_connection(session, system, bot_record.id)
-        logger.warning(
-            "External system %r (id=%s) is bound to internal bot %s but has no outbound URL",
-            system.slug, system.id, bot_record.id,
-        )
+
     return None
 
 
