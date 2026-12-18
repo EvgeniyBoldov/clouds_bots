@@ -10,13 +10,12 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from gateway.backend.config import settings
-from gateway.backend.models import AgentLLM, Bot, ExternalA2AAgent, NotificationIntegration
+from gateway.backend.models import AgentLLM, Bot, BotSystemAccess
 from gateway.backend.secrets import PREFIX, encrypt
 
 TARGETS = (
     (Bot, "secret_key"),
-    (NotificationIntegration, "outbound_token"),
-    (ExternalA2AAgent, "token"),
+    (BotSystemAccess, "token"),
     (AgentLLM, "api_key"),
 )
 

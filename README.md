@@ -82,7 +82,7 @@ docker compose --profile botx-emulator run --rm --user root --no-deps botx-emula
 
 The full contract — authorization, routing rules per BotX route, responses and delivery semantics — is documented in [docs/notifications-contract.md](docs/notifications-contract.md). To check a connection manually, press **Отправить сообщение** on the BotX card in the admin page: the dialog asks for the user's email and the text, and the gateway enqueues a personal message through that connection.
 
-In **Внешние системы**, register the sender and add a route through the BotX connection it should use. To issue an API key, press **Выпустить API-ключ**, choose the purpose (**Уведомления и сообщения** or **События поручений**) and limit it to one BotX route — the recommended binding for notification keys; the full key is shown once. The same call over the API is `POST /api/v1/admin/notification-integrations/{id}/tokens` with the admin credentials and JSON `{"bot_id":"<BotX UUID>","purpose":"notification"}` (omit `bot_id` for a legacy system-wide key). Store the API key returned in the `token` field in the sending service. A route-scoped key sends only through its BotX and does not require `bot_id`; a system-wide key works with any configured route when the sender supplies `bot_id`. One system may hold routes to several BotX connections; each route keeps its own chat allowlist.
+In **Внешние системы**, register the sender and add a route through the BotX connection it should use. To issue an API key, press **Выпустить API-ключ**, limit it to one BotX route — the recommended binding for notification keys; the full key is shown once. The same call over the API is `POST /api/v1/admin/notification-integrations/{id}/tokens` with the admin credentials and JSON `{"bot_id":"<BotX UUID>","purpose":"notification"}` (omit `bot_id` for a legacy system-wide key). Store the API key returned in the `token` field in the sending service. A route-scoped key sends only through its BotX and does not require `bot_id`; a system-wide key works with any configured route when the sender supplies `bot_id`. One system may hold routes to several BotX connections; each route keeps its own chat allowlist.
 
 Existing callers can still use the environment-wide `GATEWAY_NOTIFICATION_TOKEN`, `X-Admin-Token` or an admin session. The environment-wide API key works across connected bots.
 
@@ -198,20 +198,8 @@ Gateway сохраняет собственный `request_id`, автора, ч
 сообщение до вызова портала. После приёма поручения дописывает внешний
 `run_id`, уникальный в пределах внешней системы.
 
-Для push выдайте Почемучке отдельный API-ключ: в диалоге **Выпустить API-ключ**
-выберите назначение **События поручений (Копатыч)** или вызовите
-`POST /api/v1/admin/notification-integrations/{id}/tokens` с телем
-`{"purpose":"assignment_events"}`. Такой ключ действует на всю внешнюю систему
-и не привязывается к маршруту BotX. Настройте в Почемучке адрес
-`POST /api/v1/integrations/assignments/events` и передачу ключа в заголовке `X-API-Key`.
-После настройки отправителя установите `GATEWAY_KOPATYCH_DELIVERY_MODE=push`.
-Gateway сохраняет событие и ставит отправку в исходный чат в очередь до
-ответа `202`. Повтор callback с тем же событием не создаёт новую отправку.
-
-По умолчанию работает `poll` для совместимости с порталом, который
-отдаёт события через `GET /{run_id}/events`. Режим сохраняется в каждом
-поручении. При сбое между отправкой в BotX и сохранением её идентификатора
-доставка может повториться в обоих режимах.
+Gateway получает события поручений через `GET /{run_id}/events`.
+При сбое между отправкой в BotX и сохранением её идентификатора доставка может повториться.
 
 ## AI: LLM-подключения и агенты
 

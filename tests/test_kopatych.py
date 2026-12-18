@@ -16,12 +16,12 @@ from gateway import db, main
 from gateway.backend import assignment_admission, assignments
 from gateway.backend.assignments import _poll_run
 from gateway.backend.integrations import ExternalSystem, HandlerRequest
+from gateway.backend.integrations import bot_connection
 from gateway.backend.models import (
-    AssignmentEvent,
+    BotSystemAccess,
     Base,
     Bot,
     InternalBot,
-    Job,
     KopatychRun,
     NotificationIntegration,
 )
@@ -51,6 +51,7 @@ async def kopatych_request(internal: InternalBot, bot_id, chat_id, payload: dict
     """
     async with db.Session() as session:
         system = await session.get(NotificationIntegration, internal.external_system_id)
+        connection = await bot_connection(session, system, internal.id)
     return HandlerRequest(
         bot_id=str(bot_id), chat_id=str(chat_id),
         chat_type="group" if payload.get("is_group") else "personal",
@@ -59,7 +60,7 @@ async def kopatych_request(internal: InternalBot, bot_id, chat_id, payload: dict
                   "is_reply_to_bot": payload.get("is_reply_to_bot", False),
                   "reply": payload.get("reply")},
         internal_bot_id=str(internal.id),
-        external_system=main.system_connection(system),
+        external_system=connection,
     )
 
 
@@ -70,7 +71,6 @@ async def test_kopatych_round_trip_and_ack_recovery(monkeypatch, tmp_path):
         await connection.run_sync(Base.metadata.create_all)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(db, "Session", sessions)
-    monkeypatch.setattr(main.settings, "kopatych_delivery_mode", "poll")
     monkeypatch.setattr(main.settings, "admin_token", "journal-test-admin")
 
     bot_id, chat_id, sender, incoming, portal_run = [uuid4() for _ in range(5)]
@@ -82,12 +82,11 @@ async def test_kopatych_round_trip_and_ack_recovery(monkeypatch, tmp_path):
     async with sessions.begin() as session:
         system = NotificationIntegration(
             name="Portal", description="", outbound_url="https://portal.test/api/v1/integrations/durable-runs",
-            outbound_auth_type="bearer", outbound_token="fixture-connector-token",
-            a2a_source="clouds:express",
         )
         session.add_all([system, Bot(id=bot_id, name="Копатыч", enabled=True)])
         await session.flush()
         internal = InternalBot(
+            accesses=[BotSystemAccess(system_id=system.id, auth_type="bearer", token="fixture-connector-token", source="clouds:express")],
             name="Копатыч", template_id="kopatych", botx_id=bot_id, external_system_id=system.id,
         )
         session.add(internal)
@@ -221,144 +220,6 @@ async def test_kopatych_round_trip_and_ack_recovery(monkeypatch, tmp_path):
             row = await session.scalar(select(KopatychRun))
             assert row.terminal and row.cursor == 5 and not row.pending_ack_id
     finally:
-        await engine.dispose()
-
-
-async def test_assignment_callback_routes_only_through_the_durable_binding(monkeypatch, tmp_path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'push.db'}")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    monkeypatch.setattr(db, "Session", sessions)
-    monkeypatch.setattr(main.settings, "kopatych_delivery_mode", "push")
-    monkeypatch.setattr(main.settings, "worker_poll_seconds", 0.01)
-    monkeypatch.setattr(main.settings, "admin_token", "admin-secret")
-    bot_id, chat_id, sender, incoming, external_run = [uuid4() for _ in range(5)]
-
-    async def admit(_client, payload):
-        async with sessions() as session:
-            local = await session.scalar(select(KopatychRun))
-            assert local.request_id and local.run_id is None
-            assert local.status == "pending" and local.chat_id == chat_id and local.sender_id == str(sender)
-            assert payload["event_id"] == str(local.request_id)
-            assert payload["reply_to"]["data"]["message_id"] == str(incoming)
-        return assignments.PortalRun(run_id=external_run)
-
-    monkeypatch.setattr(assignments.PortalClient, "admit", admit)
-    respond = AsyncMock()
-    monkeypatch.setattr(assignments.PortalClient, "reply", respond)
-
-    class BotX:
-        def __init__(self):
-            self.sent = []
-
-        async def reply_message(self, *, bot_id, sync_id, body, metadata):
-            self.sent.append((bot_id, sync_id, body))
-            return uuid4()
-
-    worker = None
-    try:
-        async with engine.begin() as connection:
-            await connection.run_sync(Base.metadata.create_all)
-        async with sessions.begin() as session:
-            system = NotificationIntegration(
-                name="Portal", description="", outbound_url="https://portal.test/api/v1/integrations/assignments",
-                outbound_auth_type="bearer", outbound_token="portal-token",
-                a2a_source="clouds:express",
-            )
-            other_system = NotificationIntegration(name="Other", description="", a2a_source="clouds:express")
-            session.add_all([system, other_system, Bot(id=bot_id, name="Копатыч")])
-            await session.flush()
-            internal = InternalBot(
-                name="Копатыч", template_id="kopatych", botx_id=bot_id, external_system_id=system.id,
-            )
-            session.add(internal)
-
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
-            async def issue_token(system_id, purpose):
-                response = await client.post(
-                    f"/api/v1/admin/notification-integrations/{system_id}/tokens",
-                    headers={"X-Admin-Token": "admin-secret"}, json={"purpose": purpose},
-                )
-                assert response.status_code == 201, response.text
-                return response.json()["token"]
-
-            secret = await issue_token(system.id, "assignment_events")
-            unrelated = await issue_token(other_system.id, "assignment_events")
-            notification_secret = await issue_token(system.id, "notification")
-            final = {
-                "run_id": str(external_run), "event_id": str(uuid4()), "sequence": 2,
-                "kind": "final", "status": "completed", "result": {"text": "Готово."},
-            }
-            pause_id = uuid4()
-            question = final | {
-                "event_id": str(uuid4()), "sequence": 1, "kind": "question", "status": "waiting_confirmation",
-                "result": {"text": "Продолжить?", "pause_id": str(pause_id), "response_schema": {"type": "boolean"}},
-            }
-
-            async def callback(body, token=secret):
-                return await client.post("/api/v1/integrations/assignments/events", json=body, headers={
-                    "X-API-Key": token, "X-Assignment-Connector": "clouds:express",
-                })
-
-            assert (await callback(final)).json()["detail"]["code"] == "binding_pending"
-            legacy_headers = {"Authorization": f"Bearer {secret}", "X-Assignment-Connector": "clouds:express"}
-            legacy = await client.post("/api/v1/integrations/assignments/events", json=final, headers=legacy_headers)
-            assert legacy.json()["detail"]["code"] == "binding_pending"
-            invalid = await client.post(
-                "/api/v1/integrations/assignments/events", json=final, headers=legacy_headers | {"X-API-Key": "wrong"},
-            )
-            assert invalid.status_code == 401
-            await assignments.admit_assignment(await kopatych_request(internal, bot_id, chat_id, {
-                "is_group": True, "is_mentioned": True, "text": "Проверь",
-                "message_id": str(incoming), "sender_id": str(sender),
-            }))
-            assert (await callback(final, notification_secret)).status_code == 401
-            assert (await callback(final, unrelated)).json()["detail"]["code"] == "binding_pending"
-            assert (await callback(final)).json()["detail"] == {
-                "code": "sequence_gap", "expected_sequence": 1,
-            }
-            assert (await callback(question)).status_code == 202
-            bot_client = BotX()
-            worker = asyncio.create_task(main.process_jobs(bot_client))
-            async with asyncio.timeout(5):
-                while True:
-                    async with sessions() as session:
-                        row = (await session.scalars(select(KopatychRun))).one()
-                        if row.question_message_id is not None:
-                            question_message_id = row.question_message_id
-                            break
-                    await asyncio.sleep(0.01)
-            response_message_id = str(uuid4())
-            await assignments.answer_assignment(await kopatych_request(internal, bot_id, chat_id, {
-                "is_group": True, "is_reply_to_bot": True, "text": "да",
-                "message_id": response_message_id, "sender_id": str(sender),
-                "reply": {"message_id": str(question_message_id)},
-            }))
-            respond.assert_awaited_once_with(external_run, pause_id, response_message_id, True, str(sender))
-            assert (await callback(final)).status_code == 202
-            assert (await callback(final)).status_code == 202
-            assert (await callback(final | {"result": {"text": "Подмена"}})).json()["detail"]["code"] == "event_conflict"
-            assert (await callback(final | {"event_id": str(uuid4()), "sequence": 3})).json()["detail"]["code"] == "assignment_closed"
-
-        async with asyncio.timeout(5):
-            while True:
-                async with sessions() as session:
-                    jobs = (await session.scalars(select(Job).order_by(Job.id))).all()
-                    if [job.status for job in jobs] == ["completed", "completed"]:
-                        event = (await session.scalars(select(AssignmentEvent).where(AssignmentEvent.sequence == 2))).one()
-                        run = await session.get(KopatychRun, event.request_id)
-                        assert event.delivered_message_id == run.last_message_id
-                        assert event.request_id != run.run_id and run.status == "completed"
-                        break
-                await asyncio.sleep(0.01)
-        assert bot_client.sent == [
-            (bot_id, incoming, "Продолжить?\nОтветьте «да» или «нет» на это сообщение."),
-            (bot_id, incoming, "Готово."),
-        ]
-    finally:
-        if worker is not None:
-            worker.cancel()
-            with suppress(asyncio.CancelledError):
-                await worker
         await engine.dispose()
 
 

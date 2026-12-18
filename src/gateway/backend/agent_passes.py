@@ -321,18 +321,14 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
                 if target is None:
                     raise LLMOutputError("Выбранный внешний агент A2A больше не доступен.")
                 system_id = target.integration_id
+                system = await session.get(NotificationIntegration, system_id)
+                if not target.slug or system is None or system.protocol != "a2a" or not system.outbound_url:
+                    raise LLMOutputError("Внешняя система выбранного агента A2A не настроена.")
                 a2a_target = {"id": target.id, "name": target.name, "slug": target.slug,
-                              "endpoint": target.endpoint}
-                if target.endpoint is None:
-                    if not target.slug:
-                        raise LLMOutputError("Для выбранного внешнего агента A2A не задан слаг.")
-                    system = await session.get(NotificationIntegration, system_id)
-                    if system is None or system.protocol != "a2a" or not system.outbound_url:
-                        raise LLMOutputError("Внешняя система выбранного агента A2A не настроена.")
-                    a2a_target.update(endpoint=system.outbound_url, shared_connection=True)
+                              "endpoint": system.outbound_url}
             elif decision.task.target is None:
                 internal_bot = await session.get(InternalBot, conversation.internal_bot_id)
-                system_id = agent.external_system_id or (internal_bot.external_system_id if internal_bot else None)
+                system_id = internal_bot.external_system_id if internal_bot else None
             else:
                 raise LLMOutputError("Настройка внешних агентов A2A изменилась.")
         pass_.status, pass_.model, pass_.finished_at = "decision_saved", model, now

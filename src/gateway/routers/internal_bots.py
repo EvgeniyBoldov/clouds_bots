@@ -16,11 +16,12 @@ from ..backend.models import (
     Message,
 )
 from ..bots.base import message_command
-from ..schemas import BotTestMessageRequest, InternalBotRequest
+from ..schemas import BotTestMessageRequest, InternalBotAccessRequest, InternalBotRequest
 from ..security import authorized
 from ..services.internal_bots import (
     internal_bot_info,
     require_test_chat,
+    update_internal_bot_accesses,
     update_internal_bot_agent,
     update_internal_bot_system,
     update_internal_settings,
@@ -48,7 +49,7 @@ async def list_internal_bots():
 async def create_internal_bot(req: InternalBotRequest):
     async with db.Session.begin() as session:
         await validate_internal_bot_connection(session, req.botx_id)
-        record = InternalBot(botx_id=req.botx_id)
+        record = InternalBot(botx_id=req.botx_id, accesses=[])
         update_internal_settings(record, req)
         await update_internal_bot_system(session, record, req)
         session.add(record)
@@ -77,6 +78,20 @@ async def update_internal_bot(internal_bot_id: uuid.UUID, req: InternalBotReques
         await session.flush()
         agent = await session.scalar(select(Agent).where(Agent.internal_bot_id == record.id))
         return internal_bot_info(record, agent)
+
+
+@router.patch(
+    _INTERNAL_BOTS_URL + "/{internal_bot_id}/accesses",
+    dependencies=[Depends(authorized)],
+    status_code=204,
+)
+async def patch_internal_bot_accesses(internal_bot_id: uuid.UUID, req: InternalBotAccessRequest):
+    async with db.Session.begin() as session:
+        record = await session.get(InternalBot, internal_bot_id, with_for_update=True)
+        if record is None:
+            raise HTTPException(404, "Внутренний бот не найден.")
+        await update_internal_bot_accesses(session, record, req)
+    return Response(status_code=204)
 
 
 @router.delete(

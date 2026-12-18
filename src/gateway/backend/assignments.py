@@ -8,7 +8,6 @@ from .assignment_admission import (
 )
 from .assignment_delivery import (
     deliver_assignment_event,
-    enqueue_assignment_event,
     record_assignment_delivery,
 )
 from .assignment_polling import _poll_run, poll_portal_runs
@@ -33,7 +32,6 @@ __all__ = [
     "answer_assignment",
     "cancel_assignment",
     "deliver_assignment_event",
-    "enqueue_assignment_event",
     "mark_admission_failed",
     "poll_portal_runs",
     "record_assignment_delivery",

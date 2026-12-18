@@ -13,7 +13,7 @@ from sqlalchemy import or_, select
 from . import metrics
 from .assignment_delivery import _assignment_job_payload, _content, _reply_to_assignment
 from .config import settings
-from .integrations import ExternalSystem
+from .integrations import ExternalSystem, bot_connection
 from .models import AssignmentEvent, Bot, Job, KopatychRun, NotificationIntegration
 from .portal import QUESTIONS, TERMINAL, PortalEvent, _portal
 
@@ -73,7 +73,7 @@ async def _poll_run(session_factory, bot_client, request_id: UUID) -> None:
             if not bot or not bot.enabled:
                 return
         system = await session.get(NotificationIntegration, run.external_system_id)
-        connection = ExternalSystem.from_record(system) if system is not None else None
+        connection = await bot_connection(session, system, run.internal_bot_id)
         if connection is None:
             return
         client = _portal(connection, stored_url=run.portal_url)

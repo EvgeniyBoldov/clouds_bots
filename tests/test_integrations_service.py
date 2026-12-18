@@ -57,8 +57,6 @@ def a2a_system() -> NotificationIntegration:
     return NotificationIntegration(
         name="Portal", description="", slug="portal", protocol="a2a",
         outbound_url="https://portal.test/api/v1/a2a/tasks",
-        outbound_auth_type="bearer", outbound_token="token",
-        a2a_source="clouds:express",
     )
 
 
@@ -114,14 +112,7 @@ async def test_save_external_agent_update_keeps_its_own_slug(systems):
         system.id, agent("two", "Renamed"), second["id"],
     )
     assert updated["name"] == "Renamed"
-    # A legacy own endpoint is dropped because the system owns the connection.
-    async with systems.sessions.begin() as session:
-        row = await session.get(ExternalA2AAgent, first["id"])
-        row.endpoint, row.token, row.a2a_source = "https://old.test", "old", "x:y"
-    await integrations.save_external_a2a_agent(system.id, agent("one"), first["id"])
-    async with systems.sessions() as session:
-        row = await session.get(ExternalA2AAgent, first["id"])
-    assert row.endpoint is None and row.token is None and row.a2a_source is None
+    assert "endpoint" not in updated and "token" not in updated
 
 
 async def test_issue_notification_token_requires_a_scoped_route(systems):
@@ -216,31 +207,16 @@ def test_validate_outbound_credentials_rejects_bad_values(auth_type, token, mess
 
 
 def test_update_outbound_settings_handles_each_field():
-    row = NotificationIntegration(name="System", description="", outbound_auth_type="none")
+    row = NotificationIntegration(name="System", description="")
     integrations.update_outbound_settings(row, system_request(
-        outbound_url="https://api.test", outbound_auth_type="bearer",
-        outbound_token="token", verify_tls=False, a2a_source="clouds:express",
-        a2a_confirmation_enabled=True, a2a_input_enabled=True,
+        outbound_url="https://api.test",
+        verify_tls=False,
     ))
     assert row.outbound_url == "https://api.test/"
-    assert row.outbound_auth_type == "bearer" and row.outbound_token == "token"
     assert row.verify_tls is False
-    assert row.a2a_source == "clouds:express"
-    assert row.a2a_confirmation_enabled is True and row.a2a_input_enabled is True
-
-    # Switching to "none" clears the token without requiring one.
-    integrations.update_outbound_settings(row, system_request(outbound_auth_type="none"))
-    assert row.outbound_auth_type == "none" and row.outbound_token is None
-
-    row.outbound_auth_type = "bearer"
-    row.outbound_token = None
-    with pytest.raises(HTTPException) as missing:
-        integrations.update_outbound_settings(row, system_request(outbound_auth_type="bearer"))
-    assert missing.value.status_code == 422
-
     # Explicitly clearing a URL is supported.
     integrations.update_outbound_settings(row, system_request(
-        outbound_auth_type="none", outbound_url=None,
+        outbound_url=None,
     ))
     assert row.outbound_url is None
 
@@ -249,7 +225,6 @@ def test_validate_a2a_connection_rejects_bad_paths():
     row = NotificationIntegration(
         name="System", description="", slug="system", protocol="a2a",
         outbound_url="https://portal.test/api?token=secret",
-        outbound_auth_type="none",
     )
     with pytest.raises(HTTPException) as invalid:
         integrations.validate_a2a_connection(row)
@@ -275,14 +250,11 @@ async def test_save_system_connection_validates_required_pairs(systems):
             "name": "System", "description": "Desc", "slug": "fresh", "protocol": "a2a",
             "outbound_url": "https://portal.test/api/v1/a2a/tasks",
         })
-        with pytest.raises(HTTPException) as auth:
-            await integrations.save_system_connection(session, row, without_auth)
-        assert auth.value.status_code == 422
+        await integrations.save_system_connection(session, row, without_auth)
 
         switch = NotificationIntegration(
             name="A2A", description="", slug="a2a", protocol="a2a",
             outbound_url="https://portal.test/api/v1/a2a/tasks",
-            outbound_auth_type="bearer", outbound_token="token",
         )
         session.add(switch)
         await session.flush()
@@ -297,7 +269,7 @@ async def test_save_system_connection_validates_required_pairs(systems):
         switch = await session.get(NotificationIntegration, switch_id)
         with pytest.raises(HTTPException) as agents:
             await integrations.save_system_connection(session, switch, system_request(
-                slug="a2a", protocol="rest", outbound_auth_type="none",
+                slug="a2a", protocol="rest",
             ))
         assert agents.value.status_code == 409
         await session.rollback()
@@ -305,7 +277,7 @@ async def test_save_system_connection_validates_required_pairs(systems):
     async with systems.sessions.begin() as session:
         switch = await session.get(NotificationIntegration, switch_id)
         await integrations.save_system_connection(session, switch, system_request(
-            slug="a2a", protocol="rest", outbound_auth_type="none", delete_a2a_agents=True,
+            slug="a2a", protocol="rest", delete_a2a_agents=True,
         ))
     async with systems.sessions() as session:
         assert (await session.scalars(select(ExternalA2AAgent))).all() == []
@@ -316,7 +288,7 @@ async def test_save_system_connection_maps_a_slug_conflict(monkeypatch):
     session = SimpleNamespace(flush=AsyncMock(side_effect=IntegrityError("x", {}, Exception())))
     with pytest.raises(HTTPException) as conflict:
         await integrations.save_system_connection(
-            session, row, system_request(slug="two", outbound_auth_type="none"),
+            session, row, system_request(slug="two"),
         )
     assert conflict.value.status_code == 409
 
@@ -367,7 +339,6 @@ async def test_check_tcp_connection_closes_the_writer(monkeypatch):
 def _http_row(**overrides) -> NotificationIntegration:
     values = {
         "name": "System", "description": "", "outbound_url": "https://api.test/private",
-        "outbound_auth_type": "bearer", "outbound_token": "secret",
     }
     values.update(overrides)
     return NotificationIntegration(**values)
@@ -377,10 +348,6 @@ async def test_check_external_http_requires_a_url_and_credentials():
     with pytest.raises(HTTPException) as missing:
         await integrations.check_external_http(_http_row(outbound_url=None))
     assert missing.value.status_code == 409
-
-    unavailable = await integrations.check_external_http(_http_row(outbound_token=None))
-    assert unavailable["stage"] == "credentials"
-    assert unavailable["status"] == "unavailable"
 
 
 async def test_check_external_http_maps_transport_errors(monkeypatch):

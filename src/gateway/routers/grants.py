@@ -15,6 +15,7 @@ from ..services.identity import (
     grant_response,
     resolve_botx_user_by_ad,
     resolve_botx_user_by_email,
+    resolve_botx_user_by_huid,
 )
 
 router = APIRouter()
@@ -40,7 +41,7 @@ async def resolve_grant_identity(session, req: GrantRequest):
     if req.identity_type != "ad" and req.ad_domain:
         raise HTTPException(422, "AD domain is only valid for an AD account")
 
-    name = None
+    resolved_user = None
     if req.identity_type == "huid":
         try:
             resolved_huid = str(uuid.UUID(identity))
@@ -77,22 +78,27 @@ async def resolve_grant_identity(session, req: GrantRequest):
             raise HTTPException(404, "User not found on this eXpress server")
         resolved_huid = str(botx_user_huid(resolved_user))
         identity_value = identity
-        name = display_name(resolved_user.get("name") or resolved_user.get("full_name"))
 
-    return internal_bot, resolved_huid, identity_value, name
+    return internal_bot, resolved_huid, identity_value, resolved_user
+
+
+def profile_name(profile: dict | None) -> str | None:
+    if profile:
+        return display_name(profile.get("full_name") or profile.get("name") or profile.get("public_name"))
+    return None
 
 
 @router.post("/api/v1/admin/grants/resolve", dependencies=[Depends(authorized)])
 async def preview_grant(req: GrantRequest):
     async with db.Session() as session:
-        _, huid, _, name = await resolve_grant_identity(session, req)
-    return {"user_huid": huid, "display_name": name}
+        _, huid, _, profile = await resolve_grant_identity(session, req)
+    return {"user_huid": huid, "display_name": profile_name(profile)}
 
 
 @router.post("/api/v1/admin/grants", dependencies=[Depends(authorized)])
 async def create_grant(req: GrantRequest):
     async with db.Session() as session:
-        internal_bot, resolved_huid, identity_value, _ = await resolve_grant_identity(session, req)
+        internal_bot, resolved_huid, identity_value, profile = await resolve_grant_identity(session, req)
         if req.resolved_huid is not None and str(req.resolved_huid) != resolved_huid:
             raise HTTPException(409, "Пользователь изменился. Повторите поиск перед выдачей доступа.")
         existing = await session.scalar(select(UserGrant).where(
@@ -100,9 +106,13 @@ async def create_grant(req: GrantRequest):
             UserGrant.user_id == resolved_huid,
             UserGrant.permission == req.permission,
         ))
-        if existing:
-            return {"status": "granted", "grant": grant_response(existing)}
-        grant = UserGrant(
+        if profile is None and internal_bot.botx_id and not (existing and existing.display_name):
+            bot = await session.get(Bot, internal_bot.botx_id)
+            profile = await resolve_botx_user_by_huid(bot, uuid.UUID(resolved_huid))
+        name = profile_name(profile)
+        email = (profile or {}).get("email")
+        email = email.strip() if isinstance(email, str) and 0 < len(email.strip()) <= 320 else None
+        grant = existing or UserGrant(
             internal_bot_id=internal_bot.id,
             user_id=resolved_huid,
             identity_type=req.identity_type,
@@ -110,6 +120,10 @@ async def create_grant(req: GrantRequest):
             ad_domain=req.ad_domain.strip() if req.ad_domain else None,
             permission=req.permission,
         )
+        if name:
+            grant.display_name = name
+        if email:
+            grant.email = email
         session.add(grant)
         await session.commit()
         await session.refresh(grant)

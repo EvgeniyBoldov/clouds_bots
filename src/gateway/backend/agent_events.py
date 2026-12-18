@@ -24,6 +24,7 @@ from .config import settings
 from .identity import display_name, safe_timezone
 from .llm_client import LLMErrorCode, LLMOutputError, LLMProviderError
 from .models import (
+    BotSystemAccess,
     Agent,
     AgentA2ATarget,
     AgentAction,
@@ -301,12 +302,13 @@ async def process_next_event(session_factory, llm) -> bool:
         if agent.a2a_targets_configured and targets is None:
             allowed = (
                 select(ExternalA2AAgent).join(AgentA2ATarget)
+                .join(BotSystemAccess, BotSystemAccess.system_id == ExternalA2AAgent.integration_id)
+                .where(BotSystemAccess.internal_bot_id == conversation.internal_bot_id, BotSystemAccess.enabled)
                 .where(AgentA2ATarget.agent_id == agent.id).order_by(ExternalA2AAgent.id)
             )
             if work is not None:
                 allowed = allowed.where(
                     ExternalA2AAgent.integration_id == work.a2a_system_id,
-                    ExternalA2AAgent.endpoint.is_(None),
                 )
             targets = [
                 {"id": target.id, "name": target.name, "description": target.description}

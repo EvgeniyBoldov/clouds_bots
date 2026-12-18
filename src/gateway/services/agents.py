@@ -44,7 +44,6 @@ def agent_info(
         "llm_name": llm.name if llm else None,
         "llm_connector": llm.connector if llm else None,
         "llm_model": llm.model if llm else None,
-        "external_system_id": agent.external_system_id,
         "prompt_revision": agent.prompt_revision,
         "updated_by": agent.updated_by,
         "created_at": agent.created_at,
@@ -54,34 +53,13 @@ def agent_info(
     }
 
 
-async def validate_agent_bot(
-    session, internal_bot_id: uuid.UUID | None, agent_id: int | None = None
-) -> None:
-    if internal_bot_id is None:
-        return
-    if not await session.get(InternalBot, internal_bot_id):
-        raise HTTPException(404, "Внутренний бот не найден.")
-    other = await session.scalar(
-        select(Agent.id).where(Agent.internal_bot_id == internal_bot_id)
-    )
-    if other is not None and other != agent_id:
-        raise HTTPException(409, "Этот внутренний бот уже связан с другим агентом.")
-
-
 async def validate_agent_llm(session, llm_id: int | None) -> None:
     if llm_id is not None and not await session.get(AgentLLM, llm_id):
         raise HTTPException(404, "LLM-подключение не найдено.")
 
 
-async def validate_agent_system(session, system_id: int | None) -> None:
-    if system_id is not None and not await session.get(NotificationIntegration, system_id):
-        raise HTTPException(404, "Внешняя система не найдена.")
-
-
 async def replace_agent_targets(session, agent: Agent, target_ids: list[int] | None):
-    if target_ids is None:
-        return
-    ids = set(target_ids)
+    ids = set(target_ids or [])
     if ids:
         existing = set(await session.scalars(
             select(ExternalA2AAgent.id)
@@ -90,7 +68,7 @@ async def replace_agent_targets(session, agent: Agent, target_ids: list[int] | N
         ))
         if ids != existing:
             raise HTTPException(422, "Один из выбранных внешних агентов A2A не найден.")
-    agent.a2a_targets_configured = True
+    agent.a2a_targets_configured = target_ids is not None
     await session.execute(delete(AgentA2ATarget).where(AgentA2ATarget.agent_id == agent.id))
     session.add_all(
         AgentA2ATarget(agent_id=agent.id, target_id=target_id) for target_id in sorted(ids)

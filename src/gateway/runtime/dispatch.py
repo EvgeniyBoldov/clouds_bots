@@ -12,6 +12,7 @@ from ..backend import metrics
 from ..backend.chats import template_chat_settings
 from ..backend.config import settings
 from ..backend.integrations import (
+    bot_connection,
     EchoHandler,
     ExternalSystem,
     HandlerRequest,
@@ -131,7 +132,7 @@ async def _resolve_external_system(session, command_info, bot_record):
                 command_info.name, slug,
             )
             return None
-        connection = system_connection(system)
+        connection = await bot_connection(session, system, bot_record.id if isinstance(bot_record, InternalBot) else None)
         if connection is None:
             logger.warning(
                 "External system %r is bound to command %s but has no outbound URL",
@@ -149,7 +150,7 @@ async def _resolve_external_system(session, command_info, bot_record):
             )
             return None
         if system.outbound_url:
-            return system_connection(system)
+            return await bot_connection(session, system, bot_record.id)
         logger.warning(
             "External system %r (id=%s) is bound to internal bot %s but has no outbound URL",
             system.slug, system.id, bot_record.id,
@@ -268,12 +269,6 @@ async def _dispatch_internal_reply(
         command=command_name,
         chat_id=request.chat_id,
     )
-
-
-def system_connection(system: NotificationIntegration | None) -> ExternalSystem | None:
-    if system is None:
-        return None
-    return ExternalSystem.from_record(system)
 
 
 async def dispatch_queued_message(

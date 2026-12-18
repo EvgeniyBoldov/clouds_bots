@@ -9,7 +9,10 @@ depends_on = None
 
 def upgrade():
     bind = op.get_bind()
-    Base.metadata.create_all(bind=bind)
+    # Later revisions explicitly create these tables.
+    tables = [table for table in Base.metadata.sorted_tables
+              if table.name not in {"chat_history_resets", "bot_system_accesses"}]
+    Base.metadata.create_all(bind=bind, tables=tables)
 
 def downgrade():
     bind = op.get_bind()

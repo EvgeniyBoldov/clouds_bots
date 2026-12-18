@@ -11,7 +11,7 @@
   const agentsUrl = '/api/v1/admin/agents';
   const llmsUrl = '/api/v1/admin/llms';
   const outboundAuthLabels = {
-    none: 'Без авторизации', bearer: 'Bearer', api_key: 'API-ключ (X-API-Key)',
+    none: 'Без авторизации', bearer: 'Bearer', api_key: 'API-ключ',
     token: 'Authorization: Token', basic: 'Basic',
   };
   const protocolLabels = { rest: 'REST', a2a: 'A2A' };
@@ -34,26 +34,21 @@
   const agentsList = document.getElementById('agents-list');
   const llmsList = document.getElementById('llms-list');
   const issuedToken = document.getElementById('issued-token');
-  const refreshBotxSearch = installListSearch(botsList, 'Поиск по имени, Bot ID или адресу', 'Состояние');
-  const refreshBotSearch = installListSearch(document.getElementById('internal-bots-list'), 'Поиск по имени, шаблону или связи', 'Подключение');
-  const refreshIntegrationSearch = installListSearch(integrationsList, 'Поиск по имени, идентификатору или типу', 'Протокол');
-  const refreshLlmSearch = installListSearch(llmsList, 'Поиск по имени, модели или типу', 'Тип подключения');
-  const refreshAgentSearch = installListSearch(agentsList, 'Поиск по имени, боту или модели', 'Готовность');
   const sections = {
     botx: {
       element: document.getElementById('botx-section'),
       title: 'BotX',
-      description: 'Подключения к eXpress и обработчики входящих сообщений.',
+      description: '',
     },
     bots: {
       element: document.getElementById('bots-section'),
       title: 'Внутренние боты',
-      description: 'Типы, обработка чатов и доступ пользователей.',
+      description: '',
     },
     integrations: {
       element: document.getElementById('integrations-section'),
       title: 'Внешние системы',
-      description: 'API для ботов, исполнители A2A и маршруты уведомлений.',
+      description: '',
     },
     ai: {
       element: document.getElementById('ai-section'),
@@ -72,6 +67,7 @@
   const openLogs = new Set();
   const journalState = new Map();
   const lastChecks = new Map();
+  const systemCheckStoragePrefix = 'gateway.system-check:';
   const mainContent = document.querySelector('.main-content');
   const sectionScroll = new Map();
   const drafts = new Map();
@@ -145,6 +141,9 @@
     testChats.clear();
     journalState.clear();
     lastChecks.clear();
+    for (const key of Object.keys(sessionStorage)) {
+      if (key.startsWith(systemCheckStoragePrefix)) sessionStorage.removeItem(key);
+    }
     openLogs.clear();
     botsList.replaceChildren();
     document.getElementById('internal-bots-list').replaceChildren();
@@ -179,7 +178,8 @@
       [...document.querySelectorAll('dialog[open]')].reverse().forEach(dialog => dialog.close());
     }
     activeSection = selected;
-    document.getElementById('ai-quick-links').hidden = selected !== 'ai';
+    document.getElementById('create-llm-button').hidden = selected !== 'ai';
+    document.getElementById('ai-help').hidden = selected !== 'ai';
     createButton.setAttribute('aria-controls', dialogs[selected].id);
     createButton.textContent = { botx: 'Подключить BotX', bots: 'Создать бота', integrations: 'Добавить систему', ai: 'Создать агента' }[selected];
     document.querySelectorAll('.side-link').forEach(button => {
@@ -190,7 +190,12 @@
     });
     Object.entries(sections).forEach(([key, section]) => { section.element.hidden = key !== selected; });
     document.getElementById('page-title').textContent = sections[selected].title;
-    document.getElementById('page-description').textContent = sections[selected].description;
+    const description = document.getElementById('page-description');
+    description.textContent = sections[selected].description;
+    description.hidden = !sections[selected].description;
+    document.getElementById('botx-help').hidden = selected !== 'botx';
+    document.getElementById('bots-help').hidden = selected !== 'bots';
+    document.getElementById('integrations-help').hidden = selected !== 'integrations';
     showNotice('');
     mainContent.scrollTop = sectionScroll.get(selected) || 0;
     focusLinkedRecord(selected, recordId);
@@ -202,16 +207,6 @@
     if (!record) return;
     const disclosure = record.closest('details');
     if (disclosure) disclosure.open = true;
-    const card = record.closest('.record-card');
-    if (card?.hidden) {
-      const toolbar = card.parentElement.previousElementSibling;
-      const input = toolbar?.querySelector('input[type="search"]');
-      const filter = toolbar?.querySelector('select');
-      if (input && filter) {
-        input.value = filter.value = '';
-        input.dispatchEvent(new Event('input'));
-      }
-    }
     if (record.hidden) {
       const filter = disclosure?.querySelector('input[type="search"]');
       if (filter) {
@@ -253,44 +248,9 @@
     return field;
   }
 
-  function installListSearch(list, label, facetLabel) {
-    const toolbar = integrationText('div', '', 'list-search');
-    const empty = integrationText('p', 'По заданным условиям ничего не найдено.', 'field-help');
-    const field = filterBox(label, apply);
-    const facet = journalSelect(facetLabel, [['', 'Все']], '', 'category');
-    const input = field.querySelector('input');
-    const select = facet.querySelector('select');
-    const records = () => [...list.querySelectorAll(':scope > .record-card')];
-
-    function apply() {
-      const term = input.value.trim().toLocaleLowerCase();
-      const cards = records();
-      for (const card of cards) {
-        card.hidden = !card.dataset.search.includes(term) || Boolean(select.value && card.dataset.category !== select.value);
-      }
-      empty.hidden = !cards.length || cards.some(card => !card.hidden);
-    }
-
-    select.addEventListener('change', apply);
-    toolbar.append(field, facet, empty);
-    list.before(toolbar);
-    return () => {
-      const cards = records();
-      const previous = select.value;
-      const categories = [...new Set(cards.map(card => card.dataset.category).filter(Boolean))];
-      toolbar.hidden = !cards.length;
-      facet.hidden = categories.length < 2;
-      select.replaceChildren(new Option('Все', ''), ...categories.map(name => new Option(name, name)));
-      select.value = !facet.hidden && categories.includes(previous) ? previous : '';
-      apply();
-    };
-  }
-
-  function setRecordIdentity(card, section, id, category, ...search) {
+  function setRecordIdentity(card, section, id) {
     card.id = `record-${section}-${id}`;
     card.tabIndex = -1;
-    card.dataset.category = category;
-    card.dataset.search = [category, ...search].filter(Boolean).join(' ').toLocaleLowerCase();
   }
 
   async function copyValue(value, trigger, source = trigger.previousElementSibling) {
@@ -334,60 +294,113 @@
     return empty;
   }
 
-  function connectionCheck(name, url, { label, pending, success, configured = true, disabledReason, fingerprint }) {
+  function connectionCheck(name, url, options) {
+    const { label, configured = true } = options;
     const button = integrationButton(label);
     button.setAttribute('aria-label', `${label} · ${name}`);
     button.disabled = !configured;
-    const resultNotice = integrationText('p', '', 'notice botx-check-result');
-    resultNotice.setAttribute('role', 'status');
-    const show = (text, state = '') => {
-      resultNotice.className = 'notice botx-check-result ' + state;
-      resultNotice.textContent = text;
-    };
-    const previous = lastChecks.get(url);
-    if (!configured) show(disabledReason, 'neutral');
-    else if (previous && previous.fingerprint === fingerprint) show(previous.text, previous.state);
-    else show(label + ' · в этой сессии ещё не запускалась.', 'neutral');
+    const probe = connectionProbe(url, options);
+    if (!configured) button.title = options.disabledReason;
     button.addEventListener('click', async () => {
       button.disabled = true;
-      show(pending, 'neutral');
+      try { await probe.run(); }
+      finally { button.disabled = false; }
+    });
+    return { button, notice: probe.notice };
+  }
+
+  function checkStatus(url, kind) {
+    const notice = integrationText('div', '', 'check-status');
+    const label = integrationText('span', '', 'check-status-label');
+    label.setAttribute('role', 'status');
+    const tooltip = integrationText('div', '', 'check-status-tooltip');
+    tooltip.id = `check-details-${url.replace(/[^a-z0-9]+/gi, '-')}`;
+    tooltip.setAttribute('role', 'tooltip');
+    notice.append(label, tooltip);
+
+    function show(entry) {
+      const { state, message, checkedAt, details = [] } = entry;
+      notice.dataset.state = state;
+      const status = {
+        idle: 'Не проверено', disabled: 'Нет настроек', neutral: 'Проверяется',
+        error: 'Ошибка', warning: 'Ограничение', ok: 'Доступно',
+      }[state || 'ok'];
+      label.textContent = kind ? `${kind} · ${status}` : status;
+      const rows = [
+        ...(checkedAt ? [[formatDate(checkedAt), 'check-status-time']] : []),
+        [message || entry.text, ''],
+        ...details.filter(Boolean).map(detail => [detail, '']),
+      ];
+      tooltip.replaceChildren(...rows.filter(([text]) => text).map(([text, cls]) => integrationText('span', text, cls)));
+      tooltip.hidden = !tooltip.childElementCount;
+      if (!tooltip.hidden) {
+        label.tabIndex = 0;
+        label.setAttribute('aria-describedby', tooltip.id);
+      }
+    }
+    return { notice, show };
+  }
+
+  function connectionProbe(url, {
+    pending, success, fingerprint, storageKey, kind, configured = true, disabledReason,
+  }) {
+    const { notice, show } = checkStatus(url, kind);
+    let previous = lastChecks.get(url);
+    if (storageKey && !previous) {
+      try { previous = JSON.parse(sessionStorage.getItem(storageKey)); }
+      catch (_) { /* Invalid cached result. */ }
+    }
+    if (!configured) show({ state: 'disabled', message: disabledReason });
+    else if (previous && previous.fingerprint === fingerprint) show(previous);
+    else show({ state: 'idle' });
+
+    async function run() {
+      show({ text: pending, message: pending, state: 'neutral' });
       let state = '';
       let message;
+      let details;
       try {
         const result = await api(url, { method: 'POST' });
-        message = success(result);
+        const output = success(result);
+        if (typeof output === 'string') message = output;
+        else ({ message, details } = output);
         if (result.status === 'degraded') state = 'warning';
-        else if (result.status === 'unavailable') state = 'error';
+        if (result.status === 'unavailable') state = 'error';
       } catch (error) {
         state = 'error';
         message = error.message;
-      } finally {
-        button.disabled = false;
       }
-      const text = `${formatDate(new Date())} · ${message}`;
-      if (!adminView.hidden) lastChecks.set(url, { fingerprint, text, state });
-      show(text, state);
-    });
-    return { button, notice: resultNotice };
+      const checkedAt = Date.now();
+      const entry = { fingerprint, text: `${formatDate(checkedAt)} · ${message}`, state, message, checkedAt, details };
+      if (!adminView.hidden) {
+        lastChecks.set(url, entry);
+        if (storageKey) {
+          try { sessionStorage.setItem(storageKey, JSON.stringify(entry)); }
+          catch (_) { /* The in-memory result remains available. */ }
+        }
+      }
+      show(entry);
+    }
+    return { notice, run };
   }
 
   function renderBots() {
     botsList.replaceChildren();
-    document.getElementById('bots-badge').textContent = String(bots.length);
     if (!bots.length) botsList.append(makeEmpty('Подключений пока нет', 'Добавьте учётные данные BotX.'));
     for (const bot of bots) {
       const row = document.createElement('article');
       row.className = 'template-card record-card';
       const systems = integrations.filter(system => system.routes.some(route => route.bot_id === bot.bot_id));
-      setRecordIdentity(row, 'botx', bot.bot_id, bot.notification_ready ? 'Настроено' : 'Требует настройки', bot.name, bot.bot_id, bot.cts_url);
+      setRecordIdentity(row, 'botx', bot.bot_id);
       const handler = bot.internal_bot_id ? [{ name: bot.internal_bot_name, section: 'bots', id: bot.internal_bot_id, type: 'bot', edge: 'exchange' }] : [];
-      const state = integrationText('span', bot.notification_ready ? 'Настроено' : 'Требует настройки',
-        `status-tag${bot.notification_ready ? '' : ' disabled'}`);
       const { button: check, notice: checkResult } = connectionCheck(
         bot.name, `/api/v1/admin/botx/${bot.bot_id}/check`, {
           label: 'Проверить CTS',
           pending: 'Запрашиваем список чатов у CTS…',
-          success: result => `CTS доступен. Доступных чатов: ${result.chat_count}.`,
+          success: result => ({
+            message: 'CTS доступен.', details: [`Доступных чатов: ${result.chat_count}`],
+          }),
+          storageKey: `${systemCheckStoragePrefix}botx:${bot.bot_id}`,
           configured: bot.notification_ready,
           disabledReason: 'Для проверки CTS сохраните адрес и ключ BotX.',
           fingerprint: JSON.stringify([bot.cts_url, bot.credential_revision, bot.notification_ready]),
@@ -411,23 +424,20 @@
       row.append(
         recordHeading('botx', bot, check, notify, key, removeBotx),
         recordBody([
-          ['Настройка', state],
           ['Bot ID', copyable(bot.bot_id)],
           ['Адрес CTS', copyable(bot.cts_url)],
-          ['Ключ', bot.has_key ? 'Сохранён' : 'Отсутствует'],
-          ['Внутренний бот', handler.length ? recordLink('bots', bot.internal_bot_id, bot.internal_bot_name) : recordLink('bots', '', 'Настроить бота')],
-          ['Источники уведомлений', linkList(systems.map(item => recordLink('integrations', item.id, item.name)), 'Нет маршрутов')],
-          ['Режим', handler.length ? 'Входящие и отправка' : 'Только отправка'],
+          ...(!bot.has_key ? [['Ключ BotX', 'Не установлен']] : []),
+          ...(!handler.length ? [['Внутренний бот', 'Не привязан']] : []),
+          ['Проверка подключения', connectionResults(checkResult)],
         ], relationshipGraph({ name: bot.name, type: 'botx' }, {
           left: systems.map(system => ({ name: system.name, section: 'integrations', id: system.id, type: 'system', edge: 'send' })),
           right: handler,
+          showLinkList: false,
         })),
-        checkResult,
         deliveryLog(`/api/v1/admin/botx/${bot.bot_id}/logs`),
       );
       botsList.append(row);
     }
-    refreshBotxSearch();
   }
 
   function fillTemplates(select, selected = 'echo') {
@@ -439,14 +449,136 @@
     select.value = Array.from(select.options).some(option => option.value === selected) ? selected : '';
   }
 
+  const accessDialog = document.getElementById('bot-access');
+  const accessForm = accessDialog.querySelector('form');
+  const accessFields = accessForm.elements;
+  const accessHeader = accessFields.auth_header_name;
+  let accessContext;
+  for (const [value, label] of Object.entries(outboundAuthLabels)) {
+    accessFields.auth_type.add(new Option(label, value));
+  }
+
+  function openAccess(bot, item = null) {
+    accessContext = { bot, item };
+    accessForm.reset();
+    document.getElementById('bot-access-title').textContent = item ? 'Редактировать внешний доступ' : 'Добавить внешний доступ';
+    document.getElementById('bot-access-name').textContent = bot.name;
+    document.getElementById('access-options').open = false;
+    const systems = integrations.filter(system => item ? system.id === item.system_id
+      : system.outbound_url && !bot.accesses.some(access => access.system_id === system.id));
+    const systemField = accessFields.system_id;
+    systemField.replaceChildren(...systems.map(system => new Option(system.name, system.id)));
+    if (!item) systemField.prepend(new Option('Выберите систему', ''));
+    systemField.value = item ? String(item.system_id) : '';
+    systemField.disabled = Boolean(item);
+    const hint = document.getElementById('access-system-hint');
+    hint.hidden = Boolean(systems.length);
+    hint.textContent = integrations.some(system => system.outbound_url)
+      ? 'Доступы ко всем доступным системам уже добавлены.' : 'Добавьте внешнюю систему с адресом API.';
+    accessFields.auth_type.value = item?.auth_type || 'bearer';
+    accessFields.enabled.checked = item?.enabled ?? true;
+    accessFields.use_by_default.checked = Boolean(item && bot.external_system_id === item.system_id);
+    accessFields.source.value = item?.source || '';
+    refreshAccessFields(true);
+    accessDialog.showModal();
+  }
+
+  function refreshAccessFields(resetHeader) {
+    const item = accessContext?.item;
+    const auth = accessFields.auth_type.value;
+    const system = integrations.find(system => String(system.id) === accessFields.system_id.value);
+    const preview = { bearer: 'Authorization: Bearer …', token: 'Authorization: Token …', basic: 'Authorization: Basic …' };
+    const hasSecret = auth !== 'none';
+    const keepToken = item?.auth_type === auth && item.token_set;
+    const customHeader = auth === 'api_key';
+    const header = auth === item?.auth_type ? item.auth_header_name : null;
+    document.getElementById('access-header-field').hidden = !hasSecret;
+    accessHeader.disabled = !hasSecret;
+    accessHeader.readOnly = !customHeader;
+    if (resetHeader) accessHeader.value = customHeader ? header || 'X-API-Key' : preview[auth] || '';
+    const headerHint = document.getElementById('access-header-hint');
+    headerHint.hidden = !customHeader;
+    headerHint.textContent = 'По умолчанию X-API-Key. Укажите другое имя, если этого требует API.';
+    document.getElementById('access-secret-field').hidden = !hasSecret;
+    document.getElementById('access-secret-label').textContent = auth === 'basic' ? 'Логин и пароль' : 'Токен';
+    accessFields.token.disabled = !hasSecret;
+    accessFields.token.required = hasSecret && !keepToken;
+    accessFields.token.placeholder = auth === 'basic' ? 'логин:пароль' : '';
+    const secretHint = document.getElementById('access-secret-hint');
+    secretHint.hidden = !keepToken;
+    secretHint.textContent = 'Пустое поле сохраняет текущий секрет.';
+    accessFields.source.disabled = system?.protocol !== 'a2a';
+    document.getElementById('access-source-field').hidden = accessFields.source.disabled;
+    accessForm.querySelector('button[type="submit"]').disabled = !system;
+    refreshFieldHints(accessForm);
+  }
+
+  accessFields.system_id.addEventListener('change', () => refreshAccessFields(false));
+  accessFields.auth_type.addEventListener('change', () => {
+    accessFields.token.value = '';
+    refreshAccessFields(true);
+  });
+  accessDialog.addEventListener('close', () => { accessContext = null; });
+  bindFormDialog(accessDialog, async () => {
+    const { bot, item } = accessContext;
+    const systemId = Number(accessFields.system_id.value);
+    const auth = accessFields.auth_type.value;
+    const body = { accesses: [{
+      system_id: systemId, auth_type: auth, enabled: accessFields.enabled.checked,
+      source: accessFields.source.disabled ? item?.source ?? null : accessFields.source.value.trim() || null,
+      auth_header_name: auth === 'api_key' ? accessHeader.value.trim() || null : null,
+      token: accessFields.token.value || undefined,
+    }] };
+    if (accessFields.use_by_default.checked) body.external_system_id = systemId;
+    else if (bot.external_system_id === systemId) body.external_system_id = null;
+    await api(`/api/v1/admin/internal-bots/${bot.id}/accesses`, {
+      method: 'PATCH', body: JSON.stringify(body),
+    });
+    document.getElementById(`bot-access-list-${bot.id}`).open = true;
+    return {
+      message: item ? 'Внешний доступ обновлён.' : 'Внешний доступ добавлен.',
+      focusId: item ? `edit-access-${bot.id}-${systemId}` : `bot-accesses-${bot.id}`,
+    };
+  }, loadTopology);
+
+  function renderBotAccesses(bot, expanded) {
+    const list = integrationText('div', '', 'data-list');
+    for (const item of bot.accesses) {
+      const system = integrations.find(entry => entry.id === item.system_id);
+      if (!system) continue;
+      const row = integrationText('div', '', 'data-row');
+      const info = integrationText('div', '', 'data-main');
+      const auth = item.auth_type === 'api_key' ? item.auth_header_name || 'X-API-Key' : outboundAuthLabels[item.auth_type];
+      info.append(integrationText('strong', system.name), integrationText('small', [
+        protocolLabels[system.protocol], auth,
+        item.enabled ? '' : 'Отключён', bot.external_system_id === system.id ? 'По умолчанию' : '',
+      ].filter(Boolean).join(' · ')));
+      const edit = integrationButton('Редактировать');
+      edit.id = `edit-access-${bot.id}-${system.id}`;
+      edit.setAttribute('aria-label', `Редактировать доступ к системе «${system.name}»`);
+      edit.setAttribute('aria-haspopup', 'dialog');
+      edit.addEventListener('click', () => openAccess(bot, item));
+      row.append(info, edit);
+      list.append(row);
+    }
+    if (!list.children.length) list.append(integrationText('p', 'Внешние доступы ещё не добавлены.', 'muted'));
+    const details = recordDetails(`Внешние доступы · ${list.querySelectorAll('.data-row').length}`, list);
+    details.id = `bot-access-list-${bot.id}`;
+    details.open = expanded.has(details.id);
+    return details;
+  }
+
   function internalSettings(form) {
     const fields = new FormData(form);
     const botxId = fields.get('botx_id');
     return {
       name: (fields.get('name') || '').trim(),
       botx_id: botxId === 'unlinked' ? null : botxId,
-      external_system_id: Number(fields.get('external_system_id')) || null,
       template_id: fields.get('template_id'),
+      ...(fields.get('agent_id') ? {
+        a2a_confirmation_enabled: fields.has('a2a_confirmation_enabled'),
+        a2a_input_enabled: fields.has('a2a_input_enabled'),
+      } : {}),
       groups_enabled: fields.has('groups_enabled'),
       agent_id: Number(fields.get('agent_id')) || null,
     };
@@ -469,9 +601,9 @@
       command.external_system === system.slug && command.protocol === system.protocol
     ) || [] : [];
     const delegates = agent && (agent.a2a_target_ids === null
-      ? system.protocol !== 'rest' && (agent.external_system_id ?? bot.external_system_id) === system.id
+      ? system.protocol !== 'rest' && (bot.external_system_id) === system.id
       : system.a2a_agents.some(target => agent.a2a_target_ids?.includes(target.id)));
-    const usesLinkedSystem = bot.external_system_id === system.id;
+    const usesLinkedSystem = bot.external_system_id === system.id || bot.accesses.some(item => item.system_id === system.id);
     if (!commands.length && !delegates && !usesLinkedSystem) return null;
     const edge = delegates || system.protocol === 'a2a' ? 'a2a' : 'rest';
     return { edge, commands: edge === 'rest' ? commands.map(command => command.name) : [] };
@@ -480,6 +612,7 @@
   function renderInternalBots() {
     const list = document.getElementById('internal-bots-list');
     const expanded = new Set([...grantViews].filter(([, view]) => view.details.open).map(([id]) => id));
+    const expandedAccesses = new Set([...list.querySelectorAll('details[id^="bot-access-list-"][open]')].map(item => item.id));
     grantViews.clear();
     list.replaceChildren();
     if (!internalBots.length) list.append(makeEmpty('Нет внутренних ботов', 'Создайте бота и выберите для него подключение BotX.'));
@@ -493,29 +626,38 @@
         const link = botSystemLink(handler, item, template, brain);
         return link ? [{ name: item.name, section: 'integrations', id: item.id, type: 'system', ...link }] : [];
       });
-      setRecordIdentity(card, 'bots', handler.id, connection ? 'Подключён к BotX' : 'Без подключения', handler.name, template?.name, connection?.name, brain?.name,
-        handler.groups_enabled ? 'Групповые чаты включены' : 'Групповые чаты выключены');
-      const grant = integrationButton('Разрешить личный чат');
+      setRecordIdentity(card, 'bots', handler.id);
+      const grant = integrationButton('Выдать доступ');
       grant.setAttribute('aria-haspopup', 'dialog');
+      grant.setAttribute('aria-controls', 'grant-dialog');
+      grant.id = `grant-bot-${handler.id}`;
       grant.addEventListener('click', () => openGrantDialog(handler, connection));
       const chat = integrationButton('Тестовый чат');
       chat.setAttribute('aria-haspopup', 'dialog');
       chat.addEventListener('click', () => openBotTestChat(handler, template));
       const removeBot = integrationButton('Удалить', 'remove-button');
       removeBot.addEventListener('click', () => deleteRecord(removeBot, `Удалить внутреннего бота «${handler.name}» и выданные на него права доступа?${brain ? ` Его агент «${brain.name}» будет удалён вместе с ним.` : ''}`, `/api/v1/admin/internal-bots/${handler.id}`));
+      const heading = recordHeading('bots', handler, chat, removeBot);
+      const accesses = integrationButton('Внешний доступ');
+      accesses.id = `bot-accesses-${handler.id}`;
+      accesses.setAttribute('aria-haspopup', 'dialog');
+      accesses.setAttribute('aria-controls', 'bot-access');
+      accesses.addEventListener('click', () => openAccess(handler));
+      heading.querySelector('.card-menu').before(grant, accesses);
       card.append(
-        recordHeading('bots', handler, chat, removeBot),
+        heading,
         recordBody([
           ['Шаблон команд', template?.name || handler.template_id],
-          ['Подключение BotX', connection ? recordLink('botx', connection.bot_id, connection.name) : 'Без подключения'],
-          ['Агент для текста', brain ? recordLink('ai', 'agent-' + brain.id, brain.name) : 'Только команды'],
-          ['Модель агента', brain?.llm_name || '—'],
+          ...(!connection ? [['Подключение BotX', 'Без подключения']] : []),
+          ...(!brain ? [['Агент для текста', 'Только команды']] : []),
+          ...(brain?.llm_name ? [['LLM агента', brain.llm_name]] : []),
           ['Групповые чаты', handler.groups_enabled ? 'Включены' : 'Выключены'],
-          ['Внешние системы', linkList(systems.map(item => recordLink(item.section, item.id, item.name)), 'Не настроены')],
+          ...(!systems.length ? [['Внешние системы', 'Не настроены']] : []),
         ], relationshipGraph({ name: handler.name, type: 'bot' }, {
           left: connection ? [{ name: connection.name, section: 'botx', id: connection.bot_id, type: 'botx', edge: 'exchange' }] : [],
           right: systems,
           above: brain ? [{ name: brain.name, section: 'ai', id: 'agent-' + brain.id, type: 'agent' }] : [],
+          showLinkList: false,
         })),
       );
       if (template?.commands.length) {
@@ -527,25 +669,20 @@
           if (command.description) row.append(integrationText('span', command.description));
           if (command.external_system) {
             row.append(integrationText('span',
-              `${command.external_system} (${protocolLabels[command.protocol]}) · ${commandConnectionStatus(command)}`));
+              `${command.external_system} (${protocolLabels[command.protocol]}) · ${commandConnectionStatus(command, handler)}`));
           }
           commandList.append(row);
         }
         card.append(recordDetails('Команды', commandList));
       }
       const entries = integrationText('div', '', 'data-list');
-      const search = filterBox('Найти по Email, AD или HUID', () => renderGrants());
-      const controls = integrationText('div', '', 'record-controls');
-      const grantHelp = integrationText('p', 'Приглашение применяется к личному чату с этим ботом.', 'field-help');
-      controls.append(grantHelp, grant);
-      const details = recordDetails('Доступ к личному чату', controls, search, entries);
+      const details = recordDetails('Доступ к боту', entries);
       details.open = expanded.has(handler.id);
       const summary = details.firstElementChild;
-      grantViews.set(handler.id, { details, summary, entries, search, name: handler.name });
-      card.append(details);
+      grantViews.set(handler.id, { details, summary, entries, name: handler.name });
+      card.append(renderBotAccesses(handler, expandedAccesses), details);
       list.append(card);
     }
-    refreshBotSearch();
     renderGrants();
   }
 
@@ -719,25 +856,15 @@
     }
   });
 
-  function commandConnectionStatus(command) {
+  function commandConnectionStatus(command, bot) {
     const system = integrations.find(item => item.slug === command.external_system);
     if (!system) return 'Система не добавлена';
     if (system.protocol !== command.protocol) return 'Выбран другой тип запросов';
     if (!system.outbound_url) return 'Укажите адрес API';
-    if (system.outbound_auth_type !== 'none' && !system.outbound_token_set) return 'Укажите токен';
+    const access = bot.accesses.find(item => item.system_id === system.id);
+    if (!access) return 'Добавьте доступ у бота';
+    if (!access.enabled) return 'Доступ отключён';
     return 'Подключение настроено';
-  }
-
-  function renderTemplateSystems(select) {
-    const hint = document.getElementById('bot-template-systems');
-    const template = templates.find(item => item.id === select.value);
-    const systems = new Set(template?.commands.filter(command => command.external_system)
-      .map(command => `${command.external_system} (${protocolLabels[command.protocol]})`));
-    const commands = template?.commands.map(command => command.name) || [];
-    hint.hidden = !commands.length;
-    hint.textContent = commands.length
-      ? `Команды: ${commands.join(', ')}.${systems.size ? ' Внешние системы: ' + [...systems].join(', ') + '.' : ''}`
-      : '';
   }
 
   function updateIdentityFields() {
@@ -768,30 +895,30 @@
     }
     for (const [id, view] of grantViews) {
       const botGrants = byBot.get(id) || [];
-      view.summary.textContent = `Доступ к личному чату · ${botGrants.length}`;
-      const query = view.search.querySelector('input').value.trim().toLocaleLowerCase();
-      const matches = botGrants.filter(grant => [grant.identity, grant.ad_domain, grant.user_huid]
-        .some(value => value?.toLocaleLowerCase().includes(query)));
-      view.search.hidden = !botGrants.length;
-      view.entries.replaceChildren(...matches.map(renderGrant));
-      if (!matches.length) view.entries.append(integrationText('p', botGrants.length ? 'Пользователи не найдены.' : 'Доступы ещё не выданы.', 'muted'));
+      view.summary.textContent = `Доступ к боту · ${botGrants.length}`;
+      botGrants.sort((a, b) => (a.display_name || a.identity).localeCompare(b.display_name || b.identity, 'ru'));
+      view.entries.replaceChildren(...botGrants.map(renderGrant));
+      if (!botGrants.length) view.entries.append(integrationText('p', 'Доступы ещё не выданы.', 'muted'));
     }
   }
 
   function renderGrant(grant) {
     const row = integrationText('div', '', 'data-row');
     const details = integrationText('div', '', 'data-main');
-    const user = grant.identity || grant.user_huid;
-    const identityLabels = { email: 'Email', ad: 'AD аккаунт', huid: 'HUID' };
-    const identityLabel = identityLabels[grant.identity_type] || 'Пользователь';
-    const domain = grant.identity_type === 'ad' && grant.ad_domain ? ` · ${grant.ad_domain}` : '';
-    details.append(integrationText('strong', user), integrationText('small', identityLabel + domain));
-    if (grant.created_at) details.append(integrationText('small', `Выдан ${formatDate(grant.created_at)}`));
+    const name = grant.display_name;
+    const user = name || grant.identity || grant.user_huid;
+    const email = grant.email || (grant.identity_type === 'email' ? grant.identity : '');
+    const ad = grant.identity_type === 'ad'
+      ? [grant.ad_domain, grant.identity].filter(Boolean).join(' / ') : '';
+    details.append(integrationText('strong', name || 'Имя не указано'));
+    if (email) details.append(integrationText('small', email));
+    if (ad) details.append(integrationText('small', `AD · ${ad}`));
+    if (grant.user_huid) details.append(integrationText('small', `HUID · ${grant.user_huid}`));
     const remove = integrationButton('Отозвать', 'remove-button');
     remove.setAttribute('aria-label', `Отозвать доступ для ${user}`);
     remove.addEventListener('click', async () => {
       const name = grantViews.get(grant.internal_bot_id)?.name || '';
-      if (!(await confirmAction('Отозвать доступ к личному чату', `Пользователь «${user}» потеряет доступ к личному чату с ботом «${name}».`, 'Отозвать доступ'))) return;
+      if (!(await confirmAction('Отозвать доступ к боту', `Пользователь «${user}» потеряет доступ к боту «${name}».`, 'Отозвать доступ'))) return;
       saveChanges(remove, async () => {
         await api(`/api/v1/admin/grants/${grant.id}`, { method: 'DELETE' });
         await loadGrants();
@@ -854,7 +981,7 @@
     return element;
   }
 
-  function relationshipGraph(center, { left = [], right = [], above = [] } = {}) {
+  function relationshipGraph(center, { left = [], right = [], above = [], showLinkList = true } = {}) {
     const panel = integrationText('figure', '', 'relationship-graph');
     const nodeWidth = 126;
     const nodeHeight = 62;
@@ -881,7 +1008,7 @@
     const descriptions = [];
     const relationTypes = new Set();
     const svg = svgElement('svg', {
-      width, height, viewBox: `0 0 ${width} ${height}`, role: 'img',
+      width, height, viewBox: `0 0 ${width} ${height}`, role: showLinkList ? 'img' : 'group',
     });
     const edges = svgElement('g');
     const nodes = svgElement('g');
@@ -984,7 +1111,7 @@
         class: 'graph-edge graph-edge-membership',
         d: `M ${centerX - groupHalfWidth} ${groupBottom} H ${centerX + groupHalfWidth} M ${centerX} ${groupBottom} V ${root.y - nodeHeight / 2 - 2}`,
       }));
-      descriptions.push(`Агенты A2A системы «${root.name}» · ${above.map(item => item.name).join(', ')}`);
+      descriptions.push(`Исполнители A2A · ${above.map(item => item.name).join(', ')}`);
     }
     addNode(root, true);
 
@@ -1000,12 +1127,14 @@
       scroller.setAttribute('aria-label', 'Схема связей с прокруткой');
     }
     panel.append(scroller);
-    const graphLinks = linkList([center, ...left, ...right, ...above]
-      .filter(node => node.section)
-      .map(node => recordLink(node.section, node.id, `${node.name} · ${graphTypes[node.type]}`)), '');
-    if (graphLinks instanceof HTMLElement) {
-      graphLinks.classList.add('graph-links');
-      panel.append(graphLinks);
+    if (showLinkList) {
+      const graphLinks = linkList([center, ...left, ...right, ...above]
+        .filter(node => node.section)
+        .map(node => recordLink(node.section, node.id, `${node.name} · ${graphTypes[node.type]}`)), '');
+      if (graphLinks instanceof HTMLElement) {
+        graphLinks.classList.add('graph-links');
+        panel.append(graphLinks);
+      }
     }
     if (relationTypes.size) {
       const legend = integrationText('figcaption', '', 'graph-legend');
@@ -1332,15 +1461,6 @@
   }
 
   diagnosticsScope.addEventListener('change', renderDiagnosticsSource);
-  for (const shortcut of document.querySelectorAll('[data-ai-panel]')) {
-    shortcut.addEventListener('click', event => {
-      event.preventDefault();
-      const heading = document.getElementById(shortcut.dataset.aiPanel);
-      heading.tabIndex = -1;
-      heading.focus({ preventScroll: true });
-      heading.scrollIntoView({ block: 'start' });
-    });
-  }
   document.getElementById('diagnostics-button').addEventListener('click', () => openDiagnostics());
   diagnosticsDialog.addEventListener('close', () => diagnosticsBody.replaceChildren());
 
@@ -1385,10 +1505,55 @@
     });
   }
 
+  function connectionResults(...notices) {
+    const results = integrationText('div', '', 'connection-results');
+    results.append(...notices);
+    return results;
+  }
+
+  function systemDiagnostics(system) {
+    const button = integrationButton('Проверить подключение');
+    button.disabled = !system.outbound_url;
+    if (button.disabled) button.title = 'Укажите адрес API для проверки';
+
+    const checks = [
+      {
+        suffix: 'check-http', kind: 'HTTP', pending: 'HTTP · Отправляем HEAD без авторизации…',
+        success: result => ({
+          message: result.message,
+          details: [
+            [result.method, result.http_status].filter(Boolean).join(' '),
+            result.tls, result.latency_ms == null ? '' : `${result.latency_ms} мс`,
+          ],
+        }),
+      },
+      {
+        suffix: 'check', kind: 'TCP', pending: 'TCP · Проверяем порт…',
+        success: result => `TCP · Порт ${result.port} доступен.`,
+      },
+    ].map(({ suffix, kind, pending, success }) => connectionProbe(
+      `${integrationsUrl}/${system.id}/${suffix}`, {
+        pending, success,
+        fingerprint: JSON.stringify([system.outbound_url, system.verify_tls]),
+        storageKey: `${systemCheckStoragePrefix}${system.id}:${suffix}`,
+        kind, configured: Boolean(system.outbound_url), disabledReason: 'Укажите адрес API.',
+      },
+    ));
+    const results = connectionResults(...checks.map(check => check.notice));
+    results.id = `system-check-${system.id}`;
+    button.setAttribute('aria-controls', results.id);
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      try { await Promise.all(checks.map(check => check.run())); }
+      finally { button.disabled = false; }
+    });
+    return { button, results };
+  }
+
   function renderIntegration(integration) {
     const card = document.createElement('article');
     card.className = 'template-card record-card';
-    setRecordIdentity(card, 'integrations', integration.id, protocolLabels[integration.protocol] || 'Прежнее подключение', integration.name, integration.slug, integration.outbound_url);
+    setRecordIdentity(card, 'integrations', integration.id);
     const tokenList = document.createElement('div');
     tokenList.className = 'data-list';
     const activeTokens = integration.tokens.filter(token => !token.revoked_at);
@@ -1425,7 +1590,7 @@
     issue.setAttribute('aria-haspopup', 'dialog');
     issue.addEventListener('click', () => openTokenDialog(integration));
     if (!activeTokens.length) tokenList.append(integrationText('p', 'Нет действующих API-ключей.', 'muted'));
-    const credentials = recordDetails(`API-ключи внешней системы · ${activeTokens.length}`, tokenList, issue);
+    const credentials = recordDetails(`Входящие API-ключи · ${activeTokens.length}`, tokenList, issue);
     credentials.id = `system-tokens-${integration.id}`;
     credentials.open = Boolean(document.getElementById(credentials.id)?.open);
     const connections = integration.routes.map(route => ({ name: route.bot_name, section: 'botx', id: route.bot_id, type: 'botx', edge: 'send' }));
@@ -1441,49 +1606,28 @@
       const link = botSystemLink(bot, integration, template, agent);
       return link ? [{ name: bot.name, section: 'bots', id: bot.id, type: 'bot', ...link }] : [];
     });
-    const { button: check, notice: checkResult } = connectionCheck(
-      integration.name, `${integrationsUrl}/${integration.id}/check`, {
-        label: 'Проверить TCP-порт',
-        pending: 'Открываем TCP-подключение…',
-        success: result => `TCP-порт ${result.port} доступен. Проверка HTTP API доступна в меню «Ещё».`,
-        configured: Boolean(integration.outbound_url),
-        disabledReason: 'Для проверки TCP-порта укажите адрес API.',
-        fingerprint: integration.outbound_url,
-      },
-    );
-    const { button: httpCheck, notice: httpResult } = connectionCheck(
-      integration.name, `${integrationsUrl}/${integration.id}/check-http`, {
-        label: 'Проверить HTTP API', pending: 'Отправляем HEAD на сохранённый адрес…',
-        configured: Boolean(integration.outbound_url),
-        disabledReason: 'Для проверки HTTP API укажите адрес.',
-        fingerprint: JSON.stringify([integration.outbound_url, integration.outbound_auth_type, integration.outbound_token_set, integration.verify_tls]),
-        success(result) {
-          const code = result.http_status ? ` · HTTP ${result.http_status}` : '';
-          return `${result.method}${code} · ${result.latency_ms} мс · ${result.message}${result.tls ? ' ' + result.tls + '.' : ''}`;
-        },
-      },
-    );
+    const diagnostics = systemDiagnostics(integration);
+    const graph = relationshipGraph({ name: integration.name, type: 'system' }, {
+      left: clients,
+      right: connections,
+      above: integration.protocol === 'a2a'
+        ? integration.a2a_agents.map(target => ({
+          name: target.name, type: 'a2a', section: 'integrations', id: `${integration.id}-target-${target.id}`,
+        })) : [],
+    });
     const removeSystem = integrationButton('Удалить', 'remove-button');
     removeSystem.addEventListener('click', () => deleteRecord(removeSystem, `Удалить внешнюю систему «${integration.name}»? Связи и API-ключи будут удалены.`, `${integrationsUrl}/${integration.id}`));
+    const body = recordBody([
+      ['Тип', protocolLabels[integration.protocol] || 'Прежнее подключение'],
+      ...(integration.outbound_url ? [['Адрес API', copyable(integration.outbound_url)]] : []),
+      ...(integration.slug ? [['Слаг', integration.slug]] : []),
+      ...(integration.description ? [['Назначение', integrationText('span', integration.description, 'record-description')]] : []),
+      ...(routeLinks.length ? [['Маршруты уведомлений', linkList(routeLinks)]] : []),
+      ['Проверка подключения', diagnostics.results],
+    ], graph);
     card.append(
-      recordHeading('integrations', integration, check, httpCheck, removeSystem),
-      recordBody([
-        ['Назначение', integrationText('span', integration.description, 'record-description')],
-        ['Маршруты уведомлений', linkList(routeLinks, 'Нет маршрутов')],
-        ['Слаг', integration.slug || 'Не задан'],
-        ['Тип запросов', protocolLabels[integration.protocol] || 'Прежнее подключение'],
-        ['Адрес API', copyable(integration.outbound_url)],
-        ['Авторизация запросов бота', outboundAuthLabels[integration.outbound_auth_type]],
-      ], relationshipGraph({ name: integration.name, type: 'system' }, {
-        left: clients,
-        right: connections,
-        above: integration.protocol === 'a2a'
-          ? integration.a2a_agents.map(target => ({
-            name: target.name, type: 'a2a', section: 'integrations', id: `${integration.id}-target-${target.id}`,
-          })) : [],
-      })),
-      checkResult, httpResult,
-      credentials, deliveryLog(`${integrationsUrl}/${integration.id}/logs`),
+      recordHeading('integrations', integration, diagnostics.button, removeSystem),
+      body, credentials, deliveryLog(`${integrationsUrl}/${integration.id}/logs`),
     );
     // Agents exist only on A2A systems: they inherit that system's connection.
     if (integration.protocol === 'a2a') {
@@ -1495,44 +1639,41 @@
   function renderExternalA2ATargets(integration) {
     const list = integrationText('div', '', 'data-list');
     const targets = integration.a2a_agents;
-    const search = filterBox('Найти исполнителя по имени или идентификатору', term => {
-      for (const row of list.querySelectorAll('.data-row')) row.hidden = !row.dataset.search.includes(term);
-    });
-    search.hidden = !targets.length;
-    if (!targets.length) {
-      list.append(integrationText('p', 'Исполнители используют адрес и авторизацию внешней системы.', 'muted'));
-    }
+    if (!targets.length) list.append(integrationText('p', 'Нет исполнителей.', 'muted'));
     for (const target of targets) {
       const row = integrationText('div', '', 'data-row');
       const main = integrationText('div', '', 'data-main');
       const users = agents.filter(agent => agent.a2a_target_ids?.includes(target.id));
-      row.dataset.search = `${target.name} ${target.slug}`.toLocaleLowerCase();
       row.id = `record-integrations-${integration.id}-target-${target.id}`;
       row.tabIndex = -1;
       const description = integrationText('details', '');
-      description.append(integrationText('summary', 'Описание'), integrationText('p', target.description, 'delivery-text'));
+      description.append(integrationText('summary', 'Подробнее'));
+      if (target.description) description.append(integrationText('p', target.description, 'delivery-text'));
+      if (users.length) description.append(
+        linkList(users.map(agent => recordLink('ai', 'agent-' + agent.id, agent.name))),
+      );
       main.append(
         integrationText('strong', target.name),
-        description,
-        integrationText('small', `Идентификатор: ${target.slug || '—'}`),
-        integrationText('small', target.endpoint ? 'Адрес задан у исполнителя' : `Адрес и авторизация системы · ${outboundAuthLabels[integration.outbound_auth_type]}`),
-        copyable(target.endpoint || integration.outbound_url),
-        linkList(users.map(agent => recordLink('ai', 'agent-' + agent.id, agent.name)), 'Доступ пока не выдан'),
+        integrationText('small', target.slug || 'Слаг не задан'),
       );
+      if (description.childElementCount > 1) main.append(description);
       const edit = integrationButton('Изменить');
       edit.setAttribute('aria-haspopup', 'dialog');
       edit.addEventListener('click', () => openA2ATargetDialog(integration, target));
       const remove = integrationButton('Удалить', 'remove-button');
       remove.addEventListener('click', () => deleteRecord(remove, `Удалить исполнителя «${target.name}» из системы «${integration.name}»?${users.length ? '\nДоступ потеряют: ' + users.map(agent => agent.name).join(', ') : ''}`,
         `${integrationsUrl}/${integration.id}/a2a-agents/${target.id}`));
-      row.append(main, edit, remove);
+      const actions = integrationText('div', '', 'card-actions');
+      actions.append(edit, actionMenu(target.name, [remove]));
+      row.classList.add('a2a-target-row');
+      row.append(main, actions);
       list.append(row);
     }
     const add = integrationButton('Добавить исполнителя A2A');
     add.setAttribute('aria-haspopup', 'dialog');
     add.addEventListener('click', () => openA2ATargetDialog(integration));
     list.append(add);
-    const details = recordDetails(`Исполнители A2A · ${targets.length}`, search, list);
+    const details = recordDetails(`Исполнители A2A · ${targets.length}`, list);
     details.id = `system-a2a-${integration.id}`;
     details.open = Boolean(document.getElementById(details.id)?.open);
     return details;
@@ -1543,7 +1684,6 @@
     if (!integrations.length) {
       integrationsList.append(makeEmpty('Нет внешних систем', 'Добавьте систему для уведомлений или запросов бота.'));
     }
-    refreshIntegrationSearch();
   }
 
   async function loadTopology() {
@@ -1670,20 +1810,15 @@
       read: internalSettings,
       fill(form, record) {
         fillTemplates(form.elements.template_id, record?.template_id);
-        renderTemplateSystems(form.elements.template_id);
         const connection = form.elements.botx_id;
         const available = bots.filter(bot => !bot.internal_bot_id || bot.internal_bot_id === record?.id);
         connection.replaceChildren(new Option('Без подключения', 'unlinked'));
         for (const bot of available) connection.add(new Option(bot.name, bot.bot_id));
         connection.value = record?.botx_id || 'unlinked';
-        const help = document.getElementById('internal-botx-hint');
-        help.replaceChildren(available.length ? 'Подключение можно выбрать позже.' : 'Свободных подключений нет. ');
-        if (!available.length) help.append(recordLink('botx', '', 'Подключения BotX'));
-        const system = form.elements.external_system_id;
-        system.replaceChildren(new Option('Без внешней системы', ''));
-        for (const item of integrations) system.add(new Option(item.name, item.id));
-        system.value = record?.external_system_id || '';
         fillAgentSelect(form.elements.agent_id, record?.agent_id);
+        toggleBotAgentOptions(form.elements.agent_id);
+        form.elements.a2a_confirmation_enabled.checked = Boolean(record?.a2a_confirmation_enabled);
+        form.elements.a2a_input_enabled.checked = Boolean(record?.a2a_input_enabled);
         form.elements.groups_enabled.checked = record?.groups_enabled ?? true;
       },
     },
@@ -1703,17 +1838,9 @@
         legacy.hidden = legacy.disabled = !record || Boolean(record.protocol);
         protocol.value = record ? record.protocol || '' : 'rest';
         integrationRecord = record;
-        form.elements.outbound_auth_type.value = record?.outbound_auth_type || 'none';
-        form.elements.a2a_source.value = record?.a2a_source || '';
-        form.elements.a2a_confirmation_enabled.checked = Boolean(record?.a2a_confirmation_enabled);
-        form.elements.a2a_input_enabled.checked = Boolean(record?.a2a_input_enabled);
-        document.getElementById('integration-a2a-source-field').open = record?.protocol === 'a2a';
         form.elements.verify_tls.checked = record?.verify_tls ?? true;
-        form.dataset.savedAuthType = record?.outbound_token_set ? record.outbound_auth_type : '';
         updateIntegrationConnectionFields(form);
-        integrationRoutes.replaceChildren();
-        for (const route of record?.routes || []) addRouteFields(route);
-        updateAddRouteButton();
+        renderNotificationRoutes(record);
       },
     },
     ai: {
@@ -1816,26 +1943,29 @@
     const primary = extraActions.filter(button => !button.classList.contains('remove-button')).slice(0, 1);
     const secondary = extraActions.filter(button => !primary.includes(button));
     actions.append(edit, ...primary);
-    if (secondary.length) {
-      const menu = integrationText('details', '', 'card-menu');
-      const summary = integrationText('summary', 'Ещё', 'button button-quiet');
-      summary.setAttribute('aria-label', `Другие действия · ${record.name}`);
-      const items = integrationText('div', '', 'card-menu-items');
-      items.append(...secondary);
-      menu.append(summary, items);
-      actions.append(menu);
-    }
+    if (secondary.length) actions.append(actionMenu(record.name, secondary));
     heading.append(integrationText('h3', record.name), actions);
     return heading;
   }
 
+  function actionMenu(name, buttons) {
+    const menu = integrationText('details', '', 'card-menu');
+    const summary = integrationText('summary', 'Ещё', 'button button-quiet');
+    summary.setAttribute('aria-label', `Другие действия · ${name}`);
+    const items = integrationText('div', '', 'card-menu-items');
+    items.append(...buttons);
+    menu.append(summary, items);
+    return menu;
+  }
+
   function refreshFieldHints(form) {
     for (const field of form.querySelectorAll('.form-field > input, .form-field > select, .form-field > textarea')) {
-      const label = field.previousElementSibling;
-      if (!label?.matches('label')) continue;
+      const caption = field.previousElementSibling;
+      const label = caption?.matches('label') ? caption : caption?.querySelector('label');
+      if (!label) continue;
       let required = label.querySelector('.required-note');
       if (!required) {
-        required = integrationText('span', 'обязательно', 'required-note');
+        required = integrationText('span', '*', 'required-note');
         required.setAttribute('aria-hidden', 'true');
         label.append(required);
       }
@@ -1977,10 +2107,12 @@
     }
     for (const agent of agents) {
       const internal = internalBots.find(bot => bot.id === agent.internal_bot_id);
-      const system = integrations.find(item => item.id === (agent.external_system_id ?? internal?.external_system_id));
-      const targets = integrations.flatMap(item => item.a2a_agents
-        .filter(target => agent.a2a_target_ids?.includes(target.id))
-        .map(target => recordLink('integrations', `${item.id}-target-${target.id}`, target.name)));
+      const system = integrations.find(item => item.id === (internal?.external_system_id));
+      const activeSystems = new Set(internal?.accesses.filter(access => access.enabled).map(access => access.system_id));
+      const targets = integrations.filter(item => item.protocol === 'a2a' && activeSystems.has(item.id))
+        .flatMap(item => item.a2a_agents
+          .filter(target => agent.a2a_target_ids?.includes(target.id))
+          .map(target => ({ name: target.name, type: 'a2a', section: 'integrations', id: `${item.id}-target-${target.id}` })));
       const legacy = agent.a2a_target_ids === null && system;
       const card = document.createElement('article');
       card.className = 'template-card record-card';
@@ -1988,7 +2120,7 @@
       remove.addEventListener('click', () => deleteRecord(remove,
         `Удалить агента «${agent.name}»? Промпт, диалоги, задачи и журнал агента будут удалены.`,
         `${agentsUrl}/${agent.id}`));
-      setRecordIdentity(card, 'ai', 'agent-' + agent.id, internal && agent.llm_configured ? 'Готов' : 'Требует настройки', agent.name, internal?.name, agent.llm_name, agent.llm_model);
+      setRecordIdentity(card, 'ai', 'agent-' + agent.id);
       const chat = integrationButton('Тестовый чат');
       chat.disabled = !internal;
       chat.addEventListener('click', () => openBotTestChat(internal, templates.find(template => template.id === internal.template_id)));
@@ -1998,21 +2130,22 @@
         recordHeading('ai', agent, chat, remove),
         recordBody([
           ['Готовность', internal && agent.llm_configured ? 'Бот и модель настроены' : 'Для запуска привяжите бота и выберите модель'],
-          ['Бот', internal ? recordLink('bots', internal.id, internal.name) : 'Не привязан'],
+          ...(!internal ? [['Бот', 'Не привязан']] : []),
           ['LLM', agent.llm_id ? recordLink('ai', 'llm-' + agent.llm_id, agent.llm_name) : llm],
           ['Модель', agent.llm_model || 'Не выбрана'],
-          ['Исполнители A2A', legacy ? recordLink('integrations', system.id, `${system.name} (прежнее подключение)`)
-            : linkList(targets, 'Не выбраны')],
+          ...(legacy ? [['Система A2A по умолчанию', recordLink('integrations', system.id, system.name)]]
+            : targets.length ? [] : [['Исполнители A2A', 'Нет доступных исполнителей']]),
           ['Ревизия промпта', String(agent.prompt_revision)],
           ['Изменён', `${formatDate(agent.updated_at)} · ${agent.updated_by || '—'}`],
-        ], internal ? relationshipGraph({ name: internal.name, section: 'bots', id: internal.id, type: 'bot' }, {
-          above: [{ name: agent.name, type: 'agent' }],
+        ], internal ? relationshipGraph({ name: agent.name, type: 'agent' }, {
+          left: [{ name: internal.name, section: 'bots', id: internal.id, type: 'bot', edge: 'brain' }],
+          above: targets,
+          showLinkList: false,
         }) : null),
         agentJournal(agent),
       );
       agentsList.append(card);
     }
-    refreshAgentSearch();
   }
 
   function renderLLMs() {
@@ -2024,19 +2157,17 @@
     for (const llm of llms) {
       const card = document.createElement('article');
       card.className = 'template-card record-card';
-      setRecordIdentity(card, 'ai', 'llm-' + llm.id, llm.connector_name || llm.connector, llm.name, llm.model, llm.base_url);
+      setRecordIdentity(card, 'ai', 'llm-' + llm.id);
       const { button: check, notice: checkResult } = connectionCheck(
         llm.name, `${llmsUrl}/${llm.id}/check`, {
           label: 'Проверить модель',
           pending: 'Отправляем тестовый запрос модели…',
           fingerprint: llm.updated_at,
-          success: result => {
-            if (result.status === 'unavailable') throw new Error(result.error || 'Модель недоступна');
-            const latency = `${result.latency_ms} мс`;
-            return result.status === 'degraded'
-              ? `Лимит запросов · ${result.warning} · ${latency}`
-              : `Модель отвечает: ${result.model} · ${latency}`;
-          },
+          storageKey: `${systemCheckStoragePrefix}llm:${llm.id}`,
+          success: result => ({
+            message: result.error || result.warning || 'Модель отвечает.',
+            details: [result.model, result.latency_ms == null ? '' : `${result.latency_ms} мс`],
+          }),
         },
       );
       const remove = integrationButton('Удалить', 'remove-button');
@@ -2052,12 +2183,11 @@
           ['Модель', llm.model],
           ['Ключ API', key],
           ['Используют', linkList(llm.agents.map(agent => recordLink('ai', 'agent-' + agent.id, agent.name)), 'Связанных агентов нет')],
+          ['Проверка подключения', connectionResults(checkResult)],
         ]),
-        checkResult,
       );
       llmsList.append(card);
     }
-    refreshLlmSearch();
   }
 
   function agentJournal(agent, inline = true) {
@@ -2292,12 +2422,6 @@
   });
 
   function fillAgentSelects(record) {
-    const select = agentForm.elements.internal_bot_id;
-    const candidates = internalBots.filter(bot =>
-      !agents.some(agent => agent.internal_bot_id === bot.id && agent.id !== record?.id));
-    select.replaceChildren(new Option('Без бота — привязать позже', ''));
-    for (const bot of candidates) select.add(new Option(bot.name, bot.id));
-    select.value = record?.internal_bot_id || '';
     const llm = agentForm.elements.llm_id;
     llm.replaceChildren(new Option('Подключение не выбрано', ''));
     for (const item of llms) llm.add(new Option(`${item.name} · ${item.model}`, item.id));
@@ -2313,11 +2437,10 @@
         group.hidden = choices.every(choice => choice.hidden);
       }
     });
-    const legacy = agentForm.elements.legacy_a2a;
-    const oldSystemId = record?.external_system_id ?? internalBots.find(bot => bot.id === record?.internal_bot_id)?.external_system_id;
-    const showLegacy = Boolean(record && record.a2a_target_ids === null && oldSystemId);
-    document.getElementById('agent-legacy-a2a').hidden = !showLegacy;
-    legacy.checked = showLegacy;
+    const legacy = agentForm.elements.default_a2a;
+    const useDefault = record?.a2a_target_ids === null;
+    document.getElementById('agent-default-a2a').hidden = false;
+    legacy.checked = useDefault;
     for (const system of integrations) {
       if (!system.a2a_agents.length) continue;
       const group = document.createElement('fieldset');
@@ -2349,10 +2472,10 @@
   }
 
   function setAgentTargetState() {
-    const legacy = agentForm.elements.legacy_a2a.checked;
+    const legacy = agentForm.elements.default_a2a.checked;
     agentForm.querySelectorAll('.a2a-target-group').forEach(group => { group.disabled = legacy; });
   }
-  agentForm.elements.legacy_a2a.addEventListener('change', setAgentTargetState);
+  agentForm.elements.default_a2a.addEventListener('change', setAgentTargetState);
 
   function showAgentFormError(message) {
     agentFormError.textContent = message;
@@ -2477,11 +2600,11 @@
     const record = agentRecord;
     const data = {
       name: form.elements.name.value.trim(),
-      internal_bot_id: form.elements.internal_bot_id.value || null,
       llm_id: form.elements.llm_id.value || null,
-      external_system_id: record?.external_system_id ?? null,
     };
-    if (!form.elements.legacy_a2a.checked) {
+    if (form.elements.default_a2a.checked) {
+      data.a2a_target_ids = null;
+    } else {
       data.a2a_target_ids = new FormData(form).getAll('a2a_target_ids').map(Number);
     }
     // The prompt is sent with the revision it was loaded from, or omitted when untouched.
@@ -2629,40 +2752,18 @@
   function updateIntegrationConnectionFields(form) {
     const protocol = form.elements.protocol.value;
     const isA2A = protocol === 'a2a';
-    const auth = form.elements.outbound_auth_type;
     form.elements.slug.disabled = !protocol;
     form.elements.slug.required = Boolean(protocol);
     form.elements.outbound_url.required = isA2A;
     form.elements.outbound_url.placeholder = isA2A
       ? 'https://api.example.org/api/v1/a2a/tasks' : 'https://api.example.org/v1';
-    document.getElementById('integration-url-label').textContent = isA2A
-      ? 'Адрес приёма поручений A2A' : (protocol === 'rest' ? 'Базовый адрес API' : 'Адрес API');
-    const needsToken = auth.value !== 'none';
-    const canKeepToken = auth.value === form.dataset.savedAuthType;
-    document.getElementById('integration-url-help').textContent = isA2A
-      ? 'Укажите полный URL приёма поручений.'
-      : 'Адрес можно оставить пустым для системы, которая только отправляет уведомления.';
-    const basic = auth.value === 'basic';
-    const basicChanged = Boolean(form.elements.basic_login.value || form.elements.basic_password.value);
-    for (const field of [form.elements.basic_login, form.elements.basic_password]) {
-      field.disabled = !basic;
-      field.required = basic && (!canKeepToken || basicChanged);
-    }
-    document.getElementById('integration-basic').hidden = !basic;
-    document.getElementById('integration-basic-help').textContent = canKeepToken
-      ? 'Оставьте оба поля пустыми, чтобы сохранить учётные данные.' : 'Укажите логин и пароль для HTTP Basic.';
-    const showToken = needsToken && !basic;
-    form.elements.outbound_token.required = showToken && !canKeepToken;
-    form.elements.outbound_token.disabled = !showToken;
-    document.getElementById('integration-outbound-token-field').hidden = !showToken;
-    document.getElementById('integration-outbound-token-help').hidden = !showToken || !canKeepToken;
-    form.elements.a2a_source.disabled = !isA2A;
-    form.elements.a2a_confirmation_enabled.disabled = !isA2A;
-    form.elements.a2a_input_enabled.disabled = !isA2A;
-    const advanced = document.getElementById('integration-a2a-source-field');
-    advanced.hidden = !isA2A;
-    if (isA2A && (form.elements.a2a_source.value || form.elements.a2a_confirmation_enabled.checked
-        || form.elements.a2a_input_enabled.checked)) advanced.open = true;
+    const urlLabel = isA2A ? 'Адрес приёма поручений A2A'
+      : protocol === 'rest' ? 'Базовый адрес API' : 'Адрес API';
+    document.getElementById('integration-url-label').firstChild.nodeValue = urlLabel;
+    document.getElementById('integration-url-tip-trigger').setAttribute('aria-label', `Подсказка: ${urlLabel}`);
+    document.getElementById('integration-outbound-url-tip').textContent = isA2A
+      ? 'Полный адрес приёма поручений. Например, https://api.example.org/api/v1/a2a/tasks.'
+      : 'Базовый адрес для запросов бота, например https://api.example.org/v1. Если система только отправляет уведомления, адрес можно оставить пустым.';
     const impact = document.getElementById('integration-protocol-impact');
     const effects = integrationChangeImpact(integrationRecord, protocol);
     impact.hidden = !effects;
@@ -2671,22 +2772,17 @@
   }
 
   const internalForm = document.getElementById('internal-bot-form');
-  internalForm.elements.template_id.addEventListener('change', event => renderTemplateSystems(event.target));
+  function toggleBotAgentOptions(select) {
+    const options = document.getElementById('bot-a2a-options');
+    options.hidden = options.disabled = !select.value;
+  }
+  internalForm.elements.agent_id.addEventListener('change', event => toggleBotAgentOptions(event.target));
   const integrationForm = document.getElementById('integration-form');
   let integrationRecord;
-  for (const field of ['basic_login', 'basic_password']) {
-    integrationForm.elements[field].addEventListener('input', () => updateIntegrationConnectionFields(integrationForm));
-  }
   integrationForm.elements.slug.addEventListener('input', event => {
     event.target.value = cleanSlugInput(event.target.value);
   });
-  integrationForm.elements.protocol.addEventListener('change', () => {
-    if (integrationForm.elements.protocol.value === 'a2a') {
-      document.getElementById('integration-a2a-source-field').open = true;
-    }
-    updateIntegrationConnectionFields(integrationForm);
-  });
-  integrationForm.elements.outbound_auth_type.addEventListener('change', () => updateIntegrationConnectionFields(integrationForm));
+  integrationForm.elements.protocol.addEventListener('change', () => updateIntegrationConnectionFields(integrationForm));
   for (const section of ['botx', 'bots', 'integrations']) recordEditors[section] = bindRecordDialog(section);
   recordEditors.ai = openAgentDialog;
   recordEditors.llm = openLLMDialog;
@@ -2715,57 +2811,23 @@
     button.addEventListener('click', () => { location.hash = button.dataset.section; });
   });
   const integrationRoutes = document.getElementById('integration-routes');
-  const addRouteButton = document.getElementById('add-integration-route');
-
-  function updateAddRouteButton() {
-    const selects = [...integrationRoutes.querySelectorAll('select')];
-    const selected = new Set(selects.map(item => item.value).filter(Boolean));
-    for (const select of selects) {
-      for (const option of select.options) {
-        option.disabled = Boolean(option.value && option.value !== select.value && selected.has(option.value));
-      }
+  function renderNotificationRoutes(record) {
+    const selected = new Set(record?.routes.map(route => route.bot_id));
+    integrationRoutes.replaceChildren();
+    for (const bot of bots) {
+      const label = integrationText('label', '', 'check-label');
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.name = 'route_botx_id';
+      input.value = bot.bot_id;
+      input.checked = selected.has(bot.bot_id);
+      label.append(input, integrationText('span', bot.name));
+      integrationRoutes.append(label);
     }
-    addRouteButton.disabled = selects.length >= Math.min(bots.length, 100);
-    addRouteButton.textContent = bots.length ? 'Добавить маршрут BotX' : 'Сначала подключите BotX';
+    if (!bots.length) {
+      integrationRoutes.append(integrationText('p', 'Сначала подключите BotX.', 'field-help'));
+    }
   }
-
-  function addRouteFields(route = null) {
-    const row = document.createElement('div');
-    row.className = 'route-fields';
-    const label = document.createElement('label');
-    label.className = 'field-label';
-    label.append('Подключение BotX');
-    const select = document.createElement('select');
-    select.required = true;
-    label.append(select);
-    const remove = document.createElement('button');
-    remove.className = 'remove-button';
-    remove.type = 'button';
-    remove.textContent = 'Убрать маршрут';
-    const chatsLabel = integrationText('label', 'Разрешённые чаты (UUID через пробел или запятую)', 'field-label route-chats');
-    const chats = document.createElement('textarea');
-    chats.rows = 2;
-    chats.maxLength = 4200;
-    chats.value = (route?.chat_ids || []).join('\n');
-    chatsLabel.append(chats, integrationText('span', 'Пустой список разрешает уведомления во все доступные чаты.', 'field-help'));
-    row.append(label, remove, chatsLabel);
-    select.addEventListener('change', updateAddRouteButton);
-    chats.addEventListener('input', () => chats.setCustomValidity(''));
-    select.add(new Option(bots.length ? 'Выберите BotX' : 'Сначала подключите BotX', ''));
-    for (const bot of bots) select.add(new Option(bot.name, bot.bot_id));
-    select.value = route?.bot_id || '';
-    remove.addEventListener('click', () => {
-      const next = row.nextElementSibling || row.previousElementSibling;
-      row.remove();
-      updateAddRouteButton();
-      (next?.querySelector('select') || addRouteButton).focus();
-    });
-    integrationRoutes.append(row);
-    updateAddRouteButton();
-    return select;
-  }
-
-  addRouteButton.addEventListener('click', () => addRouteFields().focus());
 
   function integrationChangeImpact(record, protocol) {
     if (record?.protocol !== 'a2a' || protocol === 'a2a' || !record.a2a_agents.length) return '';
@@ -2775,32 +2837,17 @@
   }
 
   async function readIntegrationSettings(form, record) {
-    const routes = [];
-    const botIds = new Set();
-    for (const row of integrationRoutes.children) {
-      const botId = row.querySelector('select').value;
-      if (botIds.has(botId)) throw new Error('Каждый BotX можно выбрать только один раз.');
-      botIds.add(botId);
-      const input = row.querySelector('textarea');
-      const ids = [...new Set(input.value.trim().split(/[\s,]+/).filter(Boolean))];
-      if (ids.length > 100 || ids.some(id => !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id))) {
-        input.setCustomValidity('Укажите до 100 UUID чатов в формате xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.');
-        input.reportValidity();
-        throw Object.assign(new Error('Неверный UUID чата'), { handled: true });
-      }
-      const current = record?.routes.find(route => route.bot_id === botId)?.chat_ids || [];
-      routes.push({ bot_id: botId, ...(ids.join(' ') === current.join(' ') ? {} : { chat_ids: ids }) });
-    }
     const fields = new FormData(form);
-    const basic = fields.get('outbound_auth_type') === 'basic';
-    const login = fields.get('basic_login');
-    if (basic && login?.includes(':')) throw new Error('Логин HTTP Basic не может содержать двоеточие.');
-    const token = basic && login ? `${login}:${fields.get('basic_password')}` : fields.get('outbound_token');
+    const botIds = new Set(fields.getAll('route_botx_id'));
+    if (botIds.size > 100) throw new Error('Выберите не больше 100 подключений BotX.');
+    const routes = [...botIds].map(bot_id => ({ bot_id }));
+    const previousRoutes = record?.routes || [];
+    const removed = previousRoutes.filter(route => !botIds.has(route.bot_id));
+    const routesChanged = removed.length > 0 || routes.length !== previousRoutes.length;
     const protocol = fields.get('protocol') || null;
     const effects = integrationChangeImpact(record, protocol);
     const previousSlug = record?.slug;
     const slugChanged = previousSlug && previousSlug !== fields.get('slug');
-    const removed = record?.routes.filter(route => !botIds.has(route.bot_id)) || [];
     const warnings = [
       effects,
       slugChanged ? `Команды, которые используют «${previousSlug}», потеряют связь с системой.` : '',
@@ -2815,14 +2862,9 @@
       slug: fields.get('slug') || null,
       protocol,
       outbound_url: (fields.get('outbound_url') || '').trim() || null,
-      outbound_auth_type: fields.get('outbound_auth_type'),
       verify_tls: form.elements.verify_tls.checked,
-      a2a_source: fields.get('a2a_source')?.trim() || null,
-      a2a_confirmation_enabled: protocol === 'a2a' && form.elements.a2a_confirmation_enabled.checked,
-      a2a_input_enabled: protocol === 'a2a' && form.elements.a2a_input_enabled.checked,
-      ...(token ? { outbound_token: token } : {}),
       ...(effects ? { delete_a2a_agents: true } : {}),
-      routes,
+      ...(routesChanged ? { routes } : {}),
     };
   }
 
@@ -2832,9 +2874,7 @@
   const confirmTokenButton = document.getElementById('confirm-issue-token');
   const copyTokenButton = document.getElementById('copy-issued-token');
   const tokenMessage = document.getElementById('token-dialog-message');
-  const tokenPurpose = document.getElementById('token-purpose');
   const tokenBot = document.getElementById('token-bot');
-  const tokenBotField = document.getElementById('token-bot-field');
   const tokenSaved = document.getElementById('token-saved');
   let tokenTarget;
 
@@ -2845,22 +2885,17 @@
   }
 
   function updateTokenScope() {
-    // Keys for portal callbacks are scoped to the external system, not to a BotX route.
-    const external = tokenPurpose.value !== 'notification';
-    tokenBotField.hidden = external;
-    tokenBot.disabled = external;
     const scopeHelp = document.getElementById('token-scope-help');
     scopeHelp.textContent = !tokenTarget.routes.length ? 'Настройте хотя бы один маршрут для доставки уведомлений.'
       : tokenBot.value === '*' ? 'Ключ сможет использовать все маршруты этой системы.' : 'Ключ будет работать только с выбранным подключением BotX.';
-    confirmTokenButton.disabled = !external && (!tokenBot.value || !tokenTarget.routes.length);
+    confirmTokenButton.disabled = !tokenBot.value || !tokenTarget.routes.length;
   }
 
   function openTokenDialog(system) {
     tokenTarget = system;
     document.getElementById('token-dialog-heading').textContent = 'Выпустить API-ключ';
     document.getElementById('token-system-name').textContent = system.name;
-    tokenPurpose.value = 'notification';
-    tokenPurpose.disabled = false;
+    tokenBot.disabled = false;
     tokenBot.replaceChildren(new Option('Выберите маршрут', ''));
     for (const route of system.routes) {
       const suffix = route.chat_ids?.length ? ` · разрешено чатов: ${route.chat_ids.length}` : '';
@@ -2879,7 +2914,6 @@
     showTokenMessage('');
     tokenDialog.showModal();
   }
-  tokenPurpose.addEventListener('change', updateTokenScope);
   tokenBot.addEventListener('change', updateTokenScope);
   tokenSaved.addEventListener('change', () => { closeTokenButton.disabled = !tokenSaved.checked; });
 
@@ -2896,16 +2930,13 @@
   });
   confirmTokenButton.addEventListener('click', async () => {
     const system = tokenTarget;
-    const purpose = tokenPurpose.value;
     const route = tokenBot.value;
-    if (confirmTokenButton.disabled || (purpose === 'notification' && !route)) return;
+    if (confirmTokenButton.disabled || !route) return;
     confirmTokenButton.disabled = closeTokenButton.disabled = true;
-    tokenPurpose.disabled = tokenBot.disabled = true;
+    tokenBot.disabled = true;
     showTokenMessage('');
     try {
-      const scope = purpose === 'notification'
-        ? { purpose, bot_id: route === '*' ? null : route }
-        : { purpose };
+      const scope = { bot_id: route === '*' ? null : route };
       const result = await api(`${integrationsUrl}/${system.id}/tokens`, {
         method: 'POST',
         body: JSON.stringify(scope),
@@ -2914,7 +2945,6 @@
         issuedToken.value = result.token;
         tokenResult.hidden = copyTokenButton.hidden = false;
         // The scope is now fixed for the issued key, so the controls must not suggest otherwise.
-        tokenPurpose.disabled = true;
         tokenBot.disabled = true;
         confirmTokenButton.hidden = true;
         document.getElementById('token-dialog-heading').textContent = 'Ключ выпущен';
@@ -2927,7 +2957,7 @@
       return;
     } finally {
       if (tokenResult.hidden) {
-        tokenPurpose.disabled = closeTokenButton.disabled = false;
+        tokenBot.disabled = closeTokenButton.disabled = false;
         updateTokenScope();
       }
     }
@@ -2995,7 +3025,7 @@
   let grantBotId;
   function openGrantDialog(handler, connection) {
     grantBotId = handler.id;
-    document.getElementById('grant-dialog-heading').textContent = `Разрешить личный чат · ${handler.name}`;
+    document.getElementById('grant-dialog-heading').textContent = `Выдать доступ · ${handler.name}`;
     const type = document.getElementById('grant-identity-type');
     for (const option of type.options) option.disabled = option.value !== 'huid' && !connection?.notification_ready;
     type.value = connection?.notification_ready ? 'email' : 'huid';
@@ -3015,7 +3045,7 @@
     if (grant.identity_type === 'ad') grant.ad_domain = (fields.get('ad_domain') || '').trim();
     if (grant.identity_type !== 'huid') {
       const match = await api('/api/v1/admin/grants/resolve', { method: 'POST', body: JSON.stringify(grant) });
-      if (!(await confirmAction('Разрешить личный чат', `Пользователь: ${match.display_name || grant.identity}\nHUID: ${match.user_huid}`, 'Выдать доступ'))) {
+      if (!(await confirmAction('Выдать доступ к боту', `Пользователь: ${match.display_name || grant.identity}\nHUID: ${match.user_huid}`, 'Выдать доступ'))) {
         throw Object.assign(new Error('Доступ не выдан'), { handled: true });
       }
       if (!grantDialog.open || grantBotId !== botId) throw Object.assign(new Error('Диалог закрыт'), { handled: true });
@@ -3024,7 +3054,7 @@
     await api('/api/v1/admin/grants', { method: 'POST', body: JSON.stringify(grant) });
     const view = grantViews.get(botId);
     if (view) view.details.open = true;
-    return { message: 'Доступ выдан.' };
+    return { message: 'Доступ выдан.', focusId: `grant-bot-${botId}` };
   }, loadGrants);
   document.getElementById('grant-identity-type').addEventListener('change', updateIdentityFields);
   document.getElementById('refresh-button').addEventListener('click', loadAll);

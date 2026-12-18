@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -134,7 +135,9 @@ def test_postgres_downgrade_preserves_agent_state(monkeypatch, preserve, expecte
                                 model="m" * 255,
                             ))
                     return
-                assert await session.scalar(text("SELECT version_num FROM alembic_version")) == "0026_agent_model_contracts"
+                assert await session.scalar(text("SELECT version_num FROM alembic_version")) == (
+                    ScriptDirectory.from_config(config).get_current_head()
+                )
                 task = await session.scalar(select(AgentTask).where(AgentTask.task_id == task_id))
                 assert task.allow_input == with_input and task.context_version == 2
                 if with_pause:

@@ -91,7 +91,6 @@ async def admit_assignment(request: HandlerRequest) -> str | None:
                 internal_bot_id=UUID(request.internal_bot_id), bot_id=account_id,
                 external_system_id=client.system.id, portal_url=str(client.base_url),
                 chat_id=chat_id, sender_id=request.user_id, source_message_id=source_id,
-                delivery_mode=settings.kopatych_delivery_mode,
             )
             session.add(local)
     if local.run_id is not None:

@@ -15,7 +15,9 @@ from sqlalchemy.ext.compiler import compiles
 from gateway import db, main
 from gateway.backend import assignment_admission, assignment_polling, assignments
 from gateway.backend.integrations import ExternalSystem, HandlerRequest
+from gateway.backend.integrations import bot_connection
 from gateway.backend.models import (
+    BotSystemAccess,
     AssignmentEvent,
     Base,
     Bot,
@@ -37,7 +39,6 @@ async def portal_world(monkeypatch, tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'assignments.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(db, "Session", sessions)
-    monkeypatch.setattr(main.settings, "kopatych_delivery_mode", "poll")
     monkeypatch.setattr(main.settings, "worker_poll_seconds", 0.01)
     bot_id, chat_id, sender = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     async with engine.begin() as connection:
@@ -46,8 +47,6 @@ async def portal_world(monkeypatch, tmp_path):
         system = NotificationIntegration(
             name="Portal", description="", slug="portal",
             outbound_url="https://portal.test/api/v1/integrations/assignments",
-            outbound_auth_type="bearer", outbound_token="portal-token",
-            a2a_source="clouds:express",
         )
         session.add_all([
             system,
@@ -55,6 +54,7 @@ async def portal_world(monkeypatch, tmp_path):
         ])
         await session.flush()
         internal = InternalBot(
+            accesses=[BotSystemAccess(system_id=system.id, auth_type="bearer", token="portal-token", source="clouds:express")],
             name="Копатыч", template_id="kopatych", botx_id=bot_id,
             external_system_id=system.id,
         )
@@ -63,10 +63,11 @@ async def portal_world(monkeypatch, tmp_path):
     async with sessions() as session:
         system = await session.get(NotificationIntegration, system_id)
         internal = await session.get(InternalBot, internal_id)
+        connection = await bot_connection(session, system, internal.id)
     yield SimpleNamespace(
         engine=engine, sessions=sessions, bot_id=bot_id, chat_id=chat_id,
         sender=sender, system=system, internal=internal,
-        connection=ExternalSystem.from_record(system),
+        connection=connection,
     )
     await engine.dispose()
 
@@ -864,76 +865,6 @@ def test_assignment_contents_cover_every_event_kind():
         "Поручение отменено."
     )
     assert _callback_text(callback(kind="final", status="completed", result={"text": "Готово"})) == "Готово"
-
-
-async def test_enqueue_assignment_event_validates_bindings_and_sequences(portal_world):
-    from fastapi import HTTPException
-
-    from gateway.backend.assignment_delivery import enqueue_assignment_event
-    from gateway.backend.portal import AssignmentCallback
-
-    payload = {
-        "run_id": str(uuid.uuid4()), "event_id": str(uuid.uuid4()), "sequence": 1,
-        "kind": "progress", "status": "running", "result": {"text": "Working"},
-    }
-    event = AssignmentCallback.model_validate(payload)
-    async with portal_world.sessions.begin() as session:
-        with pytest.raises(HTTPException) as missing:
-            await enqueue_assignment_event(session, portal_world.system.id, event)
-    assert missing.value.detail == {"code": "binding_pending"}
-
-    run = await make_delivery_run(portal_world, delivery_mode="poll")
-    async with portal_world.sessions.begin() as session:
-        event = AssignmentCallback.model_validate({**payload, "run_id": str(run.run_id)})
-        with pytest.raises(HTTPException) as scoped:
-            await enqueue_assignment_event(
-                session, portal_world.system.id, event, bot_scope=uuid.uuid4(),
-            )
-        assert scoped.value.detail == {"code": "run_not_found"}
-        with pytest.raises(HTTPException) as conflict:
-            await enqueue_assignment_event(session, portal_world.system.id, event)
-        assert conflict.value.detail == {"code": "delivery_mode_conflict"}
-
-    run = await make_delivery_run(portal_world)
-    first = AssignmentCallback.model_validate({
-        **payload, "run_id": str(run.run_id),
-    })
-    async with portal_world.sessions.begin() as session:
-        await enqueue_assignment_event(session, portal_world.system.id, first, bot_scope=run.bot_id)
-        await enqueue_assignment_event(session, portal_world.system.id, first)  # idempotent
-    async with portal_world.sessions() as session:
-        run = await session.get(KopatychRun, run.request_id)
-        events = (await session.scalars(select(AssignmentEvent))).all()
-        job = await session.scalar(select(Job))
-    assert run.callback_sequence == 1 and len(events) == 1
-    assert job.payload["kind"] == "assignment_event"
-
-    conflicting = AssignmentCallback.model_validate({
-        **payload, "run_id": str(run.run_id), "result": {"text": "different"},
-    })
-    async with portal_world.sessions.begin() as session:
-        with pytest.raises(HTTPException) as conflict:
-            await enqueue_assignment_event(session, portal_world.system.id, conflicting)
-    assert conflict.value.detail == {"code": "event_conflict"}
-
-    gap = AssignmentCallback.model_validate({
-        **payload, "event_id": str(uuid.uuid4()), "run_id": str(run.run_id), "sequence": 5,
-    })
-    async with portal_world.sessions.begin() as session:
-        with pytest.raises(HTTPException) as gap_failure:
-            await enqueue_assignment_event(session, portal_world.system.id, gap)
-    assert gap_failure.value.detail == {"code": "sequence_gap", "expected_sequence": 2}
-
-    async with portal_world.sessions.begin() as session:
-        (await session.get(KopatychRun, run.request_id)).terminal = True
-    final = AssignmentCallback.model_validate({
-        **payload, "event_id": str(uuid.uuid4()), "run_id": str(run.run_id), "sequence": 2,
-        "kind": "final", "status": "completed", "result": {"text": "Done"},
-    })
-    async with portal_world.sessions.begin() as session:
-        with pytest.raises(HTTPException) as closed:
-            await enqueue_assignment_event(session, portal_world.system.id, final)
-    assert closed.value.detail == {"code": "assignment_closed"}
 
 
 async def test_deliver_assignment_event_handles_missing_and_disabled_bindings(portal_world):

@@ -1,7 +1,7 @@
 import base64
 import binascii
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, Protocol
 
 import httpx
@@ -9,6 +9,7 @@ from pybotx import BubbleMarkup
 
 from . import http_clients
 from .config import settings
+from .models import InternalBot
 from .http_activity import observe_http
 
 if TYPE_CHECKING:
@@ -20,6 +21,12 @@ EXTERNAL_SLUG_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
 A2A_SOURCE_PART = r"[a-z0-9][a-z0-9_-]{0,47}"
 A2A_SOURCE_PATTERN = rf"^{A2A_SOURCE_PART}(:{A2A_SOURCE_PART})?$"
 _AUTHORIZATION_SCHEMES = {"bearer": "Bearer", "token": "Token", "basic": "Basic"}
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}")
+_RESERVED_HEADERS = {
+    "accept", "cache-control", "connection", "content-encoding", "content-length", "content-type", "cookie",
+    "expect", "host", "keep-alive", "proxy-authorization", "proxy-connection", "te", "trailer",
+    "transfer-encoding", "upgrade", "x-assignment-connector",
+}
 # Outbound timeout for a configured REST/A2A route. Kept as a module constant
 # with the historical value; A2A and BotX clients carry their own timeouts.
 _EXTERNAL_REQUEST_TIMEOUT_SECONDS = 10.0
@@ -42,6 +49,14 @@ def encode_basic_credentials(value: str) -> str:
     raise ValueError("Для Basic укажите логин:пароль или готовое значение Base64.")
 
 
+def api_key_header(name: str | None) -> str:
+    if name is None:
+        return "X-API-Key"
+    if not _HEADER_NAME.fullmatch(name) or name.lower() in _RESERVED_HEADERS:
+        raise ValueError("Укажите допустимое имя заголовка для API-ключа, например X-API-Key.")
+    return name
+
+
 @dataclass(frozen=True)
 class ExternalSystem:
     id: int
@@ -55,6 +70,7 @@ class ExternalSystem:
     source: str | None = None
     a2a_confirmation_enabled: bool = False
     a2a_input_enabled: bool = False
+    auth_header_name: str | None = None
 
     @property
     def token(self) -> str | None:
@@ -82,14 +98,12 @@ class ExternalSystem:
             record.id,
             record.name,
             endpoint,
-            record.outbound_auth_type,
-            record.outbound_token,
+            "none",
+            None,
             record.slug,
             record.protocol,
             verify_tls=record.verify_tls,
-            source=record.a2a_source if source is None else source,
-            a2a_confirmation_enabled=record.a2a_confirmation_enabled,
-            a2a_input_enabled=record.a2a_input_enabled,
+            source=source,
         )
 
     @property
@@ -112,7 +126,7 @@ class ExternalSystem:
         if any(not 33 <= ord(char) <= 126 for char in self._token):
             raise ValueError("Учётные данные внешней системы содержат недопустимые символы.")
         if self.auth_type == "api_key":
-            return {"X-API-Key": self._token}
+            return {api_key_header(self.auth_header_name): self._token}
         return {"Authorization": f"{_AUTHORIZATION_SCHEMES[self.auth_type]} {self._token}"}
 
     def assignment_source(self) -> dict[str, str]:
@@ -206,3 +220,23 @@ class HttpHandler:
         response.raise_for_status()
         data = response.json()
         return HandlerResult(text=data.get("text"), status=data.get("status", "completed"), error=data.get("error"))
+
+
+async def bot_connection(session, system, internal_bot_id):
+    """Resolve outbound credentials only for the internal bot that owns the request."""
+    connection = ExternalSystem.from_record(system) if system else None
+    if connection is None:
+        return None
+    bot = await session.get(InternalBot, internal_bot_id) if internal_bot_id else None
+    if bot is None:
+        return None
+    access = next((item for item in bot.accesses if item.system_id == system.id), None)
+    if not access or not access.enabled:
+        return None
+    return replace(
+        connection, auth_type=access.auth_type, _token=access.token,
+        auth_header_name=access.auth_header_name,
+        source=access.source,
+        a2a_confirmation_enabled=bool(bot.a2a_confirmation_enabled),
+        a2a_input_enabled=bool(bot.a2a_input_enabled),
+    )

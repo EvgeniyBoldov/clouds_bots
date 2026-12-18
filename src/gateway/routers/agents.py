@@ -25,10 +25,8 @@ from ..services.agents import (
     agent_info,
     agent_target_ids,
     replace_agent_targets,
-    validate_agent_bot,
     validate_agent_llm,
     validate_agent_prompt,
-    validate_agent_system,
 )
 
 router = APIRouter()
@@ -67,14 +65,10 @@ async def create_agent(req: AgentRequest):
         raise HTTPException(422, "Название агента не может быть пустым.")
     prompt = validate_agent_prompt(req.prompt)
     async with db.Session.begin() as session:
-        await validate_agent_bot(session, req.internal_bot_id)
         await validate_agent_llm(session, req.llm_id)
-        await validate_agent_system(session, req.external_system_id)
         agent = Agent(
             name=name,
-            internal_bot_id=req.internal_bot_id,
             llm_id=req.llm_id,
-            external_system_id=req.external_system_id,
             prompt=prompt,
             prompt_revision=1,
             updated_by=agent_author(req),
@@ -183,9 +177,7 @@ async def update_agent(agent_id: AgentPathId, req: AgentRequest):
         agent = await session.get(Agent, agent_id, with_for_update=True)
         if agent is None:
             raise HTTPException(404, "Агент не найден.")
-        await validate_agent_bot(session, req.internal_bot_id, agent_id)
         await validate_agent_llm(session, req.llm_id)
-        await validate_agent_system(session, req.external_system_id)
         if changes_prompt:
             if req.expected_revision != agent.prompt_revision:
                 raise HTTPException(409, detail={
@@ -203,14 +195,10 @@ async def update_agent(agent_id: AgentPathId, req: AgentRequest):
                 prompt=req.prompt,
                 author=agent.updated_by,
             ))
-        bot_changed = req.internal_bot_id != agent.internal_bot_id
-        agent.name, agent.internal_bot_id = name, req.internal_bot_id
-        agent.llm_id, agent.external_system_id = req.llm_id, req.external_system_id
-        await replace_agent_targets(session, agent, req.a2a_target_ids)
-        if bot_changed:
-            # Dialogs of the previous bot keep their history, but their timers must not fire
-            # into a bot the agent no longer serves.
-            await agents.stale_conversation_timers(session, agent_id, req.internal_bot_id)
+        agent.name = name
+        agent.llm_id = req.llm_id
+        if "a2a_target_ids" in req.model_fields_set:
+            await replace_agent_targets(session, agent, req.a2a_target_ids)
         await session.flush()
         # updated_at is server-generated and expired after the write.
         await session.refresh(agent)

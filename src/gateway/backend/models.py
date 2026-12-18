@@ -16,7 +16,7 @@ from sqlalchemy import (
     true,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
 
 from .secrets import EncryptedText
@@ -48,6 +48,9 @@ class InternalBot(Base):
     external_system_id: Mapped[int | None] = mapped_column(
         ForeignKey("notification_integrations.id", ondelete="SET NULL"),
     )
+    a2a_confirmation_enabled: Mapped[bool | None] = mapped_column(Boolean)
+    a2a_input_enabled: Mapped[bool | None] = mapped_column(Boolean)
+    accesses: Mapped[list["BotSystemAccess"]] = relationship(lazy="selectin", passive_deletes=True, cascade="all, delete-orphan")
     groups_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     group_history_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
 
@@ -125,6 +128,8 @@ class UserGrant(Base):
     identity_type: Mapped[str] = mapped_column(String(16), default="huid", server_default="huid")
     identity_value: Mapped[str | None] = mapped_column(String(320), nullable=True)
     ad_domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    display_name: Mapped[str | None] = mapped_column(String(200))
+    email: Mapped[str | None] = mapped_column(String(320))
     permission: Mapped[str] = mapped_column(String(100), default="use")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     __table_args__ = (UniqueConstraint("internal_bot_id", "user_id", "permission"),)
@@ -138,13 +143,21 @@ class NotificationIntegration(Base):
     slug: Mapped[str | None] = mapped_column(String(64), unique=True, index=True)
     protocol: Mapped[str | None] = mapped_column(String(4))
     outbound_url: Mapped[str | None] = mapped_column(String(2048))
-    outbound_auth_type: Mapped[str] = mapped_column(String(16), default="none", server_default="none")
-    outbound_token: Mapped[str | None] = mapped_column(EncryptedText)
     verify_tls: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
-    a2a_source: Mapped[str | None] = mapped_column(String(97))
-    a2a_confirmation_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
-    a2a_input_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class BotSystemAccess(Base):
+    __tablename__ = "bot_system_accesses"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    internal_bot_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("internal_bots.id", ondelete="CASCADE"))
+    system_id: Mapped[int] = mapped_column(ForeignKey("notification_integrations.id", ondelete="CASCADE"))
+    auth_type: Mapped[str] = mapped_column(String(16))
+    auth_header_name: Mapped[str | None] = mapped_column(String(128))
+    token: Mapped[str | None] = mapped_column(EncryptedText)
+    source: Mapped[str | None] = mapped_column(String(97))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    __table_args__ = (UniqueConstraint("internal_bot_id", "system_id"),)
 
 
 class ExternalA2AAgent(Base):
@@ -157,12 +170,7 @@ class ExternalA2AAgent(Base):
     description: Mapped[str] = mapped_column(Text)
     # Identifies the chosen agent to the external system (task body field "agent").
     slug: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    # Legacy agents kept their own route; new ones inherit the system's connection.
-    endpoint: Mapped[str | None] = mapped_column(String(2048))
-    token: Mapped[str | None] = mapped_column(EncryptedText)
-    a2a_source: Mapped[str | None] = mapped_column(String(97))
     __table_args__ = (
-        UniqueConstraint("integration_id", "endpoint", name="uq_external_a2a_agent_route"),
         Index("uq_external_a2a_agent_slug", "integration_id", "slug", unique=True),
     )
 
@@ -295,9 +303,6 @@ class Agent(Base):
     )
     llm_id: Mapped[int | None] = mapped_column(
         ForeignKey("agent_llms.id", ondelete="SET NULL"), nullable=True,
-    )
-    external_system_id: Mapped[int | None] = mapped_column(
-        ForeignKey("notification_integrations.id", ondelete="SET NULL"),
     )
     a2a_targets_configured: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     prompt: Mapped[str] = mapped_column(Text)

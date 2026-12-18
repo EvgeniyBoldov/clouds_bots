@@ -41,7 +41,6 @@ from gateway.backend import (
     agent_passes,
     agent_worker,
     agents,
-    assignment_delivery,
     assignment_polling,
     botx_client,
     http_clients,
@@ -51,6 +50,7 @@ from gateway.backend.bot import account_provider, incoming_message, make_bot
 from gateway.backend.integrations import ExternalSystem, HandlerRequest
 from gateway.backend.llm_client import LLMErrorCode, LLMOutputError, LLMProviderError
 from gateway.backend.models import (
+    BotSystemAccess,
     Agent,
     AgentA2ATarget,
     AgentAction,
@@ -78,7 +78,7 @@ from gateway.backend.models import (
     UserGrant,
     WorkRequest,
 )
-from gateway.backend.portal import AssignmentCallback, PortalEvent
+from gateway.backend.portal import PortalEvent
 from gateway.bots.base import BaseBot
 from gateway.routers import inbound
 from gateway.runtime import dispatch, jobs
@@ -395,18 +395,17 @@ async def world(monkeypatch, tmp_path):
         system = NotificationIntegration(
             name="Почемучка", description="",
             outbound_url="https://portal.test/api/v1/a2a/tasks",
-            outbound_auth_type="bearer", outbound_token="portal-token",
-            a2a_source="clouds:express",
         )
         session.add_all([system, Bot(id=bot_id, name="Агент", cts_url="https://cts.test", secret_key="cts-secret")])
         await session.flush()
         internal = InternalBot(
+            accesses=[BotSystemAccess(system_id=system.id, auth_type="bearer", token="portal-token", source="clouds:express")],
             name="Агент", template_id="agent", botx_id=bot_id, external_system_id=system.id,
         )
         session.add(internal)
         await session.flush()
         agent = Agent(
-            name="Помощник", internal_bot_id=internal.id, external_system_id=system.id,
+            name="Помощник", internal_bot_id=internal.id,
             prompt="Ты — помощник команды.", prompt_revision=1, updated_by="admin",
         )
         session.add(agent)
@@ -470,15 +469,6 @@ def admin_client():
         transport=httpx.ASGITransport(app=main.app), base_url="http://test",
         headers={"X-Admin-Token": "admin-secret"},
     )
-
-
-async def issue_token(world, system_id, purpose) -> str:
-    async with admin_client() as admin:
-        response = await admin.post(
-            f"/api/v1/admin/notification-integrations/{system_id}/tokens", json={"purpose": purpose},
-        )
-        assert response.status_code == 201, response.text
-        return response.json()["token"]
 
 
 async def delegate(world, text="задача", **kwargs) -> tuple[ScriptedLLM, AgentTask]:
@@ -693,14 +683,13 @@ async def test_agent_answers_two_dialogs_delegates_and_wakes_on_all_three_reason
         assert conversation_b.initiator_huid == world.user_b and conversation_b.reply_to_message_id is not None
     assert not await agents.process_next_event(world.sessions, llm)
 
-    # Wake 2 — the A2A result of the delegated task.
-    token = await issue_token(world, world.system_id, "a2a_results")
-    async with admin_client() as admin:
-        response = await admin.post("/api/v1/a2a/results", json={
-            "event_id": "evt-1", "task_id": task.task_id, "conversation_id": conv_a,
-            "status": "succeeded", "result": {"text": "Вчера было 12 VPN-подключений."},
-        }, headers={"Authorization": f"Bearer {token}", "X-Assignment-Connector": "clouds:express"})
-        assert response.status_code == 204 and response.headers["Cache-Control"] == "no-store"
+    # Wake 2 — the polled A2A result of the delegated task.
+    world.portal.poll_responses.append(httpx.Response(200, json={
+        "event_id": "evt-1", "task_id": task.task_id, "conversation_id": conv_a,
+        "status": "succeeded", "result": {"text": "Вчера было 12 VPN-подключений."},
+    }))
+    await make_actions_due(world)
+    await deliver_all(world, world.botx)
     await process(world, llm, world.botx)
     assert llm.envelope(2)["wake"] == {
         "kind": "result", "task_id": task.task_id, "status": "succeeded",
@@ -823,76 +812,10 @@ async def test_stale_timer_is_skipped_when_the_schedule_changes(world):
         assert len(await fetch(session, AgentPass)) == 2  # no pass for the skipped timer
 
 
-async def test_a2a_result_callback_is_idempotent_and_rejects_conflicts(world):
-    llm = ScriptedLLM({"message": "Спрошу.", "task": {"text": "задача"}}, {"message": "Готово."})
-    await message(world, world.chat_a, "сделай")
-    await process(world, llm, world.botx)
-    async with world.sessions() as session:
-        task = await one(session, AgentTask)
-    token = await issue_token(world, world.system_id, "a2a_results")
-    notification_token = await issue_token(world, world.system_id, "notification")
-    async with world.sessions.begin() as session:
-        other = NotificationIntegration(name="Другая система", description="")
-        session.add(other)
-        await session.flush()
-        other_system_id = other.id
-    foreign_token = await issue_token(world, other_system_id, "a2a_results")
-
-    result = {
-        "event_id": "evt-1", "task_id": task.task_id, "conversation_id": task.conversation_id,
-        "status": "succeeded", "result": {"text": "Готово."},
-    }
+async def test_callback_endpoints_are_removed(world):
     async with admin_client() as admin:
-        async def callback(body, token=token, connector="clouds:express", use_bearer=True):
-            headers = {} if connector is None else {"X-Assignment-Connector": connector}
-            headers["Authorization" if use_bearer else "X-API-Key"] = f"Bearer {token}" if use_bearer else token
-            return await admin.post("/api/v1/a2a/results", json=body, headers=headers)
-
-        # Auth: an a2a_results token of the task's external system; the connector header must match.
-        assert (await admin.post("/api/v1/a2a/results", json=result)).status_code == 401
-        assert (await callback(result, token=notification_token)).status_code == 401
-        assert (await callback(result, token=foreign_token)).status_code == 404
-        assert (await callback(result, connector="clouds:other")).status_code == 401
-        # Structure: unknown fields, a success without text and a failure without error are refused.
-        assert (await callback(result | {"extra": 1})).status_code == 422
-        assert (await callback(result | {"result": {"text": "  "}})).status_code == 422
-        assert (await callback({k: v for k, v in result.items() if k != "result"})).status_code == 422
-        assert (await callback(result | {"status": "failed"})).status_code == 422
-        # Unknown task and a conversation that does not match the task.
-        assert (await callback(result | {"task_id": "task-unknown"})).status_code == 404
-        mismatch = await callback(result | {"conversation_id": "someone:else"})
-        assert mismatch.status_code == 409 and mismatch.json()["detail"]["code"] == "conversation_mismatch"
-        # First delivery, then exact repeats (either header scheme, without the connector header).
-        assert (await callback(result)).status_code == 204
-        assert (await callback(result, use_bearer=False)).status_code == 204
-        assert (await callback(result, connector=None)).status_code == 204
-        # Conflicting outcomes for the same task are refused: one terminal outcome per task.
-        conflict = await callback(result | {"result": {"text": "другой текст"}})
-        assert conflict.status_code == 409 and conflict.json()["detail"]["code"] == "event_conflict"
-        closed = await callback(result | {"event_id": "evt-2"})
-        assert closed.status_code == 409 and closed.json()["detail"]["code"] == "task_closed"
-        journal_url = f"/api/v1/admin/agents/{world.agent_id}/journal"
-        journal = (await admin.get(journal_url)).raise_for_status().json()
-        pending_event = journal["entries"][0]["event"]
-        assert (pending_event["kind"], pending_event["status"], pending_event["result_status"]) == (
-            "result", "pending", "succeeded",
-        )
-    async with world.sessions() as session:
-        stored_result = await one(session, AgentResult)
-        assert stored_result.event_id == "evt-1" and stored_result.integration_id == world.system_id
-        assert stored_result.raw == result | {"error": None}  # the exact body, as received
-        assert stored_result.payload == {"result": {"text": "Готово."}}
-        result_events = await fetch(session, AgentEvent, AgentEvent.kind == "result")
-        assert len(result_events) == 1 and result_events[0].status == "pending"
-        assert result_events[0].source_key == f"result:{task.task_id}:evt-1"
-        stored = await session.get(AgentTask, task.id)
-        assert stored.status == "succeeded" and stored.finished_at is not None
-    await process(world, llm, world.botx)
-    assert len(llm.calls) == 2 and world.botx.sent[-1].body == "Готово."
-    async with admin_client() as admin:
-        journal = (await admin.get(journal_url)).raise_for_status().json()
-        processed_event = journal["entries"][0]["event"]
-        assert (processed_event["status"], processed_event["result_status"]) == ("done", "succeeded")
+        for path in ("/api/v1/a2a/results", "/api/v1/integrations/assignments/events"):
+            assert (await admin.post(path, json={})).status_code == 404
 
 
 async def test_a2a_poll_retries_then_wakes_agent_once(world):
@@ -936,10 +859,17 @@ async def test_a2a_poll_retries_then_wakes_agent_once(world):
         assert (await one(session, AgentTask)).status == "succeeded"
 
 
+async def configure_bot(admin, world, **changes):
+    response = await admin.put(f"/api/v1/admin/internal-bots/{world.internal.id}", json={
+        "name": "Агент", "template_id": "agent", **changes,
+    })
+    return response.raise_for_status().json()
+
+
 async def enable_confirmations(world):
     world.portal.supports_confirmation = True
     async with world.sessions.begin() as session:
-        system = await session.get(NotificationIntegration, world.system_id)
+        system = await session.get(InternalBot, world.internal.id)
         system.a2a_confirmation_enabled = True
 
 
@@ -978,15 +908,11 @@ def waiting_input(task, pause_id):
 async def test_a2a_input_resumes_same_task_then_waits_for_separate_confirmation(world, direct):
     await enable_confirmations(world)
     world.portal.supports_input = True
-    path = "/api/v1/admin/notification-integrations"
     async with admin_client() as client:
-        before = (await client.get(path)).json()[0]
+        before = (await client.get("/api/v1/admin/internal-bots")).json()[0]
         assert before["a2a_input_enabled"] is False
-        response = await client.put(f"{path}/{world.system_id}", json={
-            "name": "Почемучка", "description": "Планер", "a2a_input_enabled": True,
-        })
-        assert response.is_success, response.text
-        assert (await client.get(path)).json()[0]["a2a_input_enabled"] is True
+        updated = await configure_bot(client, world, a2a_input_enabled=True)
+        assert updated["a2a_input_enabled"] is True
     async with world.sessions.begin() as session:
         internal = await session.get(InternalBot, world.internal.id)
         internal.template_id = world.internal.template_id = "example"
@@ -1002,7 +928,7 @@ async def test_a2a_input_resumes_same_task_then_waits_for_separate_confirmation(
             target_id = target.id
             agent = await session.get(Agent, world.agent_id)
             agent.a2a_targets_configured = True
-            agent.external_system_id = internal.external_system_id = None
+            internal.external_system_id = None
             session.add(AgentA2ATarget(agent_id=agent.id, target_id=target_id))
 
     if direct:
@@ -1040,7 +966,7 @@ async def test_a2a_input_resumes_same_task_then_waits_for_separate_confirmation(
                                   options=[undefer(AgentConfirmation.decision_text)])
         assert pause.decision_event_id == event_id and pause.decision_text == "да" and pause.decision_value is None
         system = await session.get(NotificationIntegration, world.system_id)
-        system.outbound_token = "rotated-token"
+        (await session.get(InternalBot, world.internal.id)).accesses[0].token = "rotated-token"
 
     world.portal.response_outcomes = [httpx.ReadTimeout("lost HTTP 202"), httpx.Response(429)]
     for _ in range(3):
@@ -1076,7 +1002,7 @@ async def test_a2a_input_terminal_reason_is_shown_without_resubmission(world, co
     if code == "input_expired":
         world.portal.supports_input = True
         async with world.sessions.begin() as session:
-            system = await session.get(NotificationIntegration, world.system_id)
+            system = await session.get(InternalBot, world.internal.id)
             system.a2a_input_enabled = True
     llm, task = await delegate(world)
     await deliver_all(world, world.botx)
@@ -1276,7 +1202,7 @@ async def test_a2a_confirmation_repeated_poll_restart_and_explicit_reply(world):
         selected = pause.decision_event_id
         assert pause.decision_value == (selected == event_ids[0])
         system = await session.get(NotificationIntegration, world.system_id)
-        system.outbound_token = "rotated-token"
+        (await session.get(InternalBot, world.internal.id)).accesses[0].token = "rotated-token"
     assert await confirmation_reply(world, question.message_id, event_id=selected) == ""
     assert not world.portal.response_requests
     world.portal.response_outcomes = [
@@ -1294,7 +1220,7 @@ async def test_a2a_confirmation_repeated_poll_restart_and_explicit_reply(world):
     assert len(llm.calls) == 1
 
 
-async def test_a2a_confirmation_new_pause_replaces_old_and_terminal_callback_deduplicates(world):
+async def test_a2a_confirmation_new_pause_replaces_old_and_terminal_poll_deduplicates(world):
     await enable_confirmations(world)
     llm, task = await delegate(world)
     await deliver_all(world, world.botx)
@@ -1321,18 +1247,6 @@ async def test_a2a_confirmation_new_pause_replaces_old_and_terminal_callback_ded
     await make_actions_due(world)
     await deliver_all(world, world.botx)
     assert world.portal.response_requests[1] == world.portal.response_requests[2]
-    callback_token = await issue_token(world, world.system_id, "a2a_results")
-    async with admin_client() as client:
-        headers = {"Authorization": f"Bearer {callback_token}", "X-Assignment-Connector": world.portal.connector}
-        nonterminal = {
-            "task_id": task.task_id, "conversation_id": task.conversation_id,
-            "event_id": "not-a-result", "status": "waiting_confirmation",
-        }
-        assert (await client.post("/api/v1/a2a/results", json=nonterminal, headers=headers)).status_code == 422
-        response = await client.post("/api/v1/a2a/results", json=outcome, headers={
-            "Authorization": f"Bearer {callback_token}", "X-Assignment-Connector": world.portal.connector,
-        })
-        assert response.is_success, response.text
     await process(world, llm, world.botx)
     assert "отклонена" in world.botx.sent[-1].body
     assert "закрыто" in await confirmation_reply(world, new_question.message_id)
@@ -1414,9 +1328,9 @@ async def test_a2a_confirmation_does_not_accept_expired_or_replay_uncertain_ques
 
 
 async def test_a2a_confirmation_setting_is_saved_at_submission_and_reused_after_retry(world):
-    base = "/api/v1/admin/notification-integrations"
-    url = f"{base}/{world.system_id}"
-    system = {"name": "Почемучка", "description": "Планер", "slug": "portal", "protocol": "a2a"}
+    base = "/api/v1/admin/internal-bots"
+    url = f"{base}/{world.internal.id}"
+    system = {"name": "Агент", "template_id": "agent"}
     _, task = await delegate(world)
     async with admin_client() as client:
         before = (await client.get(base)).json()[0]
@@ -1438,7 +1352,7 @@ async def test_a2a_confirmation_setting_is_saved_at_submission_and_reused_after_
 async def test_a2a_confirmation_is_omitted_for_noninteractive_launches(world, launch):
     await enable_confirmations(world)
     async with world.sessions.begin() as session:
-        system = await session.get(NotificationIntegration, world.system_id)
+        system = await session.get(InternalBot, world.internal.id)
         system.a2a_input_enabled = True
     world.portal.supports_confirmation = False
     if launch == "timer":
@@ -1726,7 +1640,7 @@ async def test_pass_pins_the_prompt_revision_it_started_with(world):
     await process(world, llm, world.botx)
     async with admin_client() as admin:
         response = await admin.put(f"/api/v1/admin/agents/{world.agent_id}", json={
-            "name": "Помощник", "internal_bot_id": str(world.internal.id),
+            "name": "Помощник",
             "prompt": "Ты — строгий ассистент.", "expected_revision": 1, "author": "Иванов",
         })
         assert response.status_code == 200 and response.json()["prompt_revision"] == 2
@@ -2070,25 +1984,24 @@ async def test_group_reply_answers_in_thread_and_carries_referenced_context(worl
 # --------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("own_endpoint", [False, True])
-async def test_agent_routes_to_one_of_its_configured_external_agents(world, own_endpoint):
+@pytest.mark.parametrize("result", [["результат", 42], {"total": 42}])
+async def test_agent_routes_to_one_of_its_configured_external_agents(world, result):
     world.portal.supports_confirmation = world.portal.supports_input = True
     systems = "/api/v1/admin/notification-integrations"
     system_url = f"{systems}/{world.system_id}"
     catalog = f"{system_url}/a2a-agents"
     agent_url = f"/api/v1/admin/agents/{world.agent_id}"
     async with admin_client() as admin:
-        # The system's own address and token are what every agent inherits.
+        await configure_bot(admin, world, a2a_confirmation_enabled=True, a2a_input_enabled=True)
         assert (await admin.put(system_url, json={
             "name": "Почемучка", "description": "Портал поручений", "slug": "portal", "protocol": "a2a",
-            "a2a_confirmation_enabled": True, "a2a_input_enabled": True,
         })).raise_for_status()
         targets = []
         for slug in ("knowledge", "analytics", "restricted"):
             target = (await admin.post(catalog, json={
                 "name": f"Исполнитель {slug}", "description": f"Компетенция {slug}", "slug": slug,
             })).raise_for_status().json()
-            assert target["endpoint"] is None
+            assert "endpoint" not in target
             targets.append(target)
         # Agents of one system differ by their slug, not by an address.
         assert (await admin.post(catalog, json={
@@ -2097,25 +2010,13 @@ async def test_agent_routes_to_one_of_its_configured_external_agents(world, own_
         listed = (await admin.get(systems)).raise_for_status().json()
         assert listed[0]["a2a_agents"] == sorted(targets, key=lambda item: item["name"])
         agent_body = {
-            "name": "Помощник", "internal_bot_id": str(world.internal.id),
-            "external_system_id": world.system_id,
+            "name": "Помощник",
         }
         allowed = [target["id"] for target in targets[:2]]
         response = await admin.put(agent_url, json=agent_body | {"a2a_target_ids": [2_147_483_647]})
         assert response.status_code == 422
         response = await admin.put(agent_url, json=agent_body | {"a2a_target_ids": allowed})
         assert response.raise_for_status().json()["a2a_target_ids"] == allowed
-
-        # Reproduce integrations saved before the A2A address was validated.
-        legacy_url = "https://portal.test/api/v1/integrations/assignments"
-        async with world.sessions.begin() as session:
-            if own_endpoint:
-                target = await session.get(ExternalA2AAgent, targets[1]["id"])
-                target.endpoint, target.token = legacy_url, "portal-token"
-                target.a2a_source = "clouds:express"
-            else:
-                system = await session.get(NotificationIntegration, world.system_id)
-                system.outbound_url = legacy_url
 
         llm = ScriptedLLM(
             {"task": {"text": "Вычисли 21 × 2", "target": targets[2]["id"]}},
@@ -2136,17 +2037,11 @@ async def test_agent_routes_to_one_of_its_configured_external_agents(world, own_
         selected = {"id": targets[1]["id"], "name": targets[1]["name"], "slug": "analytics"}
         # The chosen agent's slug travels to the external system.
         assert task.a2a_target == selected | {
-            "endpoint": legacy_url,
-        } | ({} if own_endpoint else {"shared_connection": True})
+            "endpoint": "https://portal.test/api/v1/a2a/tasks",
+        }
         assert world.portal.requests[0]["agent"] == "analytics"
         assert world.portal.requests[0]["allow_confirmation"] is True
         assert world.portal.requests[0]["allow_input"] is True
-        if not own_endpoint:
-            (await admin.put(system_url, json={
-                "name": "Почемучка", "description": "Портал поручений",
-                "outbound_url": "https://portal.test/api/v1/a2a/tasks",
-            })).raise_for_status()
-        result = ["результат", 42] if own_endpoint else {"total": 42}
         world.portal.poll_responses = [httpx.Response(200, json={
             "event_id": "external-result", "task_id": task.task_id, "conversation_id": task.conversation_id,
             "status": "succeeded", "result": result,
@@ -2208,8 +2103,8 @@ async def test_a2a_uses_saved_auth_without_a_source_override(world, auth_type, t
     async with admin_client() as admin:
         (await admin.put(url, json={
             "name": "Почемучка", "description": "Портал", "slug": "portal", "protocol": "a2a",
-            "outbound_auth_type": auth_type, "outbound_token": token, "a2a_source": None,
         })).raise_for_status()
+        await configure_bot(admin, world, accesses=[dict(system_id=world.system_id, auth_type=auth_type, token=token)])
     world.portal.connector = None
     world.portal.auth_type = auth_type
     world.portal.routes["/api/v1/a2a/tasks"] = token
@@ -2258,15 +2153,19 @@ def connection_environment(request, monkeypatch):
     pytest.param({"outbound_token": None}, id="missing-token"),
     pytest.param({"outbound_token": "broken\r\nheader"}, id="malformed-token"),
     pytest.param({"outbound_auth_type": "unknown"}, id="unknown-auth-type"),
-    pytest.param({"a2a_source": "broken\r\nheader"}, id="malformed-source"),
+    pytest.param({"source": "broken\r\nheader"}, id="malformed-source"),
 ])
 async def test_a2a_corrupted_db_configuration_stops_before_http(world, monkeypatch, damage, caplog):
     caplog.set_level(logging.INFO, logger=agents.logger.name)
     _, task = await delegate(world)
     async with world.sessions.begin() as session:
-        await session.execute(update(NotificationIntegration).where(
-            NotificationIntegration.id == world.system_id,
-        ).values(**damage))
+        bot = await session.get(InternalBot, world.internal.id)
+        system = await session.get(NotificationIntegration, world.system_id)
+        for key, value in damage.items():
+            if key in ("outbound_token", "outbound_auth_type", "source"):
+                setattr(bot.accesses[0], key.removeprefix("outbound_"), value)
+            else:
+                setattr(system, key, value)
 
     def unexpected_request(request):
         pytest.fail(f"Invalid A2A configuration reached HTTP: {request.url}")
@@ -2300,7 +2199,7 @@ async def test_a2a_bad_saved_token_on_submit_and_poll_recovers_using_db(world, m
     for kind, failed_status in (("submit_task", "delivery_failed"), ("poll_task", "poll_failed")):
         async with world.sessions.begin() as session:
             system = await session.get(NotificationIntegration, world.system_id)
-            system.outbound_token = "wrong-db-token"
+            (await session.get(InternalBot, world.internal.id)).accesses[0].token = "wrong-db-token"
             if kind == "poll_task":
                 poll = await one(session, AgentAction, AgentAction.kind == kind)
                 poll.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
@@ -2312,7 +2211,7 @@ async def test_a2a_bad_saved_token_on_submit_and_poll_recovers_using_db(world, m
             assert action.status == "failed" and action.attempts == 1
             assert "Invalid A2A credentials" in action.last_error
             system = await session.get(NotificationIntegration, world.system_id)
-            system.outbound_token = "portal-token"
+            (await session.get(InternalBot, world.internal.id)).accesses[0].token = "portal-token"
             await agents.retry_action(session, action.id)
         await deliver_all(world, world.botx)
 
@@ -2434,25 +2333,13 @@ async def test_a2a_agents_exist_only_on_a2a_systems_and_inherit_the_connection(w
         created = (await admin.post(catalog, json={
             "name": "Исполнитель", "description": "Компетенция", "slug": "knowledge",
         })).raise_for_status().json()
-        assert created["slug"] == "knowledge" and created["endpoint"] is None
+        assert created["slug"] == "knowledge" and "endpoint" not in created
         # The slug is the agent's identity and can be renamed; the connection stays inherited.
         renamed = (await admin.put(f"{catalog}/{created['id']}", json={
             "name": "Исполнитель", "description": "Компетенция", "slug": "docs",
         })).raise_for_status().json()
         assert renamed["slug"] == "docs"
 
-        # A legacy agent with its own route migrates to the system connection on save.
-        async with world.sessions.begin() as session:
-            session.add(ExternalA2AAgent(
-                integration_id=world.system_id, name="Старый", description="Прежний маршрут",
-                endpoint="https://portal.test/old/tasks", token="old-token",
-            ))
-        listed = (await admin.get(systems)).raise_for_status().json()[0]["a2a_agents"]
-        legacy = next(item for item in listed if item["name"] == "Старый")
-        migrated = (await admin.put(f"{catalog}/{legacy['id']}", json={
-            "name": "Старый", "description": "Прежний маршрут", "slug": "legacy",
-        })).raise_for_status().json()
-        assert migrated["endpoint"] is None
 
 
 async def test_a2a_agent_uses_external_system_address_and_rotated_token(world):
@@ -2464,14 +2351,14 @@ async def test_a2a_agent_uses_external_system_address_and_rotated_token(world):
     setup = {
         "name": "Исполнитель", "description": "Обрабатывает документы", "slug": "knowledge",
         "protocol": "a2a", "outbound_url": f"https://portal.test{path}",
-        "outbound_auth_type": "bearer", "outbound_token": "first-token", "verify_tls": False,
+        "verify_tls": False,
     }
     async with admin_client() as admin:
         (await admin.put(system_url, json=setup)).raise_for_status()
         target = (await admin.post(target_url, json={
             "name": "Знания", "description": "Отвечает по базе документов", "slug": "documents",
         })).raise_for_status().json()
-        assert target["endpoint"] is None and target["slug"] == "documents"
+        assert "endpoint" not in target and target["slug"] == "documents"
         # A second agent of the same system is fine with its own slug.
         second = (await admin.post(target_url, json={
             "name": "Второй", "description": "Ещё компетенция", "slug": "search",
@@ -2480,7 +2367,7 @@ async def test_a2a_agent_uses_external_system_address_and_rotated_token(world):
         assert (await admin.post(target_url, json={"name": "Дубликат", "description": "Тот же слаг", "slug": "documents"})).status_code == 409
         assert "first-token" not in (await admin.get(systems_url)).text
         (await admin.put(agent_url, json={
-            "name": "Помощник", "internal_bot_id": str(world.internal.id), "a2a_target_ids": [target["id"]],
+            "name": "Помощник", "a2a_target_ids": [target["id"]],
         })).raise_for_status()
 
         llm = ScriptedLLM({"task": {"text": "Проверь документ", "target": target["id"]}})
@@ -2488,9 +2375,9 @@ async def test_a2a_agent_uses_external_system_address_and_rotated_token(world):
         assert await agents.process_next_event(world.sessions, llm)
 
         world.portal.routes[path] = "rotated-token"
-        (await admin.patch(f"{system_url}/access-token", json={
-            "outbound_auth_type": "bearer", "outbound_token": "rotated-token",
-        })).raise_for_status()
+        await configure_bot(admin, world, accesses=[
+            dict(system_id=world.system_id, auth_type="bearer", token="rotated-token", source="clouds:express"),
+        ])
         async with world.sessions() as session:
             task = await one(session, AgentTask)
         _, client = await agents._task_client(world.sessions, task.task_id)
@@ -2516,7 +2403,7 @@ async def test_admin_agent_prompt_requires_matching_revision_and_keeps_history(w
         created = await admin.post("/api/v1/admin/agents", json={
             "name": "Второй агент", "internal_bot_id": str(world.internal.id), "prompt": "Нельзя дважды",
         })
-        assert created.status_code == 409  # the bot already has an agent
+        assert created.status_code == 422  # binding belongs to the bot editor
         [info] = (await admin.get("/api/v1/admin/agents")).json()
         assert info["id"] == world.agent_id and info["prompt_revision"] == 1
         assert info["botx_id"] == str(world.bot_id) and info["llm_configured"] is False
@@ -2526,7 +2413,7 @@ async def test_admin_agent_prompt_requires_matching_revision_and_keeps_history(w
         assert (detail["open_tasks"], detail["pending_events"], detail["conversations"]) == (0, 0, 0)
         assert (await admin.get("/api/v1/admin/agents/999999")).status_code == 404
 
-        base = {"name": "Помощник", "internal_bot_id": str(world.internal.id), "author": "Иванов"}
+        base = {"name": "Помощник", "author": "Иванов"}
         # Prompt changes need the revision the editor loaded; blank prompts are refused.
         assert (await admin.put(url, json=base | {"prompt": "Новый"})).status_code == 422
         assert (await admin.put(url, json=base | {"prompt": "  ", "expected_revision": 1})).status_code == 422
@@ -2627,8 +2514,9 @@ async def test_rebinding_the_agent_to_another_bot_stales_its_timers(world):
         await session.flush()
         other_id = other.id
     async with admin_client() as admin:
-        response = await admin.put(f"/api/v1/admin/agents/{world.agent_id}", json={
-            "name": "Помощник", "internal_bot_id": str(other_id),
+        await configure_bot(admin, world, agent_id=None)
+        response = await admin.put(f"/api/v1/admin/internal-bots/{other_id}", json={
+            "name": "Другой бот", "template_id": "agent", "agent_id": world.agent_id,
         })
         assert response.status_code == 200 and response.json()["botx_id"] == str(other_bot)
     await fire_timers(world)
@@ -2800,14 +2688,14 @@ async def test_agent_on_its_own_llm_connection_follows_edits_without_restart(wor
     llm = await create_llm(world)
     async with admin_client() as admin:
         response = await admin.put(f"/api/v1/admin/agents/{world.agent_id}", json={
-            "name": "Помощник", "internal_bot_id": str(world.internal.id), "llm_id": llm["id"],
+            "name": "Помощник", "llm_id": llm["id"],
         })
         assert response.status_code == 200, response.text
         assert response.json()["llm_name"] == "GPT" and response.json()["llm_configured"] is True
         [info] = (await admin.get("/api/v1/admin/agents")).json()
         assert info["llm_id"] == llm["id"] and info["llm_name"] == "GPT" and info["llm_model"] == "gpt-4o-mini"
         unknown = await admin.put(f"/api/v1/admin/agents/{world.agent_id}", json={
-            "name": "Помощник", "internal_bot_id": str(world.internal.id), "llm_id": 999999,
+            "name": "Помощник", "llm_id": 999999,
         })
         assert unknown.status_code == 404
 
@@ -3735,28 +3623,6 @@ async def test_a2a_result_respects_bot_scope(world):
         await agents.accept_result(session, world.system_id, body, bot_scope=world.bot_id)
     async with world.sessions() as session:
         assert (await one(session, AgentResult)).event_id == "scope-test"
-
-
-async def test_assignment_result_respects_bot_scope(world):
-    async with world.sessions.begin() as session:
-        run = KopatychRun(
-            run_id=uuid4(), bot_id=world.bot_id, internal_bot_id=world.internal.id, delivery_mode="push",
-            external_system_id=world.system_id, chat_id=world.chat_a, sender_id=world.user_a,
-            source_message_id=uuid4(), portal_url="https://portal.test",
-        )
-        session.add(run)
-    callback = AssignmentCallback(
-        run_id=run.run_id, event_id=uuid4(), sequence=1, kind="final", status="completed",
-        result={"text": "done"},
-    )
-    async with world.sessions.begin() as session:
-        with pytest.raises(HTTPException) as denied:
-            await assignment_delivery.enqueue_assignment_event(session, world.system_id, callback, bot_scope=uuid4())
-        assert denied.value.status_code == 404
-        assert not await fetch(session, Job)
-        await assignment_delivery.enqueue_assignment_event(session, world.system_id, callback, bot_scope=world.bot_id)
-    async with world.sessions() as session:
-        assert (await one(session, Job)).bot_id == world.bot_id
 
 
 @pytest.mark.parametrize("interrupted", [False, True])

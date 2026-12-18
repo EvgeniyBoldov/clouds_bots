@@ -15,6 +15,9 @@ def upgrade():
     op.execute("ALTER TABLE notification_integrations ADD COLUMN IF NOT EXISTS slug VARCHAR(64)")
     op.execute("ALTER TABLE notification_integrations ADD COLUMN IF NOT EXISTS protocol VARCHAR(4)")
     op.execute("CREATE UNIQUE INDEX IF NOT EXISTS ix_notification_integrations_slug ON notification_integrations (slug)")
+    # 0001 creates today's metadata, while 0019 still reads these historical fields.
+    op.execute("ALTER TABLE external_a2a_agents ADD COLUMN IF NOT EXISTS endpoint VARCHAR(2048)")
+    op.execute("ALTER TABLE external_a2a_agents ADD COLUMN IF NOT EXISTS token TEXT")
     op.alter_column("external_a2a_agents", "endpoint", existing_type=sa.String(2048), nullable=True)
     op.alter_column("external_a2a_agents", "token", existing_type=sa.Text(), nullable=True)
 

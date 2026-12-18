@@ -134,8 +134,6 @@ async def test_template_requests_use_only_the_linked_external_system(gateway_cli
         "name": "Status service",
         "description": "Status information",
         "outbound_url": f"{endpoint}/api?format=json",
-        "outbound_auth_type": "api_key",
-        "outbound_token": "external-secret",
     }
     created = await client.post(systems_url, json=payload)
     assert created.status_code == 201, created.text
@@ -143,14 +141,14 @@ async def test_template_requests_use_only_the_linked_external_system(gateway_cli
     system_url = f"{systems_url}/{system_id}"
     issued = await client.post(f"{system_url}/tokens")
     assert issued.status_code == 201, issued.text
-    assert issued.json()["token"] != payload["outbound_token"]
+    assert issued.json()["token"] != "external-secret"
 
     # An older admin client can still edit the description without touching credentials.
     legacy_payload = {"name": payload["name"], "description": "Updated status information"}
     assert (await client.put(system_url, json=legacy_payload)).status_code == 200
     listed = await client.get(systems_url)
-    assert payload["outbound_token"] not in listed.text
-    assert listed.json()[0]["outbound_token_set"] is True
+    assert "external-secret" not in listed.text
+    assert "outbound_token_set" not in listed.json()[0]
     assert listed.json()[0]["routes"] == []
 
     requests = []
@@ -179,7 +177,10 @@ async def test_template_requests_use_only_the_linked_external_system(gateway_cli
 
     bots_url = "/api/v1/admin/internal-bots"
     bot_payload = {"name": "Status bot", "template_id": "test-external"}
-    bot_response = await client.post(bots_url, json={**bot_payload, "external_system_id": system_id})
+    bot_response = await client.post(bots_url, json={
+        **bot_payload, "external_system_id": system_id,
+        "accesses": [dict(system_id=system_id, auth_type="api_key", token="external-secret")],
+    })
     assert bot_response.status_code == 201, bot_response.text
     assert bot_response.json()["external_system_id"] == system_id
     bot_id = UUID(bot_response.json()["id"])
@@ -196,10 +197,10 @@ async def test_template_requests_use_only_the_linked_external_system(gateway_cli
     assert str(requests[0].url) == f"{endpoint}/api?format=json&check=status"
     assert requests[0].headers["X-API-Key"] == "external-secret"
     assert "Authorization" not in requests[0].headers
-    basic = payload | {"outbound_auth_type": "basic"}
-    del basic["outbound_token"]
-    assert (await client.put(system_url, json=basic)).status_code == 422
-    (await client.put(system_url, json=basic | {"outbound_token": "user:pass word"})).raise_for_status()
+    basic = dict(system_id=system_id, auth_type="basic")
+    assert (await client.put(bot_url, json=bot_payload | {"accesses": [basic]})).status_code == 422
+    basic["token"] = "user:pass word"
+    (await client.put(bot_url, json=bot_payload | {"accesses": [basic]})).raise_for_status()
     assert await run_dispatch() == "running"
     assert requests[-1].headers["Authorization"] == "Basic " + base64.b64encode(b"user:pass word").decode()
     assert "X-API-Key" not in requests[-1].headers
@@ -312,21 +313,28 @@ async def test_inherited_rest_command_resolves_its_slug_on_every_dispatch(gatewa
     assert (await client.post(systems_url, json=payload)).status_code == 409
 
     a2a = payload | {"protocol": "a2a", "outbound_url": "https://status.example.org/tasks"}
-    assert (await client.put(system_url, json=a2a)).status_code == 422
-    a2a |= {"outbound_auth_type": "bearer", "outbound_token": "a2a-secret"}
     assert (await client.put(system_url, json=a2a)).status_code == 200
     assert "не настроена" in await run_dispatch()
 
     first = payload | {
         "outbound_url": "https://status.example.org/api/v1?format=json",
-        "outbound_auth_type": "bearer", "outbound_token": "first-secret",
     }
     assert (await client.put(system_url, json=first)).status_code == 200
+    assert "не настроена" in await run_dispatch()
+
+    async def authorize(token):
+        access = dict(system_id=created.json()["id"], auth_type="bearer", token=token)
+        (await client.put(f"{bots_url}/{bot_id}", json={
+            "name": "Status", "template_id": "test-status-api", "accesses": [access],
+        })).raise_for_status()
+
+    await authorize("first-secret")
     assert await run_dispatch() == "ok"
     assert str(requests[-1].url) == "https://status.example.org/api/v1/status/?format=json&check=detail"
     assert requests[-1].headers["Authorization"] == "Bearer first-secret"
 
-    second = first | {"outbound_url": "https://new.example.org/api", "outbound_token": "rotated-secret"}
+    second = first | {"outbound_url": "https://new.example.org/api"}
+    await authorize("rotated-secret")
     # Слаг можно сменить при редактировании; команды, привязанные к старому
     # слагу, перестают находить систему, пока слаг не вернут.
     assert (await client.put(system_url, json=second | {"slug": "renamed"})).status_code == 200
@@ -373,7 +381,7 @@ async def test_one_external_system_holds_several_a2a_agents(gateway_client):
     client, _sessions = gateway_client
     system = {"name": "Почемучка", "description": "Поручения", "slug": "pochemuchka",
               "protocol": "a2a", "outbound_url": "https://portal.test/api/v1/a2a/tasks",
-              "outbound_auth_type": "bearer", "outbound_token": "portal-secret"}
+              }
     created = (await client.post("/api/v1/admin/notification-integrations", json=system)).raise_for_status()
     system_id = created.json()["id"]
     agents_url = f"/api/v1/admin/notification-integrations/{system_id}/a2a-agents"
@@ -422,13 +430,12 @@ async def test_http_diagnostics_use_head_and_hide_credentials(gateway_client, mo
     async with sessions.begin() as session:
         system = NotificationIntegration(
             name="System", description="HTTP check", outbound_url="https://example.test/private?q=secret-param",
-            outbound_auth_type="bearer", outbound_token="fixture-secret",
         )
         session.add(system)
         await session.flush()
 
     async def head(self, url, *, headers, timeout=None):
-        assert headers == {"Authorization": "Bearer fixture-secret"}
+        assert headers == {}
         assert url.host == "example.test"
         assert timeout == 5
         return httpx.Response(401)
@@ -451,7 +458,6 @@ async def test_admin_integration_routes_and_tokens_report_missing_rows(gateway_c
     system = {
         "name": "Portal", "description": "A2A", "slug": "portal", "protocol": "a2a",
         "outbound_url": "https://portal.test/api/v1/a2a/tasks",
-        "outbound_auth_type": "bearer", "outbound_token": "portal-token",
     }
     system_id = (await client.post(root, json=system)).raise_for_status().json()["id"]
     agents = f"{root}/{system_id}/a2a-agents"
@@ -479,7 +485,7 @@ async def test_admin_integration_routes_and_tokens_report_missing_rows(gateway_c
 
     assert (await client.patch(f"{root}/{system_id}/access-token", json={
         "outbound_auth_type": "bearer", "outbound_token": "rotated",
-    })).status_code == 204
+    })).status_code == 404
 
     bot_id = uuid4()
     async with _sessions.begin() as session:
@@ -505,3 +511,53 @@ async def test_admin_integration_routes_and_tokens_report_missing_rows(gateway_c
     assert (await client.delete(f"{root}/{other_id}/tokens/{token_id}")).status_code == 404
     assert (await client.delete(f"{root}/{system_id}/tokens/{token_id}")).status_code == 204
     assert (await client.delete(f"{root}/{system_id}/tokens/{token_id}")).status_code == 204
+
+
+async def test_bot_scoped_access(gateway_client):
+    client, sessions = gateway_client
+    systems = "/api/v1/admin/notification-integrations"
+    bots = "/api/v1/admin/internal-bots"
+    system = dict(name="Portal", description="Tasks", protocol="a2a", slug="portal",
+                  outbound_url="https://portal.example/api/v1/a2a/tasks")
+    system_id = (await client.post(systems, json=system)).raise_for_status().json()["id"]
+    ids = []
+    for token in ("secret-A", "secret-B"):
+        payload = dict(name="Bot", template_id="echo", external_system_id=system_id, a2a_confirmation_enabled=True,
+                       accesses=[dict(system_id=system_id, auth_type="bearer", token=token)])
+        response = (await client.post(bots, json=payload)).raise_for_status()
+        assert token not in response.text
+        ids.append(UUID(response.json()["id"]))
+    url = f"{bots}/{ids[0]}/accesses"
+    api_key = dict(system_id=system_id, auth_type="api_key", auth_header_name="X-Portal-Key", token="portal-key")
+    rejected = await client.patch(url, json={"accesses": [api_key | {"auth_header_name": "Host"}]})
+    assert rejected.status_code == 422 and "portal-key" not in rejected.text
+    assert (await client.patch(url, json={"accesses": [api_key]})).status_code == 204
+    assert (await client.patch(url, json={"accesses": [{
+        "system_id": system_id, "auth_type": "api_key", "token": "rotated-key",
+    }]})).status_code == 204
+    async with sessions() as session:
+        row = await session.get(NotificationIntegration, system_id)
+        assert (await integrations.bot_connection(session, row, ids[0])).auth_headers() == {
+            "X-Portal-Key": "rotated-key",
+        }
+    assert (await client.patch(url, json={"accesses": [{
+        "system_id": system_id, "auth_type": "bearer", "token": "secret-A",
+    }]})).status_code == 204
+    async with sessions() as session:
+        row = await session.get(NotificationIntegration, system_id)
+        for bot_id, token in zip(ids, ("secret-A", "secret-B")):
+            connection = await integrations.bot_connection(session, row, bot_id)
+            assert connection.auth_headers() == {"Authorization": f"Bearer {token}"}
+        assert await integrations.bot_connection(session, row, uuid4()) is None
+    response = await client.patch(f"{bots}/{ids[0]}/accesses", json={
+        "accesses": [dict(system_id=system_id, auth_type="bearer", enabled=False)],
+    })
+    assert response.status_code == 204
+    records = (await client.get(bots)).raise_for_status().json()
+    updated = next(row for row in records if row["id"] == str(ids[0]))
+    assert updated["external_system_id"] == system_id
+    assert updated["template_id"] == "echo" and updated["a2a_confirmation_enabled"] is True
+    async with sessions() as session:
+        row = await session.get(NotificationIntegration, system_id)
+        assert await integrations.bot_connection(session, row, ids[0]) is None
+        assert (await integrations.bot_connection(session, row, ids[1])).token == "secret-B"

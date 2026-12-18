@@ -17,7 +17,7 @@ from gateway.backend.integrations import (
     HandlerResult,
     HttpHandler,
 )
-from gateway.backend.models import Base, Bot, Chat, InternalBot, Message, NotificationIntegration
+from gateway.backend.models import Base, Bot, BotSystemAccess, Chat, InternalBot, Message, NotificationIntegration
 from gateway.runtime import dispatch
 
 
@@ -273,15 +273,19 @@ async def test_resolve_external_system_handles_command_and_bot_bindings(
 
     system = NotificationIntegration(
         name="Portal", description="", slug="portal",
-        outbound_url="https://portal.test/api", outbound_auth_type="none",
+        outbound_url="https://portal.test/api",
     )
     session.add(system)
     bot_id = uuid.uuid4()
     session.add(Bot(id=bot_id, name="bot"))
     await session.commit()
 
+    bound = InternalBot(name="Bound", template_id="echo", external_system_id=system.id,
+                        accesses=[BotSystemAccess(system_id=system.id, auth_type="none")])
+    session.add(bound)
+    await session.flush()
     connection = await dispatch._resolve_external_system(
-        session, SimpleNamespace(name="/cmd", external_system="portal"), None,
+        session, SimpleNamespace(name="/cmd", external_system="portal"), bound,
     )
     assert connection is not None and connection.slug == "portal"
 
@@ -298,16 +302,13 @@ async def test_resolve_external_system_handles_command_and_bot_bindings(
         assert await dispatch._resolve_external_system(session, None, no_url_internal) is None
     assert "has no outbound URL" in caplog.text
 
-    bound = InternalBot(
-        name="Bound", template_id="echo", external_system_id=system.id,
-    )
     resolved = await dispatch._resolve_external_system(session, None, bound)
     assert resolved is not None and resolved.slug == "portal"
     assert await dispatch._resolve_external_system(session, None, Bot(id=bot_id, name="plain")) is None
 
 
-def test_system_connection_handles_missing_record():
-    assert dispatch.system_connection(None) is None
+async def test_system_connection_handles_missing_record(session):
+    assert await dispatch.bot_connection(session, None, None) is None
 
 
 async def test_dispatch_queued_reply_builds_request_metadata_and_chat_settings(

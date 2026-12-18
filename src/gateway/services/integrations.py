@@ -40,7 +40,6 @@ def external_a2a_info(target: ExternalA2AAgent) -> dict:
         "name": target.name,
         "description": target.description,
         "slug": target.slug,
-        "endpoint": target.endpoint,
     }
 
 
@@ -71,9 +70,7 @@ async def save_external_a2a_agent(
         with session.no_autoflush:
             if await session.scalar(query.limit(1)) is not None:
                 raise HTTPException(409, "Этот слаг уже используется другим агентом системы.")
-        # The connection is the system's; a legacy own endpoint is dropped on save.
         target.name, target.description, target.slug = req.name, req.description, req.slug
-        target.endpoint, target.token, target.a2a_source = None, None, None
         await session.flush()
         return external_a2a_info(target)
 
@@ -163,28 +160,8 @@ def validate_outbound_credentials(
 def update_outbound_settings(row: NotificationIntegration, req: NotificationIntegrationRequest):
     if "outbound_url" in req.model_fields_set:
         row.outbound_url = str(req.outbound_url) if req.outbound_url is not None else None
-    auth_type = (
-        req.outbound_auth_type
-        if "outbound_auth_type" in req.model_fields_set
-        else row.outbound_auth_type
-    )
-    token = row.outbound_token
-    if "outbound_token" in req.model_fields_set or auth_type != row.outbound_auth_type:
-        token = validate_outbound_credentials(auth_type, req.outbound_token)
-    elif auth_type == "none":
-        token = None
-    elif token is None:
-        raise HTTPException(422, "Укажите токен для выбранного типа авторизации.")
-    row.outbound_auth_type = auth_type
-    row.outbound_token = token
     if "verify_tls" in req.model_fields_set:
         row.verify_tls = req.verify_tls
-    if "a2a_source" in req.model_fields_set:
-        row.a2a_source = req.a2a_source
-    if "a2a_confirmation_enabled" in req.model_fields_set:
-        row.a2a_confirmation_enabled = req.a2a_confirmation_enabled
-    if "a2a_input_enabled" in req.model_fields_set:
-        row.a2a_input_enabled = req.a2a_input_enabled
 
 
 def validate_a2a_connection(row: NotificationIntegration, *, validate_path: bool = False):
@@ -212,12 +189,6 @@ async def save_system_connection(
         row.protocol = req.protocol
     if (row.slug is None) != (row.protocol is None):
         raise HTTPException(422, "Укажите слаг и тип подключения внешней системы.")
-    if (
-        row.protocol == "a2a"
-        and previous_protocol != "a2a"
-        and (row.outbound_auth_type == "none" and "outbound_auth_type" not in req.model_fields_set)
-    ):
-        raise HTTPException(422, "Выберите тип авторизации для подключения A2A.")
     update_outbound_settings(row, req)
     validate_a2a_connection(
         row,

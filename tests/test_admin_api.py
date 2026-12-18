@@ -59,6 +59,12 @@ class FakeBotXClient:
             raise FakeBotXClient.error
         return FakeBotXClient.user
 
+    async def find_user_by_huid(self, huid):
+        FakeBotXClient.calls.append(("find_user_by_huid", huid))
+        if FakeBotXClient.error is not None:
+            raise FakeBotXClient.error
+        return FakeBotXClient.user
+
 
 @pytest.fixture(autouse=True)
 def reset_fake_client():
@@ -252,7 +258,7 @@ async def test_create_grant_is_idempotent_and_rejects_a_changed_user(admin_world
         assert (await client.delete(f"/api/v1/admin/grants/{grant_id}")).status_code == 404
 
 
-async def test_create_grant_stores_email_identity_and_domain(admin_world):
+async def test_create_grant_stores_directory_profile(admin_world):
     user = uuid.uuid4()
     FakeBotXClient.user = {"user_huid": str(user), "name": "Иван"}
     async with admin() as client:
@@ -262,11 +268,30 @@ async def test_create_grant_stores_email_identity_and_domain(admin_world):
             "identity": "ivan@example.org",
         })
         assert response.status_code == 200, response.text
+        assert response.json()["grant"]["display_name"] == "Иван"
+        listed = (await client.get("/api/v1/admin/grants")).raise_for_status().json()
+        assert listed[0]["display_name"] == "Иван"
     async with admin_world.sessions() as session:
         grant = await session.scalar(select(UserGrant))
     assert grant.user_id == str(user)
     assert grant.identity_value == "ivan@example.org"
     assert grant.identity_type == "email"
+
+
+async def test_grant_by_huid_fetches_profile_without_changing_the_grant_identity(admin_world):
+    user = uuid.uuid4()
+    FakeBotXClient.user = {"user_huid": str(user), "public_name": "Иван Петров", "email": "ivan@example.org"}
+    async with admin() as client:
+        response = (await client.post("/api/v1/admin/grants", json={
+            "internal_bot_id": str(admin_world.internal.id),
+            "identity_type": "huid",
+            "identity": str(user),
+        })).raise_for_status()
+        grant = response.json()["grant"]
+        assert grant["display_name"] == "Иван Петров"
+        assert grant["email"] == "ivan@example.org"
+        assert grant["user_huid"] == grant["identity"] == str(user)
+    assert FakeBotXClient.calls == [("find_user_by_huid", user)]
 
 
 async def test_chat_settings_create_and_update(admin_world):

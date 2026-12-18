@@ -49,47 +49,38 @@
         <main class="main-content">
           <div class="page-layout">
             <div class="page-heading">
-              <div><h1 id="page-title">BotX</h1><p id="page-description">Подключения к eXpress и обработчики входящих сообщений.</p></div>
+              <div>
+                <div class="page-title-row">
+                  <h1 id="page-title">BotX</h1>
+                  <button type="button" class="button button-quiet help-icon" id="botx-help" data-help-section="botx" aria-label="Справка по подключениям BotX" aria-haspopup="dialog" title="Справка" hidden>?</button>
+                  <button type="button" class="button button-quiet help-icon" id="bots-help" data-help-section="bots" aria-label="Справка по внутренним ботам" aria-haspopup="dialog" title="Справка" hidden>?</button>
+                  <button type="button" class="button button-quiet help-icon" id="integrations-help" data-help-section="integrations" aria-label="Справка по внешним системам" aria-haspopup="dialog" title="Справка" hidden>?</button>
+                  <button type="button" class="button button-quiet help-icon" id="ai-help" data-help-section="ai" aria-label="Справка по AI" aria-haspopup="dialog" title="Справка" hidden>?</button>
+                </div>
+                <p id="page-description" hidden></p>
+              </div>
               <div class="page-actions">
                 <button id="diagnostics-button" class="button button-quiet" type="button" aria-haspopup="dialog" aria-controls="diagnostics-dialog">Диагностика</button>
                 <button id="refresh-button" class="button button-quiet" type="button"><span aria-hidden="true">↻</span> Обновить</button>
+                <button id="create-llm-button" hidden class="button button-quiet" type="button" aria-haspopup="dialog" aria-controls="llm-dialog">Добавить LLM</button>
                 <button id="create-button" class="button button-primary" type="button" aria-haspopup="dialog" aria-controls="create-botx">Создать</button>
               </div>
             </div>
-            <nav id="ai-quick-links" class="section-links" aria-label="Разделы AI" hidden>
-              <a href="#ai" data-ai-panel="llms-heading">LLM-подключения</a>
-              <a href="#ai" data-ai-panel="agents-heading">Агенты</a>
-            </nav>
             <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
 
-            <section id="botx-section" class="section-stack" aria-labelledby="bots-heading">
-              <section class="panel" aria-labelledby="bots-heading">
-                <div class="panel-heading">
-                  <div><h2 id="bots-heading">Подключения BotX</h2><p>Подключённые обработчики и внешние системы.</p></div>
-                  <div class="list-actions">
-                    <span id="bots-badge" class="count-badge">0</span>
-                    <button type="button" class="button button-quiet help-icon" data-help-section="botx" aria-label="Справка по подключениям BotX" aria-haspopup="dialog" title="Справка">Справка</button>
-                  </div>
-                </div>
+            <section id="botx-section" class="section-stack" aria-labelledby="page-title">
+              <section class="panel">
                 <div id="bots-list" class="data-list"></div>
               </section>
             </section>
 
-            <section id="bots-section" class="section-stack" hidden aria-labelledby="internal-heading">
-              <section class="panel" aria-labelledby="internal-heading">
-                <div class="panel-heading">
-                  <div><h2 id="internal-heading" class="visually-hidden">Список внутренних ботов</h2><p>В группах боты отвечают на команды, упоминания и ответы на свои сообщения.</p></div>
-                  <button type="button" class="button button-quiet help-icon" data-help-section="bots" aria-label="Справка по внутренним ботам" aria-haspopup="dialog" title="Справка">Справка</button>
-                </div>
+            <section id="bots-section" class="section-stack" hidden aria-labelledby="page-title">
+              <section class="panel">
                 <div id="internal-bots-list" class="data-list"></div>
               </section>
             </section>
-            <section id="integrations-section" class="section-stack" hidden aria-labelledby="integrations-heading">
+            <section id="integrations-section" class="section-stack" hidden aria-labelledby="page-title">
               <section class="panel">
-                <div class="panel-heading">
-                  <div><h2 id="integrations-heading" class="visually-hidden">Список внешних систем</h2><p>Уведомления в BotX, API для ботов и внешние агенты A2A.</p></div>
-                  <button type="button" class="button button-quiet help-icon" data-help-section="integrations" aria-label="Справка по внешним системам" aria-haspopup="dialog" title="Справка">Справка</button>
-                </div>
                 <div id="integrations-list" class="data-list"></div>
               </section>
             </section>
@@ -99,7 +90,6 @@
                   <div><h2 id="llms-heading">LLM-подключения</h2></div>
                   <div class="list-actions">
                     <span id="llms-badge" class="count-badge">0</span>
-                    <button id="create-llm-button" class="button button-quiet" type="button" aria-haspopup="dialog" aria-controls="llm-dialog">Добавить LLM-подключение</button>
                   </div>
                 </div>
                 <div id="llms-list" class="data-list"></div>
@@ -107,7 +97,6 @@
               <section class="panel" aria-labelledby="agents-heading">
                 <div class="panel-heading">
                   <div><h2 id="agents-heading">Агенты</h2><p>Отвечают в диалогах и делегируют задачи доступным внешним агентам.</p></div>
-                  <button type="button" class="button button-quiet help-icon" data-help-section="ai" aria-label="Справка по AI" aria-haspopup="dialog" title="Справка">Справка</button>
                 </div>
                 <div id="agents-list" class="data-list"></div>
               </section>
@@ -178,34 +167,28 @@
         <div class="panel-heading"><div><h2 id="create-internal-bot-heading">Новый внутренний бот</h2></div></div>
         <form id="internal-bot-form" class="bot-form">
           <div class="form-field form-field-wide">
-            <label class="field-label" for="internal-name">Название</label>
+            <div class="field-caption"><label class="field-label" for="internal-name">Название</label><span class="field-tip"><button class="field-tip-trigger" type="button" aria-label="Подсказка: Название" aria-describedby="internal-name-tip">?</button><span class="field-tooltip" id="internal-name-tip" role="tooltip">Имя бота в админке. Например, «Поддержка сотрудников».</span></span></div>
             <input id="internal-name" name="name" maxlength="200" required>
           </div>
           <div class="form-field form-field-wide">
-            <label class="field-label" for="internal-botx">Подключение BotX</label>
-            <select id="internal-botx" name="botx_id" required></select>
-            <p id="internal-botx-hint" class="field-help"></p>
-            <p class="field-help">Отсюда бот получает сообщения из eXpress.</p>
+            <div class="field-caption"><label class="field-label" for="internal-botx">Подключение BotX</label><span class="field-tip"><button class="field-tip-trigger" type="button" aria-label="Подсказка: Подключение BotX" aria-describedby="internal-botx-tip">?</button><span class="field-tooltip" id="internal-botx-tip" role="tooltip">Через это подключение бот получает сообщения из eXpress. Выберите нужного бота eXpress или «Без подключения» для тестирования в админке.</span></span></div>
+            <select id="internal-botx" name="botx_id"></select>
           </div>
           <div class="form-field form-field-wide">
-            <label class="field-label" for="bot-template">Шаблон команд</label>
+            <div class="field-caption"><label class="field-label" for="bot-template">Шаблон команд</label><span class="field-tip"><button class="field-tip-trigger" type="button" aria-label="Подсказка: Шаблон команд" aria-describedby="bot-template-tip">?</button><span class="field-tooltip" id="bot-template-tip" role="tooltip">Определяет доступные команды и их поведение. Например, шаблон управления изменениями поддерживает команды для рабочих чатов.</span></span></div>
             <select id="bot-template" name="template_id" required></select>
-            <p class="field-help">Обрабатывает зарегистрированные команды со слэшем.</p>
-            <p id="bot-template-systems" class="field-help" hidden></p>
           </div>
           <div class="form-field form-field-wide">
-            <label class="field-label" for="internal-external-system">Внешняя система для запросов бота</label>
-            <select id="internal-external-system" name="external_system_id"></select>
-            <p class="field-help">Команды со слагом используют свои подключения.</p>
-          </div>
-          <div class="form-field form-field-wide">
-            <label class="field-label" for="internal-agent">Агент для текста</label>
+            <div class="field-caption"><label class="field-label" for="internal-agent">Агент</label><span class="field-tip"><button class="field-tip-trigger" type="button" aria-label="Подсказка: Агент" aria-describedby="internal-agent-tip">?</button><span class="field-tooltip" id="internal-agent-tip" role="tooltip">Обрабатывает обычные сообщения. Например, агент поддержки отвечает на вопрос «Как оформить заявку?». Без агента доступны команды шаблона.</span></span></div>
             <select id="internal-agent" name="agent_id"></select>
-            <p class="field-help">Отвечает на обычные сообщения. Без агента бот принимает только команды.</p>
           </div>
-          <div class="check-fields form-field-wide">
-            <label><input type="checkbox" name="groups_enabled" checked> Обрабатывать групповые чаты</label>
-            <p class="field-help">История сохраняется, пока обработка групп включена.</p>
+          <fieldset id="bot-a2a-options" class="route-settings form-field-wide" hidden disabled>
+            <legend>Поручения A2A</legend>
+            <div class="field-caption"><label class="check-label" for="bot-a2a-confirmation"><input type="checkbox" id="bot-a2a-confirmation" name="a2a_confirmation_enabled"> Запрашивать подтверждение операций</label><span class="field-tip"><button class="field-tip-trigger" type="button" aria-label="Подсказка: Запрашивать подтверждение операций" aria-describedby="bot-a2a-confirmation-tip">?</button><span class="field-tooltip" id="bot-a2a-confirmation-tip" role="tooltip">Позволяет исполнителю попросить согласие перед продолжением. Например, перед изменением статуса заявки.</span></span></div>
+            <div class="field-caption"><label class="check-label" for="bot-a2a-input"><input type="checkbox" id="bot-a2a-input" name="a2a_input_enabled"> Запрашивать текстовые уточнения</label><span class="field-tip"><button class="field-tip-trigger" type="button" aria-label="Подсказка: Запрашивать текстовые уточнения" aria-describedby="bot-a2a-input-tip">?</button><span class="field-tooltip" id="bot-a2a-input-tip" role="tooltip">Позволяет исполнителю запросить недостающие данные. Например, номер заявки или дату работ.</span></span></div>
+          </fieldset>
+          <div class="form-field-wide">
+            <div class="field-caption"><label class="check-label" for="bot-groups"><input type="checkbox" id="bot-groups" name="groups_enabled" checked> Обрабатывать сообщения в группах</label><span class="field-tip"><button class="field-tip-trigger" type="button" aria-label="Подсказка: Обрабатывать сообщения в группах" aria-describedby="bot-groups-tip">?</button><span class="field-tooltip" id="bot-groups-tip" role="tooltip">Включает обработку групповых сообщений и сохранение истории. Например, бот ответит на обращённое к нему сообщение в рабочем чате.</span></span></div>
           </div>
           <p class="create-error" role="alert" hidden></p>
           <div class="form-actions modal-actions">
@@ -234,24 +217,86 @@
           <button class="button button-primary" type="submit">Отправить</button>
         </form>
       </dialog>
+      <dialog id="bot-access" class="panel create-dialog" aria-labelledby="bot-access-title">
+        <div class="panel-heading">
+          <div><h2 id="bot-access-title">Добавить внешний доступ</h2><p id="bot-access-name"></p></div>
+        </div>
+        <form class="bot-form">
+          <div class="form-field form-field-wide">
+            <label class="field-label" for="access-system">Внешняя система</label>
+            <select id="access-system" name="system_id" required></select>
+            <p class="field-help" id="access-system-hint" hidden></p>
+          </div>
+          <div class="form-field form-field-wide">
+            <label class="field-label" for="access-auth">Авторизация</label>
+            <select id="access-auth" name="auth_type" required></select>
+          </div>
+          <div class="form-field form-field-wide" id="access-header-field">
+            <label class="field-label" for="access-header">HTTP-заголовок</label>
+            <input id="access-header" name="auth_header_name" maxlength="128" autocomplete="off" placeholder="X-API-Key">
+            <p class="field-help" id="access-header-hint"></p>
+          </div>
+          <div class="form-field form-field-wide" id="access-secret-field">
+            <label class="field-label" for="access-secret" id="access-secret-label">Токен</label>
+            <input id="access-secret" name="token" type="password" maxlength="4096" autocomplete="new-password">
+            <p class="field-help" id="access-secret-hint" hidden></p>
+          </div>
+          <details id="access-options" class="integration-log form-field-wide">
+            <summary>Дополнительные настройки</summary>
+            <label class="check-label"><input type="checkbox" name="enabled" checked> Доступ активен</label>
+            <label class="check-label"><input type="checkbox" name="use_by_default"> Использовать систему по умолчанию</label>
+            <label class="field-label" id="access-source-field">Источник A2A
+              <input name="source" maxlength="97" pattern="[a-z0-9][a-z0-9_\-]{0,47}(:[a-z0-9][a-z0-9_\-]{0,47})?" placeholder="clouds:express">
+            </label>
+          </details>
+          <p class="create-error" role="alert" hidden></p>
+          <div class="form-actions modal-actions">
+            <button type="button" class="button button-quiet" data-close-dialog>Отмена</button>
+            <button class="button button-primary" type="submit">Сохранить</button>
+          </div>
+        </form>
+      </dialog>
       <dialog id="create-integration" class="panel create-dialog" aria-labelledby="create-integration-heading">
         <div class="panel-heading"><div><h2 id="create-integration-heading">Новая внешняя система</h2></div></div>
         <form id="integration-form" class="bot-form">
           <div class="form-field">
-            <label class="field-label" for="integration-name">Название системы</label>
+            <div class="field-caption">
+              <label class="field-label" for="integration-name">Название системы</label>
+              <span class="field-tip">
+                <button class="field-tip-trigger" type="button" aria-label="Подсказка: Название системы" aria-describedby="integration-name-tip">?</button>
+                <span class="field-tooltip" id="integration-name-tip" role="tooltip">Название в списке систем и в настройках доступов бота. Например, «Почемучка» или «API статусов».</span>
+              </span>
+            </div>
             <input id="integration-name" name="name" maxlength="200" required>
           </div>
           <div class="form-field form-field-wide">
-            <label class="field-label" for="integration-description">Назначение</label>
+            <div class="field-caption">
+              <label class="field-label" for="integration-description">Назначение</label>
+              <span class="field-tip">
+                <button class="field-tip-trigger" type="button" aria-label="Подсказка: Назначение" aria-describedby="integration-description-tip">?</button>
+                <span class="field-tooltip" id="integration-description-tip" role="tooltip">Кратко опишите, с какими задачами помогает система. Например, «Принимает поручения по поиску в базе знаний».</span>
+              </span>
+            </div>
             <textarea id="integration-description" name="description" rows="3" maxlength="4000" required></textarea>
           </div>
           <div class="form-field">
-            <label class="field-label" for="integration-slug">Идентификатор (слаг)</label>
+            <div class="field-caption">
+              <label class="field-label" for="integration-slug">Идентификатор (слаг)</label>
+              <span class="field-tip">
+                <button class="field-tip-trigger" type="button" aria-label="Подсказка: Идентификатор (слаг)" aria-describedby="integration-slug-tip">?</button>
+                <span class="field-tooltip" id="integration-slug-tip" role="tooltip">По этому идентификатору команды ботов находят систему. Например, status-api. Точки и пробелы заменяются на дефисы.</span>
+              </span>
+            </div>
             <input id="integration-slug" name="slug" maxlength="64" pattern="[a-z0-9][a-z0-9_\-]{0,63}" placeholder="status-api">
-            <p class="field-help">Идентификатор для команд ботов. Можно изменить при редактировании, но команды, привязанные к старому слагу, перестанут находить систему. Точки и пробелы заменяются на дефисы.</p>
           </div>
           <div class="form-field">
-            <label class="field-label" for="integration-protocol">Протокол исходящих запросов</label>
+            <div class="field-caption">
+              <label class="field-label" for="integration-protocol">Протокол исходящих запросов</label>
+              <span class="field-tip">
+                <button class="field-tip-trigger" type="button" aria-label="Подсказка: Протокол исходящих запросов" aria-describedby="integration-protocol-tip">?</button>
+                <span class="field-tooltip" id="integration-protocol-tip" role="tooltip">Выберите REST для вызовов API, например получения статуса. Выберите A2A для поручений внешним исполнителям.</span>
+              </span>
+            </div>
             <select id="integration-protocol" name="protocol">
               <option value="">Прежнее подключение</option>
               <option value="rest">REST</option>
@@ -260,55 +305,35 @@
             <p id="integration-protocol-impact" class="notice warning" role="status" hidden></p>
           </div>
           <div class="form-field form-field-wide">
-            <label class="field-label" id="integration-url-label" for="integration-outbound-url">Адрес API</label>
-            <input id="integration-outbound-url" name="outbound_url" type="url" maxlength="2048" placeholder="https://api.example.org/v1">
-            <p id="integration-url-help" class="field-help"></p>
-          </div>
-          <div class="form-field">
-            <label class="field-label" for="integration-auth">Тип авторизации</label>
-            <select id="integration-auth" name="outbound_auth_type" required>
-              <option value="none">Без авторизации</option>
-              <option value="bearer">Bearer</option>
-              <option value="api_key">API-ключ (X-API-Key)</option>
-              <option value="token">Authorization: Token</option>
-              <option value="basic">Basic</option>
-            </select>
-          </div>
-          <div class="form-field" id="integration-outbound-token-field" hidden>
-            <label class="field-label" id="integration-outbound-token-label" for="integration-outbound-token">Токен</label>
-            <input id="integration-outbound-token" name="outbound_token" type="password" maxlength="4096" autocomplete="new-password">
-            <p id="integration-outbound-token-help" class="field-help" hidden>Оставьте пустым, чтобы сохранить учётные данные.</p>
-          </div>
-          <div class="form-field form-field-wide" id="integration-basic" hidden>
-            <div class="two-fields">
-              <label class="field-label">Логин<input name="basic_login" type="text" maxlength="512" autocomplete="off"></label>
-              <label class="field-label">Пароль<input name="basic_password" type="password" maxlength="3583" autocomplete="new-password"></label>
+            <div class="field-caption">
+              <label class="field-label" for="integration-outbound-url" id="integration-url-label">Адрес API</label>
+              <span class="field-tip">
+                <button class="field-tip-trigger" type="button" aria-label="Подсказка: Адрес API" id="integration-url-tip-trigger" aria-describedby="integration-outbound-url-tip">?</button>
+                <span class="field-tooltip" id="integration-outbound-url-tip" role="tooltip">Базовый адрес API. Например, https://api.example.org/v1.</span>
+              </span>
             </div>
-            <p id="integration-basic-help" class="field-help"></p>
+            <input id="integration-outbound-url" name="outbound_url" type="url" maxlength="2048" placeholder="https://api.example.org/v1">
           </div>
-          <details id="integration-a2a-source-field" class="form-field-wide integration-log">
-            <summary>Подтверждения и уточнения (настройки A2A)</summary>
-            <p class="field-help">Эти настройки применяются и к поручениям выбранному A2A-агенту. Для передачи ответов требуется авторизация Bearer.</p>
-            <label class="field-label" for="integration-a2a-source">Идентификатор источника поручений</label>
-            <input id="integration-a2a-source" name="a2a_source" type="text" maxlength="97" autocomplete="off" placeholder="gateway-prod">
-            <p class="field-help">Заполните, если принимающий API требует заголовок X-Assignment-Connector.</p>
+          <div class="field-caption form-field-wide">
             <label class="check-label">
-              <input type="checkbox" name="a2a_confirmation_enabled"> Запрашивать подтверждение операций в BotX
+              <input type="checkbox" name="verify_tls" checked> Проверять сертификат TLS
             </label>
-            <p class="field-help">Portal должен поддерживать подтверждения для выбранного маршрута A2A.</p>
-            <label class="check-label">
-              <input type="checkbox" name="a2a_input_enabled"> Запрашивать текстовые уточнения в BotX
-            </label>
-            <p class="field-help">Включайте после обновления Portal до версии с поддержкой уточнений A2A.</p>
-          </details>
-          <label class="check-label form-field-wide">
-            <input type="checkbox" name="verify_tls" checked> Проверять сертификат TLS внешней системы
-          </label>
+            <span class="field-tip">
+              <button class="field-tip-trigger" type="button" aria-label="Подсказка: Проверять сертификат TLS" aria-describedby="integration-tls-tip">?</button>
+              <span class="field-tooltip" id="integration-tls-tip" role="tooltip">Проверяет сертификат сервера при HTTPS-запросах. Для обычного HTTPS оставьте проверку включённой.</span>
+            </span>
+          </div>
           <fieldset class="route-settings form-field-wide">
-            <legend>Входящие уведомления через BotX</legend>
-            <p class="field-help">Добавьте маршруты, по которым эта система сможет отправлять уведомления. Для исходящих запросов бота маршруты не требуются.</p>
-            <div id="integration-routes" class="data-list"></div>
-            <button class="button button-quiet" type="button" id="add-integration-route">Добавить BotX</button>
+            <legend>
+              <span class="field-caption">
+                Уведомления через BotX
+                <span class="field-tip">
+                  <button class="field-tip-trigger" type="button" aria-label="Подсказка: Уведомления через BotX" aria-describedby="integration-routes-tip">?</button>
+                  <span class="field-tooltip" id="integration-routes-tip" role="tooltip">Отметьте подключения, через которые система сможет отправлять уведомления в eXpress. Для нового маршрута доступны все чаты выбранного BotX.</span>
+                </span>
+              </span>
+            </legend>
+            <div id="integration-routes" class="notification-route-options"></div>
           </fieldset>
           <p class="create-error" role="alert" hidden></p>
           <div class="form-actions modal-actions">
@@ -332,7 +357,7 @@
           <div class="form-field form-field-wide">
             <label class="field-label" for="a2a-target-description">Описание возможностей</label>
             <textarea id="a2a-target-description" name="description" rows="4" maxlength="1500" required></textarea>
-            <p class="field-help">По этому описанию модель выбирает исполнителя. Укажите, какие задачи ему стоит поручать. Адрес и Bearer-токен агент наследует от системы.</p>
+            <p class="field-help">По этому описанию модель выбирает исполнителя. Укажите, какие задачи ему стоит поручать. Доступ настраивается у внутреннего бота.</p>
           </div>
           <p class="create-error" role="alert" hidden></p>
           <div class="form-actions modal-actions"><button class="button button-quiet" type="button" data-close-dialog>Отмена</button><button class="button button-primary" type="submit">Сохранить</button></div>
@@ -400,19 +425,14 @@
             <input id="agent-name" name="name" maxlength="200" required>
           </div>
           <div class="form-field">
-            <label class="field-label" for="agent-internal-bot">Внутренний бот</label>
-            <select id="agent-internal-bot" name="internal_bot_id"></select>
-            <p class="field-help">Можно выбрать бота сейчас или привязать агента позже.</p>
-          </div>
-          <div class="form-field">
             <label class="field-label" for="agent-llm">LLM</label>
             <select id="agent-llm" name="llm_id"></select>
             <p class="field-help">Чтобы запустить агента, выберите сохранённое LLM-подключение.</p>
           </div>
           <fieldset class="route-settings form-field-wide">
             <legend>Исполнители A2A</legend>
-            <label id="agent-legacy-a2a" class="check-label" hidden>
-              <input type="checkbox" name="legacy_a2a"> Использовать прежнюю настройку A2A
+            <label id="agent-default-a2a" class="check-label" hidden>
+              <input type="checkbox" name="default_a2a"> Использовать систему бота по умолчанию
             </label>
             <div id="agent-a2a-targets" class="a2a-target-options"></div>
             <p class="field-help">Модель получает имена и описания выбранных исполнителей и может назначить одного на поручение.</p>
@@ -441,11 +461,11 @@
         </form>
       </dialog>
       <dialog id="grant-dialog" class="panel create-dialog" aria-labelledby="grant-dialog-heading">
-        <div class="panel-heading"><div><h2 id="grant-dialog-heading">Выдать доступ</h2><p>Доступ распространяется на личный чат. Правила команд и упоминаний в группах задаются отдельно.</p></div></div>
+        <div class="panel-heading"><div><h2 id="grant-dialog-heading">Выдать доступ</h2></div></div>
         <form id="grant-form" class="bot-form">
           <div class="form-field">
             <label class="field-label" for="grant-identity-type">Тип идентификатора</label>
-            <p id="grant-connection-help" class="field-help" hidden>На доступном подключении BotX появится поиск по Email и AD. Сейчас можно указать HUID.</p>
+            <p id="grant-connection-help" class="field-help" hidden>Без подключения BotX укажите HUID.</p>
             <select id="grant-identity-type" name="identity_type" required>
               <option value="email">Email</option>
               <option value="ad">AD аккаунт</option>
@@ -463,7 +483,7 @@
           <p class="create-error" role="alert" hidden></p>
           <div class="form-actions modal-actions">
             <button class="button button-quiet" type="button" data-close-dialog>Отмена</button>
-            <button class="button button-primary" type="submit">Разрешить личный чат</button>
+            <button class="button button-primary" type="submit">Выдать доступ</button>
           </div>
         </form>
       </dialog>
@@ -476,13 +496,6 @@
         </div>
         <p class="field-help">Передавайте API-ключ в заголовке <code>X-API-Key</code>. Полное значение ключа можно скопировать сразу после выпуска.</p>
         <div class="form-field">
-          <label class="field-label" for="token-purpose">Назначение</label>
-          <select id="token-purpose">
-            <option value="notification">Уведомления и сообщения</option>
-            <option value="assignment_events">События поручений (Копатыч)</option>
-          </select>
-        </div>
-        <div class="form-field" id="token-bot-field">
           <label class="field-label" for="token-bot">Ограничить маршрутом BotX</label>
           <select id="token-bot"></select>
           <p id="token-scope-help" class="field-help"></p>
@@ -566,9 +579,9 @@
       <template id="help-integrations">
         <section>
           <h3>Запросить внешнее API из бота</h3>
-          <p>Сохраните HTTP- или HTTPS-адрес и настройки авторизации в карточке системы. Выберите эту систему в настройках внутреннего бота или ссылайтесь на её слаг в командах шаблона. Шаблон бота определяет, когда отправлять запрос и как обработать ответ.</p>
-          <p>Системы типа A2A принимают поручения агентов: добавьте в их карточке исполнителей — исполнители используют адрес и авторизацию системы.</p>
-          <p>Кнопка «Проверить TCP-порт» проверяет сетевой путь к порту из адреса. «Проверить HTTP API» отправляет HEAD на сохранённый адрес. По умолчанию используется 80 для HTTP и 443 для HTTPS.</p>
+          <p>Сохраните адрес API в карточке системы. В карточке бота нажмите «Внешний доступ», выберите систему и способ авторизации. Систему по умолчанию можно указать в дополнительных настройках доступа. Команды шаблона могут обращаться к конкретной системе по её слагу. Шаблон бота определяет, когда отправлять запрос и как обработать ответ.</p>
+          <p>Системы типа A2A принимают поручения агентов: добавьте в их карточке исполнителей — исполнители используют адрес системы и доступ бота.</p>
+          <p>Нажмите «Проверить подключение» в карточке системы, чтобы запустить обе проверки. HTTP-проверка отправляет HEAD без авторизации, а TCP-проверка проверяет доступность порта.</p>
         </section>
         <section>
           <h3>Отправить уведомление</h3>
@@ -627,7 +640,7 @@
             <li><strong>LLM-подключение</strong>: адрес API, тип (OpenAI-совместимый или LiteLLM), токен и имя модели. Кнопка «Проверить модель» отправляет короткий запрос через тот же адаптер, которым пользуется агент; ответ 429 считается доступностью — маршрут, модель и ключ действительны.</li>
             <li><strong>Агент</strong>: выберите LLM, вставьте промпт и сохраните. Бота можно выбрать сразу или позже.</li>
             <li><strong>Внутренний бот</strong>: в его карточке выберите агента в поле «Агент для текста». Один агент привязывается к одному боту.</li>
-            <li>Добавьте исполнителей в карточку внешней системы типа A2A и выберите доступных в карточке агента. Шлюз опрашивает адрес поручения с тем же Bearer-токеном системы, а слаг выбранного исполнителя передаётся в поле <code>agent</code>.</li>
+            <li>Добавьте исполнителей в карточку внешней системы типа A2A и выберите доступных в карточке агента. Шлюз опрашивает адрес поручения с тем же Bearer-токеном доступа бота, а слаг выбранного исполнителя передаётся в поле <code>agent</code>.</li>
           </ol>
           <p>Если подключение не выбрано, в журнале агента появится ошибка настройки.</p>
         </section>

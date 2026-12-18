@@ -13,6 +13,7 @@ from sqlalchemy.ext.compiler import compiles
 from gateway import db, main
 from gateway.backend.integrations import HandlerRequest
 from gateway.backend.models import (
+    BotSystemAccess,
     Agent,
     Base,
     Bot,
@@ -44,14 +45,14 @@ async def work_world(monkeypatch, tmp_path):
         system = NotificationIntegration(
             name="Portal", description="", protocol="a2a",
             outbound_url="https://portal.test/api/v1/a2a/tasks",
-            outbound_auth_type="bearer", outbound_token="portal-token",
-            a2a_source="clouds:express", verify_tls=True,
+            verify_tls=True,
         )
         session.add_all([system, Bot(
             id=bot_id, name="Work", cts_url="https://cts.test", secret_key="bot-secret",
         )])
         await session.flush()
         internal = InternalBot(
+            accesses=[BotSystemAccess(system_id=system.id, auth_type="bearer", token="portal-token")],
             name="Work", template_id="change-management", botx_id=bot_id,
             external_system_id=system.id,
         )
@@ -59,7 +60,7 @@ async def work_world(monkeypatch, tmp_path):
         await session.flush()
         agent = Agent(
             name="Agent", internal_bot_id=internal.id,
-            external_system_id=system.id, prompt="",
+            prompt="",
         )
         session.add(agent)
     async with sessions() as session:
@@ -163,7 +164,11 @@ async def test_start_validates_the_bot_and_template(work_world):
 async def test_start_requires_a_verified_a2a_connection(work_world, updates, detail):
     async with work_world.sessions.begin() as session:
         for key, value in updates.items():
-            setattr(await session.get(NotificationIntegration, work_world.system.id), key, value)
+            if key in ("outbound_auth_type", "outbound_token"):
+                bot = await session.get(InternalBot, work_world.internal.id)
+                setattr(bot.accesses[0], key.removeprefix("outbound_"), value)
+            else:
+                setattr(await session.get(NotificationIntegration, work_world.system.id), key, value)
     with pytest.raises(HTTPException) as failure:
         await work_requests.start(start_request(), work_world.token)
     assert failure.value.status_code == 409
@@ -218,17 +223,17 @@ async def test_start_creates_the_chat_job_and_reuses_the_launch(work_world, monk
     assert conflict.value.status_code == 409
 
 
-async def test_outbound_route_prefers_the_agent_system(work_world):
+async def test_outbound_route_uses_the_bot_system(work_world):
     other = NotificationIntegration(
         name="Agent portal", description="", protocol="a2a",
         outbound_url="https://agent.test/api/v1/a2a/tasks",
-        outbound_auth_type="bearer", outbound_token="agent-token",
-        a2a_source="clouds:express",
     )
     async with work_world.sessions.begin() as session:
         session.add(other)
         await session.flush()
-        (await session.get(Agent, work_world.agent.id)).external_system_id = other.id
+        bot = await session.get(InternalBot, work_world.internal.id)
+        bot.external_system_id = other.id
+        bot.accesses.append(BotSystemAccess(system_id=other.id, auth_type="bearer", token="agent-token"))
     async with work_world.sessions() as session:
         internal = await session.get(InternalBot, work_world.internal.id)
         system_id, url = await work_requests._outbound_route(session, internal)
@@ -238,7 +243,6 @@ async def test_outbound_route_prefers_the_agent_system(work_world):
 async def test_outbound_route_rejects_an_agent_without_a_system(work_world):
     async with work_world.sessions.begin() as session:
         (await session.get(InternalBot, work_world.internal.id)).external_system_id = None
-        (await session.get(Agent, work_world.agent.id)).external_system_id = None
     async with work_world.sessions() as session:
         internal = await session.get(InternalBot, work_world.internal.id)
         with pytest.raises(HTTPException) as failure:

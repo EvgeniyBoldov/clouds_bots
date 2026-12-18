@@ -17,7 +17,6 @@ from ..backend.models import (
 )
 from ..schemas import (
     ExternalA2ARequest,
-    IntegrationAccessRequest,
     IntegrationTokenRequest,
     JournalQuery,
     NotificationIntegrationRequest,
@@ -34,8 +33,6 @@ from ..services.integrations import (
     replace_notification_routes,
     save_external_a2a_agent,
     save_system_connection,
-    validate_a2a_connection,
-    validate_outbound_credentials,
 )
 
 router = APIRouter()
@@ -101,11 +98,6 @@ async def list_notification_integrations():
                 "routes": [],
                 "a2a_agents": [],
                 "outbound_url": row.outbound_url,
-                "outbound_auth_type": row.outbound_auth_type,
-                "outbound_token_set": bool(row.outbound_token),
-                "a2a_source": row.a2a_source,
-                "a2a_confirmation_enabled": row.a2a_confirmation_enabled,
-                "a2a_input_enabled": row.a2a_input_enabled,
                 "verify_tls": row.verify_tls,
             })
             if token:
@@ -137,7 +129,7 @@ async def list_notification_integrations():
 async def create_notification_integration(req: NotificationIntegrationRequest):
     async with db.Session.begin() as session:
         row = NotificationIntegration(
-            name=req.name, description=req.description, outbound_auth_type="none"
+            name=req.name, description=req.description
         )
         session.add(row)
         await save_system_connection(session, row, req)
@@ -159,25 +151,6 @@ async def update_notification_integration(
         if req.routes is not None:
             await replace_notification_routes(session, row.id, req.routes)
     return {"id": row.id}
-
-
-@router.patch(
-    _INTEGRATIONS_URL + "/{integration_id}/access-token",
-    dependencies=[Depends(authorized)],
-    status_code=204,
-)
-async def set_integration_access(
-    integration_id: NotificationPathId, req: IntegrationAccessRequest
-):
-    token = validate_outbound_credentials(req.outbound_auth_type, req.outbound_token)
-    async with db.Session.begin() as session:
-        row = await session.get(NotificationIntegration, integration_id, with_for_update=True)
-        if row is None:
-            raise HTTPException(404, "Внешняя система не найдена.")
-        row.outbound_auth_type = req.outbound_auth_type
-        row.outbound_token = token
-        validate_a2a_connection(row)
-    return Response(status_code=204)
 
 
 @router.delete(

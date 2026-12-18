@@ -61,7 +61,6 @@ class Settings(BaseSettings):
     # Read only by historical Alembic revision 0019 when backfilling saved connections.
     kopatych_connector_id: str = "express"
     kopatych_timezone: str = "Europe/Moscow"
-    kopatych_delivery_mode: Literal["push", "poll"] = "poll"
     agent_llm_verify_tls: bool | None = None
     agent_llm_check_max_retries: int = Field(default=3, ge=0, le=10)
     agent_llm_max_attempts: int = Field(default=3, ge=1, le=10)

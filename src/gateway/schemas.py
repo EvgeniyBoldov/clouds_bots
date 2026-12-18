@@ -15,6 +15,7 @@ from pydantic import (
     ConfigDict,
     Field,
     SecretStr,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -24,6 +25,7 @@ from .backend.integrations import (
     EXTERNAL_SLUG_PATTERN,
     ExternalAuthType,
     ExternalProtocol,
+    api_key_header,
 )
 
 
@@ -67,24 +69,46 @@ class BotTestMessageRequest(BaseModel):
     reply_to: uuid.UUID | None = None
 
 
-class InternalBotRequest(BaseModel):
+class BotAccessRequest(BaseModel):
+    system_id: int = Field(gt=0)
+    auth_type: ExternalAuthType
+    auth_header_name: str | None = None
+    token: SecretStr | None = None
+    source: str | None = Field(default=None, pattern=A2A_SOURCE_PATTERN)
+    enabled: bool = True
+
+    @field_validator("auth_header_name")
+    @classmethod
+    def validate_header(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is not None:
+            if info.data.get("auth_type") != "api_key":
+                raise ValueError("Имя заголовка задаётся для авторизации API-ключом.")
+            api_key_header(value)
+        return value
+
+
+class InternalBotAccessRequest(BaseModel):
+    accesses: list[BotAccessRequest] | None = None
+    external_system_id: int | None = Field(default=None, ge=1, le=2_147_483_647)
+
+
+class InternalBotRequest(InternalBotAccessRequest):
+    a2a_confirmation_enabled: bool | None = None
+    a2a_input_enabled: bool | None = None
     name: str = Field(min_length=1, max_length=200)
     template_id: str = Field(min_length=1, max_length=64)
     groups_enabled: bool = True
     # Accepted for older API clients; history follows groups_enabled.
     group_history_enabled: bool = True
     botx_id: uuid.UUID | None = None
-    external_system_id: int | None = Field(default=None, ge=1, le=2_147_483_647)
     # The agent that thinks for this bot ("brain"); one agent per bot and one bot per agent.
     agent_id: int | None = Field(default=None, ge=1, le=2_147_483_647)
 
 
 class AgentRequest(BaseModel):
     name: str = Field(min_length=1, max_length=200)
-    # None until the agent is attached to a bot (from here or from the bot's dialog).
-    internal_bot_id: uuid.UUID | None = None
+    model_config = {"extra": "forbid"}
     llm_id: int | None = Field(default=None, ge=1, le=2_147_483_647)
-    external_system_id: int | None = Field(default=None, ge=1, le=2_147_483_647)
     a2a_target_ids: list[int] | None = Field(default=None, max_length=20)
     prompt: str | None = Field(default=None, min_length=1, max_length=200_000)
     expected_revision: int | None = Field(default=None, ge=1)
@@ -151,10 +175,10 @@ class BotXBindingRequest(BaseModel):
 
 
 class BotXUpdateRequest(BaseModel):
+    internal_bot_id: uuid.UUID | None = None
     name: str = Field(min_length=1, max_length=200)
     cts_url: AnyHttpUrl | None = None
     secret_key: str | None = Field(default=None, min_length=1, max_length=4096)
-    internal_bot_id: uuid.UUID | None = None
 
 
 class BotXSecretKeyRequest(BaseModel):
@@ -162,8 +186,8 @@ class BotXSecretKeyRequest(BaseModel):
 
 
 class GrantRequest(BaseModel):
-    bot_id: uuid.UUID | None = None
     internal_bot_id: uuid.UUID | None = None
+    bot_id: uuid.UUID | None = None
     identity_type: Literal["email", "ad", "huid"]
     identity: str = Field(min_length=1, max_length=320)
     ad_domain: str | None = Field(default=None, max_length=255)
@@ -200,18 +224,14 @@ class NotificationRouteInput(NotificationRouteRequest):
 
 
 class NotificationIntegrationRequest(BaseModel):
+    model_config = {"extra": "forbid"}
     name: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1, max_length=4000)
     slug: str | None = Field(default=None, pattern=EXTERNAL_SLUG_PATTERN)
     protocol: ExternalProtocol | None = None
     routes: list[NotificationRouteInput] | None = Field(default=None, max_length=100)
     outbound_url: AnyHttpUrl | None = None
-    outbound_auth_type: ExternalAuthType = "none"
-    outbound_token: SecretStr | None = None
     verify_tls: bool = True
-    a2a_source: str | None = Field(default=None, pattern=A2A_SOURCE_PATTERN)
-    a2a_confirmation_enabled: bool = False
-    a2a_input_enabled: bool = False
     # Confirms deleting the system's A2A agents when the protocol leaves A2A.
     delete_a2a_agents: bool = False
 
@@ -238,20 +258,9 @@ class NotificationIntegrationRequest(BaseModel):
         return value
 
 
-class IntegrationAccessRequest(BaseModel):
-    outbound_auth_type: ExternalAuthType
-    outbound_token: SecretStr | None = None
-
-
 class IntegrationTokenRequest(BaseModel):
     bot_id: uuid.UUID | None = None
-    purpose: Literal["notification", "assignment_events", "a2a_results"] = "notification"
-
-    @model_validator(mode="after")
-    def validate_scope(self):
-        if self.purpose != "notification" and self.bot_id is not None:
-            raise ValueError(f"{self.purpose} tokens are scoped to the external system")
-        return self
+    purpose: Literal["notification"] = "notification"
 
 
 class MessageContent(BaseModel):

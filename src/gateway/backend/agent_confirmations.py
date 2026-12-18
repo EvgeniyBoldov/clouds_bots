@@ -172,7 +172,7 @@ async def admit_a2a_reply(session_factory, request: HandlerRequest) -> str | Non
             AgentTask.task_id == question.task_id,
         ).with_for_update())
         route = (await session.execute(select(
-            Agent.id, func.coalesce(Agent.external_system_id, InternalBot.external_system_id),
+            Agent.id, InternalBot.external_system_id,
         ).select_from(InternalBot).join(Agent, Agent.internal_bot_id == InternalBot.id).join(
             AgentConversation, AgentConversation.agent_id == Agent.id,
         ).where(
@@ -190,7 +190,6 @@ async def admit_a2a_reply(session_factory, request: HandlerRequest) -> str | Non
                         AgentA2ATarget.agent_id == agent_id,
                         ExternalA2AAgent.id == task.a2a_target["id"],
                         ExternalA2AAgent.slug == task.a2a_target.get("slug"),
-                        ExternalA2AAgent.endpoint.is_(None),
                     ))
         if (
             task is None or task.status != "submitted" or task.pass_id is None

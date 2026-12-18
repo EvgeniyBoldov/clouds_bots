@@ -14,7 +14,7 @@ from .. import db
 from ..backend import credential_trace, secrets
 from ..backend.a2a import a2a_tasks_url
 from ..backend.a2a_run_token import RunCredentialError, build_task_credentials, normalize_entry
-from ..backend.integrations import HandlerRequest
+from ..backend.integrations import HandlerRequest, bot_connection
 from ..backend.models import (
     Agent,
     Bot,
@@ -59,11 +59,12 @@ def public_status(work: WorkRequest) -> dict:
 
 async def _outbound_route(session, internal: InternalBot) -> tuple[int, str]:
     agent = await session.scalar(select(Agent).where(Agent.internal_bot_id == internal.id))
-    system_id = (agent.external_system_id or internal.external_system_id) if agent else None
+    system_id = internal.external_system_id if agent else None
     system = await session.get(NotificationIntegration, system_id) if system_id else None
+    connection = await bot_connection(session, system, internal.id)
     if (
         not system or system.protocol != "a2a" or not system.outbound_url
-        or system.outbound_auth_type != "bearer" or not system.outbound_token
+        or not connection or connection.auth_type != "bearer" or not connection.token
     ):
         raise HTTPException(409, "Configure a Bearer A2A connection for the work bot's agent")
     try:

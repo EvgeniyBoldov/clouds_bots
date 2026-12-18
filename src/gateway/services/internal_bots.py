@@ -13,11 +13,13 @@ from ..backend.models import (
     Agent,
     Bot,
     BotTestChat,
+    BotSystemAccess,
     InternalBot,
     NotificationIntegration,
 )
 from ..bots.base import command_backend_id, get_template
-from ..schemas import InternalBotRequest
+from ..schemas import InternalBotAccessRequest, InternalBotRequest
+from .integrations import validate_outbound_credentials
 
 
 def internal_bot_info(record: InternalBot, agent: Agent | None = None) -> dict:
@@ -27,6 +29,13 @@ def internal_bot_info(record: InternalBot, agent: Agent | None = None) -> dict:
         "template_id": command_backend_id(record.template_id),
         "botx_id": record.botx_id,
         "groups_enabled": record.groups_enabled,
+        "a2a_confirmation_enabled": bool(record.a2a_confirmation_enabled),
+        "a2a_input_enabled": bool(record.a2a_input_enabled),
+        "accesses": [
+            dict(system_id=item.system_id, auth_type=item.auth_type, enabled=item.enabled,
+                 auth_header_name=item.auth_header_name, source=item.source, token_set=bool(item.token))
+            for item in record.accesses
+        ],
         "group_history_enabled": record.groups_enabled,
         "external_system_id": record.external_system_id,
         "agent_id": agent.id if agent else None,
@@ -61,6 +70,35 @@ async def validate_internal_bot_connection(
 async def update_internal_bot_system(
     session, record: InternalBot, req: InternalBotRequest
 ):
+    for field in ("a2a_confirmation_enabled", "a2a_input_enabled"):
+        if field in req.model_fields_set:
+            setattr(record, field, getattr(req, field))
+    await update_internal_bot_accesses(session, record, req)
+
+
+async def update_internal_bot_accesses(
+    session, record: InternalBot, req: InternalBotAccessRequest
+):
+    current = {item.system_id: item for item in record.accesses}
+    seen = set()
+    for data in req.accesses or []:
+        if data.system_id in seen:
+            raise HTTPException(422, "Повторяющийся доступ к системе.")
+        seen.add(data.system_id)
+        system = await session.get(NotificationIntegration, data.system_id)
+        if not system or not system.outbound_url:
+            raise HTTPException(422, "Укажите систему с адресом API.")
+        item = current.get(data.system_id)
+        if not item:
+            item = BotSystemAccess(system_id=data.system_id)
+            record.accesses.append(item)
+        if data.token is not None or item.auth_type != data.auth_type:
+            item.token = validate_outbound_credentials(data.auth_type, data.token)
+        item.auth_type = data.auth_type
+        if data.auth_type != "api_key" or "auth_header_name" in data.model_fields_set:
+            item.auth_header_name = data.auth_header_name
+        item.source = data.source
+        item.enabled = data.enabled
     if "external_system_id" not in req.model_fields_set:
         return
     if req.external_system_id is not None and not await session.get(

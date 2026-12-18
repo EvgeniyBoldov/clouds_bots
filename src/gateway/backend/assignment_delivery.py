@@ -4,10 +4,8 @@ from __future__ import annotations
 import asyncio
 from uuid import UUID
 
-from fastapi import HTTPException
-from sqlalchemy import select
 
-from .models import AssignmentEvent, Bot, Job, KopatychRun
+from .models import AssignmentEvent, Bot, KopatychRun
 from .portal import QUESTIONS, TERMINAL, AssignmentCallback, PortalEvent, _uuid
 from .test_chat import save_reply
 
@@ -34,39 +32,6 @@ def _content(event: PortalEvent) -> str | None:
     if event.kind in {"waiting_timer", "running", "progress"}:
         return event.payload.get("content") or event.payload.get("text")
     raise ValueError(f"Unsupported portal event kind: {event.kind}")
-
-
-async def enqueue_assignment_event(
-    session, system_id: int, event: AssignmentCallback, *, bot_scope: UUID | None = None,
-) -> None:
-    run = await session.scalar(select(KopatychRun).where(
-        KopatychRun.external_system_id == system_id, KopatychRun.run_id == event.run_id,
-    ).with_for_update())
-    if run is None:
-        raise HTTPException(409, detail={"code": "binding_pending"})
-    if bot_scope is not None and run.bot_id != bot_scope:
-        raise HTTPException(404, detail={"code": "run_not_found"})
-    if run.delivery_mode != "push":
-        raise HTTPException(409, detail={"code": "delivery_mode_conflict"})
-    payload = event.model_dump(mode="json")
-    previous = await session.get(AssignmentEvent, (run.request_id, event.event_id))
-    if previous:
-        if previous.payload != payload:
-            raise HTTPException(409, detail={"code": "event_conflict"})
-        return
-    if run.terminal:
-        raise HTTPException(409, detail={"code": "assignment_closed"})
-    if event.sequence != run.callback_sequence + 1:
-        raise HTTPException(409, detail={"code": "sequence_gap", "expected_sequence": run.callback_sequence + 1})
-    session.add(AssignmentEvent(
-        request_id=run.request_id, event_id=event.event_id, sequence=event.sequence, payload=payload,
-    ))
-    session.add(Job(bot_id=run.transport_bot_id, chat_id=run.chat_id, payload=_assignment_job_payload(
-        run, event.event_id, event.kind, _callback_text(event),
-    )))
-    run.callback_sequence = event.sequence
-    run.status = event.status
-    run.terminal = event.kind == "final"
 
 
 def _event_key(payload: dict) -> tuple[UUID, UUID]:

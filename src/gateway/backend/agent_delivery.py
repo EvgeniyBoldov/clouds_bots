@@ -43,7 +43,7 @@ from .agent_locks import _locked_action, dialog_binding_matches
 from .agent_passes import target_label
 from .chats import lock_chat
 from .config import settings
-from .integrations import ExternalSystem
+from .integrations import ExternalSystem, bot_connection
 from .models import (
     Agent,
     AgentAction,
@@ -292,32 +292,23 @@ async def _task_client(session_factory, task_id: str, endpoint: str | None = Non
                 system = await session.get(NotificationIntegration, target.integration_id)
         elif task and task.external_system_id:
             system = await session.get(NotificationIntegration, task.external_system_id)
+        resolved = await bot_connection(session, system, task.internal_bot_id) if system else None
     if task is None:
         raise TaskSubmissionRejected("task_missing", "Поручение больше не существует.", 404)
     if task.a2a_target is not None:
         if target is None or system is None or target.integration_id != task.external_system_id:
             raise TaskSubmissionRejected("a2a_target_unavailable", "Маршрут выбранного агента A2A больше не доступен.", 404)
-        if task.a2a_target.get("shared_connection"):
-            if system.protocol != "a2a" or target.endpoint is not None:
-                raise TaskSubmissionRejected("a2a_target_unavailable", "Внешняя система агента A2A больше не доступна.", 404)
-            if (task.status == "pending" or task.allow_confirmation or task.allow_input) and (
-                not target.slug or target.slug != task.a2a_target.get("slug")
-            ):
-                raise TaskSubmissionRejected("a2a_target_unavailable", "Слаг выбранного агента A2A изменился.", 404)
-            connection = ExternalSystem.from_record(system)
-        else:
-            connection = ExternalSystem(
-                target.integration_id, target.name, target.endpoint, "bearer", target.token,
-                verify_tls=system.verify_tls, source=target.a2a_source,
-                a2a_confirmation_enabled=system.a2a_confirmation_enabled,
-                a2a_input_enabled=system.a2a_input_enabled,
-            ) if target.endpoint else None
+        if system.protocol != "a2a" or target.slug != task.a2a_target.get("slug"):
+            raise TaskSubmissionRejected("a2a_target_unavailable", "Исполнитель A2A изменился.", 404)
+        connection = resolved
         if connection is None:
             raise TaskSubmissionRejected("a2a_target_unavailable", "Адрес приёма поручения A2A изменился.", 404)
     elif system and system.protocol != "rest" and system.outbound_url:
-        connection = ExternalSystem.from_record(system)
+        connection = resolved
     else:
         raise TaskSubmissionRejected("portal_not_configured", "Внешняя система A2A не настроена для этого поручения.", 404)
+    if connection is None:
+        raise TaskSubmissionRejected("portal_not_configured", "Настройте доступ бота к системе.", 422)
     if task.confirmation_bearer is not None:
         connection = replace(connection, auth_type="bearer", _token=task.confirmation_bearer)
     try:
