@@ -123,6 +123,10 @@
             <label class="field-label" for="bot-name">Название</label>
             <input id="bot-name" name="name" maxlength="200" autocomplete="organization-title" required>
           </div>
+          <div class="form-field">
+            <label class="field-label" for="bot-name-slug">Слаг для API</label>
+            <input id="bot-name-slug" name="slug" maxlength="64" pattern="[a-z0-9][a-z0-9_\-]{0,63}" placeholder="Например, podderzhka">
+          </div>
           <p class="create-error" role="alert" hidden></p>
           <div class="form-actions modal-actions">
             <button class="button button-quiet" type="button" data-close-dialog>Отмена</button>
@@ -169,6 +173,10 @@
           <div class="form-field form-field-wide">
             <div class="field-caption"><label class="field-label" for="internal-name">Название</label><span class="field-tip"><button class="field-tip-trigger" type="button" aria-label="Подсказка: Название" aria-describedby="internal-name-tip">?</button><span class="field-tooltip" id="internal-name-tip" role="tooltip">Имя бота в админке. Например, «Поддержка сотрудников».</span></span></div>
             <input id="internal-name" name="name" maxlength="200" required>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="internal-name-slug">Слаг для API</label>
+            <input id="internal-name-slug" name="slug" maxlength="64" pattern="[a-z0-9][a-z0-9_\-]{0,63}" placeholder="Например, podderzhka">
           </div>
           <div class="form-field form-field-wide">
             <div class="field-caption"><label class="field-label" for="internal-botx">Подключение BotX</label><span class="field-tip"><button class="field-tip-trigger" type="button" aria-label="Подсказка: Подключение BotX" aria-describedby="internal-botx-tip">?</button><span class="field-tooltip" id="internal-botx-tip" role="tooltip">Через это подключение бот получает сообщения из eXpress. Выберите нужного бота eXpress или «Без подключения» для тестирования в админке.</span></span></div>
@@ -495,9 +503,7 @@
         </div>
         <p class="field-help">Передавайте API-ключ в заголовке <code>X-API-Key</code>. Полное значение ключа можно скопировать сразу после выпуска.</p>
         <div class="form-field">
-          <label class="field-label" for="token-bot">Ограничить маршрутом BotX</label>
-          <select id="token-bot"></select>
-          <p id="token-scope-help" class="field-help"></p>
+          <p class="field-help">Ключ определяет внешнюю систему. Бот указывается в запросе.</p>
         </div>
         <div id="issued-token-result" class="form-field" hidden>
           <label class="field-label" for="issued-token">API-ключ</label>
@@ -584,20 +590,19 @@
         </section>
         <section>
           <h3>Отправить уведомление</h3>
-          <p>Выпустите API-ключ для системы — рекомендуемый ключ привязан к одному маршруту BotX. Доставка идёт только в личный чат пользователя с ботом; адресат задаётся ровно одним полем.</p>
+          <p>Выпустите API-ключ для внешней системы и передайте слаг бота в запросе. Доставка идёт только в личный чат пользователя с ботом; адресат задаётся ровно одним полем.</p>
           <label class="field-label" data-help-integration hidden>Внешняя система для примера<select data-help-system></select></label>
           <label class="field-label" data-help-route hidden>BotX для примера<select data-help-bot></select></label>
           <p class="field-help" data-help-no-routes hidden>Добавьте маршрут через BotX в настройках системы перед отправкой.</p>
           <div data-help-scenario hidden>
           <div class="two-fields">
-            <label class="field-label">Область ключа<select data-help-scope><option value="route">Ключ одного маршрута</option><option value="system">Ключ всей системы</option></select></label>
             <label class="field-label">Получатель<select data-help-recipient><option value="chat_id">Чат по ID</option><option value="email">Email</option><option value="user_huid">Пользователь по HUID</option><option value="run_id">Автор поручения по ID</option></select></label>
           </div>
           <p class="field-help" data-help-example-info></p>
           <pre><code data-help-send></code></pre>
           </div>
           <dl>
-            <dt><code>bot_id</code></dt><dd>UUID подключения BotX из маршрута системы. Обязателен для системного ключа; ключу маршрута подставляется его бот, для <code>run_id</code> берётся бот поручения.</dd>
+            <dt><code>bot_slug</code>, <code>botx_slug</code></dt><dd>Укажите одно поле. Для внутреннего бота нужна активная связь с системой, для BotX — прямой маршрут уведомлений. Для <code>run_id</code> можно использовать бота поручения.</dd>
             <dt><code>chat_id</code></dt><dd>Личный чат этого бота, уже известный шлюзу (он становится известен через входящие сообщения или прошлую отправку). Неизвестный чат — <code>404</code>, групповой — <code>422</code>. Для известного чата достаточно вызвать <code>POST /api/v1/chats/{chat_id}/messages</code> с одним полем <code>text</code>.</dd>
             <dt><code>user_huid</code>, <code>email</code>, <code>run_id</code></dt><dd>Отправка пользователю: его личный чат с ботом находится или создаётся автоматически. <code>run_id</code> — активное поручение интеграции, сообщение уходит его автору.</dd>
             <dt><code>text</code></dt><dd>Текст уведомления. Пустая строка и строка из пробелов недопустимы.</dd>
@@ -612,10 +617,10 @@
         <section>
           <h3>Создать групповой чат</h3>
           <pre><code>curl -sS -X POST "$GATEWAY_URL/api/v1/chats" \
-  -H "X-API-Key: $ROUTE_API_KEY" \
+  -H "X-API-Key: $INTEGRATION_API_KEY" \
   -H "Content-Type: application/json" \
-  --data '{"chat_name":"Ops канал","users":[{"mail":"admin@example.org","role":"admin"},{"mail":"user@example.org","role":"user"}]}'</code></pre>
-          <p>Требуется ключ, привязанный к маршруту BotX с внутренним ботом: бот определяется ключом, системный ключ и админ-токен не подходят. Воркер найдёт участников по почтам в каталоге eXpress (до 100, без дублей), создаст чат и назначит администраторами участников с ролью <code>admin</code>. Весь запрос сохраняется в карточке чата и доступен боту как <code>metadata["chat_settings"]</code> в сообщениях этого чата. Ответ — <code>202</code> с <code>job_id</code>; <code>chat_id</code> и участники появятся в статусе задания после создания.</p>
+  --data '{"bot_slug":"support","chat_name":"Ops канал","users":[{"mail":"admin@example.org","role":"admin"},{"mail":"user@example.org","role":"user"}]}'</code></pre>
+          <p>Выпустите системный ключ и добавьте активную связь внешней системы с внутренним ботом. Воркер найдёт участников по почтам в каталоге eXpress (до 100, без дублей), создаст чат и назначит администраторами участников с ролью <code>admin</code>. Весь запрос сохраняется в карточке чата и доступен боту как <code>metadata["chat_settings"]</code> в сообщениях этого чата. Ответ — <code>202</code> с <code>job_id</code>; <code>chat_id</code> и участники появятся в статусе задания после создания.</p>
         </section>
         <section>
           <h3>Проверить доставку</h3>

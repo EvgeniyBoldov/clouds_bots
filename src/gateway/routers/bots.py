@@ -23,6 +23,7 @@ from ..services.bots import (
     check_botx_connection,
     publish_botx_credentials,
     register_botx,
+    set_bot_slug,
     set_botx_handler,
     validate_botx_secret_key,
 )
@@ -140,6 +141,7 @@ async def update_botx(botx_id: uuid.UUID, req: BotXUpdateRequest):
             raise HTTPException(404, "BotX connection not found")
         if "internal_bot_id" in req.model_fields_set:
             await set_botx_handler(session, botx_id, req.internal_bot_id)
+        await set_bot_slug(session, connection, req.slug)
         connection.name = name
         cts_url = str(req.cts_url) if req.cts_url else connection.cts_url
         secret = req.secret_key if req.secret_key is not None else connection.secret_key

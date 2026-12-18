@@ -187,7 +187,8 @@ async def _dispatch_template_reply(
         ))
 
     if (
-        registration.id == "echo"
+        isinstance(bot_record, Bot)
+        and registration.id == "echo"
         and bot_record.default_handler not in ("", "echo")
         and (
             request.chat_type != "group"

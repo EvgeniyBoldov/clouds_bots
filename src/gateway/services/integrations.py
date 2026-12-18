@@ -78,7 +78,7 @@ async def save_external_a2a_agent(
 def notification_token_info(token: NotificationToken) -> dict:
     return {
         "id": token.id,
-        "bot_id": token.bot_id,
+        **({"bot_id": token.bot_id} if token.bot_id is not None else {}),
         "purpose": token.purpose,
         "prefix": token.prefix,
         "created_at": token.created_at,
@@ -87,18 +87,9 @@ def notification_token_info(token: NotificationToken) -> dict:
 
 
 async def issue_notification_token(session, integration_id: int, scope: IntegrationTokenRequest):
-    if scope.bot_id is not None:
-        route = await session.get(
-            NotificationRoute,
-            (integration_id, scope.bot_id),
-            with_for_update={"read": True, "key_share": True},
-        )
-        if route is None:
-            raise HTTPException(404, "Notification route not found")
     secret = "ntf_" + secrets.token_urlsafe(32)
     token = NotificationToken(
         integration_id=integration_id,
-        bot_id=scope.bot_id,
         purpose=scope.purpose,
         digest=notification_token_digest(secret),
         prefix=secret[:12],

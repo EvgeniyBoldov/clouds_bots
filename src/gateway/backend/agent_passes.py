@@ -9,7 +9,6 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import func, or_, select, update
 
-from ..bots.base import get_template
 from .a2a import TASK_ID_PREFIX
 from .agent_common import MAX_MESSAGE_CHARS, MAX_TASK_CHARS, _now, _uuid, logger
 from .agent_locks import _locked_event, dialog_binding_matches
@@ -27,7 +26,6 @@ from .models import (
     AgentPromptRevision,
     AgentTask,
     ExternalA2AAgent,
-    InternalBot,
     NotificationIntegration,
 )
 from .work_requests import find_chat_work
@@ -299,13 +297,7 @@ async def commit_decision(session_factory, snapshot: dict, token: UUID,
         if decision.task is not None and conversation.bot_id is not None:
             work = await find_chat_work(session, conversation.bot_id, conversation.chat_id)
         if work is not None and decision.task is not None:
-            internal = await session.get(InternalBot, conversation.internal_bot_id)
-            registration = get_template(internal.template_id) if internal else None
-            if (
-                work.status != "active" or work.internal_bot_id != conversation.internal_bot_id
-                or initiator is None or registration is None
-                or not registration.bot_class().can_manage_work(work.members, initiator)
-            ):
+            if work.status != "active" or work.internal_bot_id != conversation.internal_bot_id:
                 decision = decision.model_copy(update={
                     "task": None, "message": "Поручение недоступно в рамках этих работ.",
                 })

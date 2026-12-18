@@ -79,11 +79,17 @@ async def test_delete_cascades(gateway_client, target):
 
     system_url = f"/api/v1/admin/notification-integrations/{system.id}"
     route_url = f"{system_url}/routes/{bot_id}"
-    scoped = await client.post(f"{system_url}/tokens", json={"bot_id": str(bot_id)})
     global_key = await client.post(f"{system_url}/tokens")
-    assert scoped.status_code == global_key.status_code == 201
-    token_id = scoped.json()["id"]
+    assert global_key.status_code == 201
+    old_secret = "ntf_legacy-scoped"
     async with sessions.begin() as session:
+        old_token = NotificationToken(
+            integration_id=system.id, bot_id=bot_id,
+            digest=main.notification_token_digest(old_secret), prefix="ntf_legacy",
+        )
+        session.add(old_token)
+        await session.flush()
+        token_id = old_token.id
         job = Job(bot_id=bot_id, chat_id=chat_id, payload={}, notification_token_id=token_id)
         session.add(job)
 
@@ -119,7 +125,7 @@ async def test_delete_cascades(gateway_client, target):
         assert (await client.put(route_url, json={"chat_ids": []})).status_code == 200
         response = await client.post(
             "/api/v1/notifications",
-            headers={"X-API-Key": scoped.json()["token"]},
+            headers={"X-API-Key": old_secret},
             json={"chat_id": str(chat_id), "text": "test"},
         )
         assert response.status_code == 401

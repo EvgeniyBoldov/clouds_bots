@@ -24,9 +24,6 @@ class ChangeManagementBot(BaseBot):
     def can_manage_work(self, members: list[dict], user_id: str) -> bool:
         return any(member["user_huid"] == user_id and member["role"] == "admin" for member in members)
 
-    async def on_message(self, request: HandlerRequest) -> str | None:
-        return await self.submit_work_message(request)
-
     @command("/work", "Отправить поручение по текущим работам")
     async def delegate(self, request: HandlerRequest) -> str | None:
         parts = request.text.split(maxsplit=1)

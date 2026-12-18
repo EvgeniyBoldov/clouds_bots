@@ -26,6 +26,7 @@ def internal_bot_info(record: InternalBot, agent: Agent | None = None) -> dict:
     return {
         "id": record.id,
         "name": record.name,
+        "slug": record.slug,
         "template_id": command_backend_id(record.template_id),
         "botx_id": record.botx_id,
         "groups_enabled": record.groups_enabled,
@@ -85,8 +86,10 @@ async def update_internal_bot_accesses(
             raise HTTPException(422, "Повторяющийся доступ к системе.")
         seen.add(data.system_id)
         system = await session.get(NotificationIntegration, data.system_id)
-        if not system or not system.outbound_url:
-            raise HTTPException(422, "Укажите систему с адресом API.")
+        if system is None:
+            raise HTTPException(422, "Внешняя система не найдена.")
+        if not system.outbound_url and data.auth_type != "none":
+            raise HTTPException(422, "Для исходящей авторизации укажите адрес API системы.")
         item = current.get(data.system_id)
         if not item:
             item = BotSystemAccess(system_id=data.system_id)

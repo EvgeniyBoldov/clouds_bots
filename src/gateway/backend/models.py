@@ -28,6 +28,7 @@ class Base(DeclarativeBase): pass
 class Bot(Base):
     __tablename__ = "bots"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    slug: Mapped[str] = mapped_column(String(64), unique=True, server_default=text("(gen_random_uuid())"), default=lambda: "botx-" + uuid.uuid4().hex)
     name: Mapped[str] = mapped_column(String(200))
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     default_handler: Mapped[str] = mapped_column(String(100), default="echo")
@@ -41,6 +42,7 @@ class Bot(Base):
 class InternalBot(Base):
     __tablename__ = "internal_bots"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    slug: Mapped[str] = mapped_column(String(64), unique=True, server_default=text("(gen_random_uuid())"), default=lambda: "bot-" + uuid.uuid4().hex)
     name: Mapped[str] = mapped_column(String(200))
     template_id: Mapped[str] = mapped_column(String(64), default="echo")
     default_handler: Mapped[str] = mapped_column(String(100), default="echo")
@@ -423,11 +425,9 @@ class WorkRequest(Base):
     external_id: Mapped[str] = mapped_column(String(255))
     status: Mapped[str] = mapped_column(String(20), default="pending")
     chat_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
-    a2a_system_id: Mapped[int] = mapped_column(Integer)
-    a2a_url: Mapped[str] = mapped_column(Text)
     parameters: Mapped[dict] = mapped_column(JSONB)
     members: Mapped[list[dict]] = mapped_column(JSONB, default=list)
-    credentials: Mapped[str] = mapped_column(Text, deferred=True, deferred_raiseload=True)
+    credentials: Mapped[str | None] = mapped_column(Text, deferred=True, deferred_raiseload=True)
     error: Mapped[str | None] = mapped_column(String(100))
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

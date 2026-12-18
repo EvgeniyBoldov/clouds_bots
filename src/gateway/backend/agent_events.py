@@ -300,7 +300,7 @@ async def process_next_event(session_factory, llm) -> bool:
         if conversation.bot_id is not None:
             work = await find_chat_work(session, conversation.bot_id, conversation.chat_id)
         planner_system_id = agent.planner_system_id if not agent.a2a_targets_configured else None
-        if work is not None and (work.status != "active" or work.a2a_system_id != planner_system_id):
+        if work is not None and work.status != "active":
             planner_system_id = None
         if planner_system_id is not None and not await session.scalar(select(BotSystemAccess.id)
             .join(NotificationIntegration, NotificationIntegration.id == BotSystemAccess.system_id)
@@ -317,10 +317,6 @@ async def process_next_event(session_factory, llm) -> bool:
                 .where(BotSystemAccess.internal_bot_id == conversation.internal_bot_id, BotSystemAccess.enabled)
                 .where(AgentA2ATarget.agent_id == agent.id).order_by(ExternalA2AAgent.id)
             )
-            if work is not None:
-                allowed = allowed.where(
-                    ExternalA2AAgent.integration_id == work.a2a_system_id,
-                )
             targets = [
                 {"id": target.id, "name": target.name, "description": target.description}
                 for target in await session.scalars(allowed)

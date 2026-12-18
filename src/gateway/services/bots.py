@@ -4,6 +4,7 @@ import uuid
 from fastapi import HTTPException
 from pybotx import BotAccountKey, BotAccountWithSecret
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from .. import db
 from ..backend import botx_client
@@ -17,6 +18,7 @@ def bot_record_response(record: Bot) -> dict:
     return {
         "bot_id": str(record.id),
         "name": record.name,
+        "slug": record.slug,
         "cts_url": record.cts_url,
         "enabled": record.enabled,
         "has_key": bool(record.secret_key),
@@ -26,6 +28,18 @@ def bot_record_response(record: Bot) -> dict:
         "template_id": record.template_id,
         "template_status": "available" if get_template(record.template_id) else "unavailable",
     }
+
+
+async def set_bot_slug(session, record: Bot | InternalBot, slug: str | None) -> None:
+    if slug is None or slug == record.slug:
+        return
+    try:
+        async with session.begin_nested():
+            record.slug = slug
+            session.add(record)
+            await session.flush()
+    except IntegrityError as exc:
+        raise HTTPException(409, "Bot slug is already in use") from exc
 
 
 def bot_account(record: Bot) -> BotAccountWithSecret:
@@ -127,6 +141,7 @@ async def register_botx(req: BotXCreateRequest, template_id: str | None):
             record.cts_url = str(req.cts_url)
             record.secret_key = req.secret_key
             record.credential_revision += 1
+        await set_bot_slug(session, record, req.slug)
         if template_id is not None:
             await session.flush()
             linked = await session.scalar(select(InternalBot).where(InternalBot.botx_id == record.id))

@@ -425,6 +425,7 @@
         recordHeading('botx', bot, check, notify, key, removeBotx),
         recordBody([
           ['Bot ID', copyable(bot.bot_id)],
+          ...(bot.slug ? [['Слаг для API', bot.slug]] : []),
           ['Адрес CTS', copyable(bot.cts_url)],
           ...(!bot.has_key ? [['Ключ BotX', 'Не установлен']] : []),
           ...(!handler.length ? [['Внутренний бот', 'Не привязан']] : []),
@@ -464,7 +465,7 @@
     document.getElementById('bot-access-name').textContent = bot.name;
     document.getElementById('access-options').open = false;
     const systems = integrations.filter(system => item ? system.id === item.system_id
-      : system.outbound_url && !bot.accesses.some(access => access.system_id === system.id));
+      : !bot.accesses.some(access => access.system_id === system.id));
     const systemField = accessFields.system_id;
     systemField.replaceChildren(...systems.map(system => new Option(system.name, system.id)));
     if (!item) systemField.prepend(new Option('Выберите систему', ''));
@@ -472,8 +473,8 @@
     systemField.disabled = Boolean(item);
     const hint = document.getElementById('access-system-hint');
     hint.hidden = Boolean(systems.length);
-    hint.textContent = integrations.some(system => system.outbound_url)
-      ? 'Доступы ко всем доступным системам уже добавлены.' : 'Добавьте внешнюю систему с адресом API.';
+    hint.textContent = integrations.length
+      ? 'Доступы ко всем доступным системам уже добавлены.' : 'Добавьте внешнюю систему.';
     accessFields.auth_type.value = item?.auth_type || 'bearer';
     accessFields.enabled.checked = item?.enabled ?? true;
     accessFields.source.value = item?.source || '';
@@ -483,8 +484,11 @@
 
   function refreshAccessFields(resetHeader) {
     const item = accessContext?.item;
-    const auth = accessFields.auth_type.value;
     const system = integrations.find(system => String(system.id) === accessFields.system_id.value);
+    const inboundOnly = system && !system.outbound_url;
+    accessFields.auth_type.disabled = Boolean(inboundOnly);
+    if (inboundOnly) accessFields.auth_type.value = 'none';
+    const auth = accessFields.auth_type.value;
     const preview = { bearer: 'Authorization: Bearer …', token: 'Authorization: Token …', basic: 'Authorization: Basic …' };
     const hasSecret = auth !== 'none';
     const keepToken = item?.auth_type === auth && item.token_set;
@@ -569,6 +573,7 @@
     const botxId = fields.get('botx_id');
     return {
       name: (fields.get('name') || '').trim(),
+      slug: fields.get('slug') || null,
       botx_id: botxId === 'unlinked' ? null : botxId,
       template_id: fields.get('template_id'),
       ...(fields.get('agent_id') ? {
@@ -644,6 +649,7 @@
         heading,
         recordBody([
           ['Шаблон команд', template?.name || handler.template_id],
+          ...(handler.slug ? [['Слаг для API', handler.slug]] : []),
           ...(!connection ? [['Подключение BotX', 'Без подключения']] : []),
           ...(!brain ? [['Агент для текста', 'Только команды']] : []),
           ...(brain?.llm_name ? [['LLM агента', brain.llm_name]] : []),
@@ -1768,6 +1774,7 @@
         const fields = Object.fromEntries(new FormData(form));
         const data = {
           name: fields.name.trim(),
+          slug: fields.slug || null,
           cts_url: fields.cts_url.trim() || null,
         };
         if (!record) return { ...data, bot_id: fields.bot_id.trim(), secret_key: fields.secret_key };
@@ -1775,6 +1782,7 @@
       },
       fill(form, record) {
         form.elements.bot_id.value = record?.bot_id || '';
+        form.elements.slug.value = record?.slug || '';
         form.elements.bot_id.readOnly = Boolean(record);
         form.elements.cts_url.value = record?.cts_url || '';
         form.elements.cts_url.required = !record || Boolean(record.cts_url);
@@ -1793,6 +1801,7 @@
       read: internalSettings,
       fill(form, record) {
         fillTemplates(form.elements.template_id, record?.template_id);
+        form.elements.slug.value = record?.slug || '';
         const connection = form.elements.botx_id;
         const available = bots.filter(bot => !bot.internal_bot_id || bot.internal_bot_id === record?.id);
         connection.replaceChildren(new Option('Без подключения', 'unlinked'));
@@ -1848,7 +1857,6 @@
       const system = helpContent.querySelector('[data-help-system]');
       const select = helpContent.querySelector('[data-help-bot]');
       const example = helpContent.querySelector('[data-help-send]');
-      const scope = helpContent.querySelector('[data-help-scope]');
       const recipient = helpContent.querySelector('[data-help-recipient]');
       const exampleInfo = helpContent.querySelector('[data-help-example-info]');
       for (const item of integrations) system.add(new Option(item.name, item.id));
@@ -1865,7 +1873,7 @@
           : 'Замените пример на идентификатор или адрес получателя.';
         const examples = { chat_id: 'CHAT_UUID', email: 'user@example.org', user_huid: 'USER_HUID', run_id: 'RUN_UUID' };
         const data = { [recipient.value]: examples[recipient.value], text: 'Проверка доставки' };
-        if (scope.value === 'system' && recipient.value !== 'run_id') data.bot_id = select.value || 'BOTX_UUID';
+        if (recipient.value !== 'run_id') data.botx_slug = bots.find(bot => bot.bot_id === select.value)?.slug || 'botx-slug';
         const command = [
           'curl -sS -X POST "$GATEWAY_URL/api/v1/messages"',
           '  -H "X-API-Key: $INTEGRATION_API_KEY"',
@@ -1886,7 +1894,6 @@
 
       system.addEventListener('change', updateRoutes);
       select.addEventListener('change', updateExample);
-      scope.addEventListener('change', updateExample);
       recipient.addEventListener('change', updateExample);
       updateRoutes();
     }
@@ -2856,7 +2863,6 @@
   const confirmTokenButton = document.getElementById('confirm-issue-token');
   const copyTokenButton = document.getElementById('copy-issued-token');
   const tokenMessage = document.getElementById('token-dialog-message');
-  const tokenBot = document.getElementById('token-bot');
   const tokenSaved = document.getElementById('token-saved');
   let tokenTarget;
 
@@ -2866,26 +2872,11 @@
     tokenMessage.hidden = !message;
   }
 
-  function updateTokenScope() {
-    const scopeHelp = document.getElementById('token-scope-help');
-    scopeHelp.textContent = !tokenTarget.routes.length ? 'Настройте хотя бы один маршрут для доставки уведомлений.'
-      : tokenBot.value === '*' ? 'Ключ сможет использовать все маршруты этой системы.' : 'Ключ будет работать только с выбранным подключением BotX.';
-    confirmTokenButton.disabled = !tokenBot.value || !tokenTarget.routes.length;
-  }
-
   function openTokenDialog(system) {
     tokenTarget = system;
     document.getElementById('token-dialog-heading').textContent = 'Выпустить API-ключ';
     document.getElementById('token-system-name').textContent = system.name;
-    tokenBot.disabled = false;
-    tokenBot.replaceChildren(new Option('Выберите маршрут', ''));
-    for (const route of system.routes) {
-      const suffix = route.chat_ids?.length ? ` · разрешено чатов: ${route.chat_ids.length}` : '';
-      tokenBot.add(new Option(route.bot_name + suffix, route.bot_id));
-    }
-    if (system.routes.length) tokenBot.add(new Option('Все маршруты системы', '*'));
-    tokenBot.value = system.routes.length === 1 ? system.routes[0].bot_id : '';
-    updateTokenScope();
+    confirmTokenButton.disabled = false;
     issuedToken.value = '';
     tokenSaved.checked = false;
     closeTokenButton.disabled = false;
@@ -2896,7 +2887,6 @@
     showTokenMessage('');
     tokenDialog.showModal();
   }
-  tokenBot.addEventListener('change', updateTokenScope);
   tokenSaved.addEventListener('change', () => { closeTokenButton.disabled = !tokenSaved.checked; });
 
   closeTokenButton.addEventListener('click', () => tokenDialog.close());
@@ -2912,22 +2902,16 @@
   });
   confirmTokenButton.addEventListener('click', async () => {
     const system = tokenTarget;
-    const route = tokenBot.value;
-    if (confirmTokenButton.disabled || !route) return;
+    if (confirmTokenButton.disabled) return;
     confirmTokenButton.disabled = closeTokenButton.disabled = true;
-    tokenBot.disabled = true;
     showTokenMessage('');
     try {
-      const scope = { bot_id: route === '*' ? null : route };
       const result = await api(`${integrationsUrl}/${system.id}/tokens`, {
         method: 'POST',
-        body: JSON.stringify(scope),
       });
       if (tokenDialog.open && tokenTarget === system) {
         issuedToken.value = result.token;
         tokenResult.hidden = copyTokenButton.hidden = false;
-        // The scope is now fixed for the issued key, so the controls must not suggest otherwise.
-        tokenBot.disabled = true;
         confirmTokenButton.hidden = true;
         document.getElementById('token-dialog-heading').textContent = 'Ключ выпущен';
         closeTokenButton.textContent = 'Готово';
@@ -2939,8 +2923,7 @@
       return;
     } finally {
       if (tokenResult.hidden) {
-        tokenBot.disabled = closeTokenButton.disabled = false;
-        updateTokenScope();
+        confirmTokenButton.disabled = closeTokenButton.disabled = false;
       }
     }
     try {

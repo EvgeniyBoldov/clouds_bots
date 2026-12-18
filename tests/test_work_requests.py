@@ -15,10 +15,8 @@ from gateway.backend.integrations import HandlerRequest
 from gateway.backend.models import (
     BotSystemAccess,
     Agent,
-    AgentA2ATarget,
     Base,
     Bot,
-    ExternalA2AAgent,
     InternalBot,
     Job,
     NotificationIntegration,
@@ -55,7 +53,7 @@ async def work_world(monkeypatch, tmp_path):
         await session.flush()
         internal = InternalBot(
             accesses=[BotSystemAccess(system_id=system.id, auth_type="bearer", token="portal-token")],
-            name="Work", template_id="change-management", botx_id=bot_id,
+            name="Work", slug="work", template_id="change-management", botx_id=bot_id,
         )
         session.add(internal)
         await session.flush()
@@ -71,13 +69,14 @@ async def work_world(monkeypatch, tmp_path):
     yield SimpleNamespace(
         engine=engine, sessions=sessions, bot_id=bot_id, chat_id=chat_id,
         system=system, internal=internal, agent=agent,
-        token=SimpleNamespace(id=1, integration_id=system.id, bot_id=bot_id),
+        token=SimpleNamespace(id=1, integration_id=system.id, bot_id=None),
     )
     await engine.dispose()
 
 
 def start_request(**overrides) -> StartWorkRequest:
     body = {
+        "bot_slug": "work",
         "launch_key": "launch-1",
         "external_id": "CHG-42",
         "chat_name": "Работы CHG-42",
@@ -91,38 +90,27 @@ def start_request(**overrides) -> StartWorkRequest:
     return StartWorkRequest.model_validate(body)
 
 
-@pytest.fixture(autouse=True)
-def allow_notifications(monkeypatch):
-    async def allowed(*_args, **_kwargs):
-        return True
-
-    monkeypatch.setattr(work_requests, "allows_notification", allowed)
-
-
-async def test_start_requires_a_route_scoped_token(work_world, monkeypatch):
+async def test_start_requires_a_system_key_and_internal_bot_slug(work_world):
     with pytest.raises(HTTPException) as missing:
         await work_requests.start(start_request(), None)
     assert missing.value.status_code == 401
 
-    with pytest.raises(HTTPException) as unscoped:
-        await work_requests.start(start_request(), SimpleNamespace(bot_id=None, integration_id=1, id=1))
-    assert unscoped.value.status_code == 422
-
-    with pytest.raises(HTTPException) as mismatch:
-        await work_requests.start(
-            start_request(bot_id=uuid.uuid4()), work_world.token,
-        )
-    assert mismatch.value.status_code == 403
+    with pytest.raises(HTTPException) as unknown:
+        await work_requests.start(start_request(bot_slug="absent"), work_world.token)
+    assert unknown.value.status_code == 404
 
 
-async def test_start_rejects_an_unauthorized_system(work_world, monkeypatch):
-    async def denied(*_args, **_kwargs):
-        return False
-
-    monkeypatch.setattr(work_requests, "allows_notification", denied)
+async def test_start_rejects_an_unauthorized_system(work_world):
+    unrelated = SimpleNamespace(id=2, integration_id=999, bot_id=None)
     with pytest.raises(HTTPException) as forbidden:
-        await work_requests.start(start_request(), work_world.token)
+        await work_requests.start(start_request(), unrelated)
     assert forbidden.value.status_code == 403
+    async with work_world.sessions.begin() as session:
+        internal = await session.get(InternalBot, work_world.internal.id)
+        internal.accesses[0].enabled = False
+    with pytest.raises(HTTPException) as disabled:
+        await work_requests.start(start_request(), work_world.token)
+    assert disabled.value.status_code == 403
 
 
 async def test_start_validates_the_bot_and_template(work_world):
@@ -130,7 +118,7 @@ async def test_start_validates_the_bot_and_template(work_world):
         (await session.get(Bot, work_world.bot_id)).enabled = False
     with pytest.raises(HTTPException) as disconnected:
         await work_requests.start(start_request(), work_world.token)
-    assert disconnected.value.status_code == 404
+    assert disconnected.value.status_code == 409
 
     async with work_world.sessions.begin() as session:
         bot = await session.get(Bot, work_world.bot_id)
@@ -147,34 +135,20 @@ async def test_start_validates_the_bot_and_template(work_world):
     assert groups.value.status_code == 409
 
 
-@pytest.mark.parametrize(
-    ("updates", "detail"),
-    [
-        ({"protocol": None}, "Bearer A2A"),
-        ({"outbound_url": None}, "Bearer A2A"),
-        ({"outbound_auth_type": "none"}, "Bearer A2A"),
-        ({"outbound_token": None}, "Bearer A2A"),
-        ({"outbound_url": "https://portal.test/api?token=x"}, "Invalid A2A"),
-        ({"outbound_url": "http://portal.test/api/v1/a2a/tasks"}, "verified HTTPS"),
-        ({"verify_tls": False}, "verified HTTPS"),
-    ],
-)
-async def test_start_requires_a_verified_a2a_connection(work_world, updates, detail):
+async def test_start_can_create_a_chat_without_agent_a2a_or_credentials(work_world):
     async with work_world.sessions.begin() as session:
-        for key, value in updates.items():
-            if key in ("outbound_auth_type", "outbound_token"):
-                bot = await session.get(InternalBot, work_world.internal.id)
-                setattr(bot.accesses[0], key.removeprefix("outbound_"), value)
-            else:
-                setattr(await session.get(NotificationIntegration, work_world.system.id), key, value)
-    with pytest.raises(HTTPException) as failure:
-        await work_requests.start(start_request(), work_world.token)
-    assert failure.value.status_code == 409
-    assert detail in failure.value.detail
+        await session.delete(await session.get(Agent, work_world.agent.id))
+        system = await session.get(NotificationIntegration, work_world.system.id)
+        system.protocol, system.outbound_url = None, None
+    result = await work_requests.start(start_request(credentials=[]), work_world.token)
+    assert result["status"] == "pending"
+    async with work_world.sessions() as session:
+        assert await session.scalar(select(WorkRequest.credentials)) is None
 
 
 async def test_encrypt_credentials_validates_key_and_payload(monkeypatch):
     monkeypatch.setattr(main.settings, "secret_encryption_key", "")
+    assert work_requests._encrypt_credentials(start_request(credentials=[])) is None
     with pytest.raises(HTTPException) as unavailable:
         work_requests._encrypt_credentials(start_request())
     assert unavailable.value.status_code == 503
@@ -221,63 +195,6 @@ async def test_start_creates_the_chat_job_and_reuses_the_launch(work_world, monk
     assert conflict.value.status_code == 409
 
 
-async def test_outbound_route_uses_the_agent_planner(work_world):
-    other = NotificationIntegration(
-        name="Agent portal", description="", protocol="a2a",
-        outbound_url="https://agent.test/api/v1/a2a/tasks",
-    )
-    async with work_world.sessions.begin() as session:
-        session.add(other)
-        await session.flush()
-        bot = await session.get(InternalBot, work_world.internal.id)
-        (await session.get(Agent, work_world.agent.id)).planner_system_id = other.id
-        bot.accesses.append(BotSystemAccess(system_id=other.id, auth_type="bearer", token="agent-token"))
-    async with work_world.sessions() as session:
-        internal = await session.get(InternalBot, work_world.internal.id)
-        system_id, url = await work_requests._outbound_route(session, internal)
-    assert system_id == other.id and url == "https://agent.test/api/v1/a2a/tasks"
-
-
-async def test_outbound_route_rejects_an_agent_without_a_system(work_world):
-    async with work_world.sessions.begin() as session:
-        (await session.get(Agent, work_world.agent.id)).planner_system_id = None
-    async with work_world.sessions() as session:
-        internal = await session.get(InternalBot, work_world.internal.id)
-        with pytest.raises(HTTPException) as failure:
-            await work_requests._outbound_route(session, internal)
-    assert failure.value.status_code == 409
-
-
-async def test_work_requires_a_slug_when_the_agent_has_two_a2a_systems(work_world):
-    async with work_world.sessions.begin() as session:
-        bot = await session.get(InternalBot, work_world.internal.id)
-        agent = await session.get(Agent, work_world.agent.id)
-        agent.planner_system_id = None
-        agent.a2a_targets_configured = True
-        first = await session.get(NotificationIntegration, work_world.system.id)
-        first.slug = "portal"
-        second = NotificationIntegration(
-            name="Second portal", description="", slug="other", protocol="a2a",
-            outbound_url="https://other.test/api/v1/a2a/tasks",
-        )
-        session.add(second)
-        await session.flush()
-        bot.accesses.append(BotSystemAccess(system_id=second.id, auth_type="bearer", token="second-token"))
-        for system in (first, second):
-            target = ExternalA2AAgent(name="Executor", description="", slug="executor", integration_id=system.id)
-            session.add(target)
-            await session.flush()
-            session.add(AgentA2ATarget(agent_id=agent.id, target_id=target.id))
-        second_id = second.id
-    with pytest.raises(HTTPException, match="a2a_system_slug") as ambiguous:
-        await work_requests.start(start_request(), work_world.token)
-    assert ambiguous.value.status_code == 409
-    result = await work_requests.start(start_request(a2a_system_slug="other"), work_world.token)
-    async with work_world.sessions() as session:
-        saved = await session.get(WorkRequest, result["request_id"])
-        assert saved.a2a_system_id == second_id
-
-
 async def test_context_for_message_requires_a_group_chat_and_matching_bot(work_world):
     assert await work_requests.context_for_message(HandlerRequest(
         str(work_world.bot_id), str(work_world.chat_id), "personal",
@@ -292,8 +209,7 @@ async def test_context_for_message_requires_a_group_chat_and_matching_bot(work_w
         work = WorkRequest(
             integration_id=work_world.system.id, internal_bot_id=work_world.internal.id,
             bot_id=work_world.bot_id, launch_key="launch", external_id="CHG-42",
-            status="active", chat_id=work_world.chat_id, a2a_system_id=work_world.system.id,
-            a2a_url="https://portal.test/api/v1/a2a/tasks", parameters={}, members=[],
+            status="active", chat_id=work_world.chat_id, parameters={}, members=[],
             credentials="",
         )
         session.add(work)
@@ -325,8 +241,7 @@ async def test_close_requires_an_active_work_and_an_authorized_user(work_world):
         session.add(WorkRequest(
             integration_id=work_world.system.id, internal_bot_id=work_world.internal.id,
             bot_id=work_world.bot_id, launch_key="launch", external_id="CHG-42",
-            status="pending", chat_id=work_world.chat_id, a2a_system_id=work_world.system.id,
-            a2a_url="https://portal.test/api/v1/a2a/tasks", parameters={}, members=[],
+            status="pending", chat_id=work_world.chat_id, parameters={}, members=[],
             credentials="",
         ))
     assert "ещё не активны" in await work_requests.close(group, lambda _members, _user: True)
@@ -348,8 +263,7 @@ async def test_context_for_message_ignores_a_lookalike_uuid(work_world):
         session.add(WorkRequest(
             integration_id=work_world.system.id, internal_bot_id=work_world.internal.id,
             bot_id=work_world.bot_id, launch_key="launch", external_id="CHG-42",
-            status="active", chat_id=work_world.chat_id, a2a_system_id=work_world.system.id,
-            a2a_url="https://portal.test/api/v1/a2a/tasks", parameters={}, members=[],
+            status="active", chat_id=work_world.chat_id, parameters={}, members=[],
             credentials="",
         ))
     request = HandlerRequest(
@@ -371,8 +285,6 @@ async def make_work(work_world, **overrides) -> WorkRequest:
         "external_id": "CHG-CREDS",
         "status": "active",
         "chat_id": uuid.uuid4(),
-        "a2a_system_id": work_world.system.id,
-        "a2a_url": "https://portal.test/api/v1/a2a/tasks",
         "parameters": {}, "members": [],
         "credentials": secrets.encrypt("[]"),
     }
@@ -406,7 +318,6 @@ async def test_credentials_for_submission_returns_the_stored_entries(work_world)
     work = await make_work(work_world, credentials=secrets.encrypt(json.dumps(entries)))
     assert await credentials_for_submission(
         work_world.sessions, task_for(work_world, work),
-        work_world.system.id, work.a2a_url,
     ) == entries
 
 
@@ -414,23 +325,21 @@ async def test_credentials_for_submission_rejects_broken_bindings(work_world):
     from gateway.backend.work_requests import credentials_for_submission
 
     work = await make_work(work_world)
-    system_id, url = work_world.system.id, work.a2a_url
     missing = SimpleNamespace(work_request_id=uuid.uuid4())
     with pytest.raises(Exception, match="Работы завершены"):
-        await credentials_for_submission(work_world.sessions, missing, system_id, url)
+        await credentials_for_submission(work_world.sessions, missing)
 
     for overrides in ({"status": "closed"}, {"bot_id": uuid.uuid4()}):
         other = await make_work(work_world, **overrides)
         with pytest.raises(Exception, match="Работы завершены"):
             await credentials_for_submission(
-                work_world.sessions, task_for(work_world, other), system_id, url,
+                work_world.sessions, task_for(work_world, other),
             )
 
-    for wrong_system, wrong_url in ((9999, url), (system_id, "https://other.test")):
-        with pytest.raises(Exception, match="Подключение A2A не разрешено"):
-            await credentials_for_submission(
-                work_world.sessions, task_for(work_world, work), wrong_system, wrong_url,
-            )
+    with pytest.raises(Exception, match="Работы завершены"):
+        request = task_for(work_world, work)
+        request.chat_id = uuid.uuid4()
+        await credentials_for_submission(work_world.sessions, request)
 
 
 async def test_credentials_for_submission_rejects_damaged_storage(work_world, monkeypatch):
@@ -440,7 +349,7 @@ async def test_credentials_for_submission_rejects_damaged_storage(work_world, mo
     from gateway.backend.work_requests import credentials_for_submission
 
     work = await make_work(work_world)
-    arguments = (work_world.sessions, task_for(work_world, work), work_world.system.id, work.a2a_url)
+    arguments = (work_world.sessions, task_for(work_world, work))
 
     async with work_world.sessions.begin() as session:
         await session.execute(text("UPDATE work_requests SET credentials = 'plain'"))
@@ -453,7 +362,6 @@ async def test_credentials_for_submission_rejects_damaged_storage(work_world, mo
         with pytest.raises(Exception, match="Креденшелы работ недоступны"):
             await credentials_for_submission(
                 work_world.sessions, task_for(work_world, work),
-                work_world.system.id, work.a2a_url,
             )
 
     def broken(_value):
@@ -463,5 +371,4 @@ async def test_credentials_for_submission_rejects_damaged_storage(work_world, mo
     with pytest.raises(Exception, match="Креденшелы работ недоступны"):
         await credentials_for_submission(
             work_world.sessions, task_for(work_world, work),
-            work_world.system.id, work.a2a_url,
         )

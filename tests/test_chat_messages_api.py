@@ -23,6 +23,7 @@ from gateway.backend.botx_client import (
 from gateway.backend.models import (
     Base,
     Bot,
+    BotSystemAccess,
     Chat,
     InternalBot,
     KopatychRun,
@@ -327,12 +328,15 @@ async def test_user_lookup_validates_the_bot_and_wraps_botx_errors(api_world):
 
 async def test_work_requests_endpoints(api_world, monkeypatch):
     async with api_world.sessions.begin() as session:
+        token = await session.scalar(select(NotificationToken))
+        token.bot_id = None
+        internal = await session.get(InternalBot, api_world.internal.id)
+        if not any(link.system_id == api_world.system_id for link in internal.accesses):
+            internal.accesses.append(BotSystemAccess(system_id=api_world.system_id, auth_type="none"))
         session.add(WorkRequest(
             integration_id=api_world.system_id, internal_bot_id=api_world.internal.id,
             bot_id=api_world.bot_id, launch_key="launch", external_id="CHG-1",
             status="pending", chat_id=api_world.chat_id,
-            a2a_system_id=api_world.system_id,
-            a2a_url="https://portal.test/api/v1/a2a/tasks",
             parameters={}, members=[], credentials="",
         ))
 
@@ -348,6 +352,7 @@ async def test_work_requests_endpoints(api_world, monkeypatch):
         )
         assert invalid.status_code == 422
         accepted = await client.post("/api/v1/work-requests", headers=api_world.headers, json={
+            "bot_slug": api_world.internal.slug,
             "launch_key": "launch", "external_id": "CHG-1", "chat_name": "Work",
             "users": [{"mail": "user@example.org"}],
             "credentials": [{

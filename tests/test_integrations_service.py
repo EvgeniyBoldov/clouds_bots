@@ -115,25 +115,15 @@ async def test_save_external_agent_update_keeps_its_own_slug(systems):
     assert "endpoint" not in updated and "token" not in updated
 
 
-async def test_issue_notification_token_requires_a_scoped_route(systems):
+async def test_issue_notification_token_needs_no_route(systems):
     async with systems.sessions.begin() as session:
         system = a2a_system()
         session.add(system)
         await session.flush()
-        with pytest.raises(HTTPException) as missing:
-            await integrations.issue_notification_token(
-                session, system.id, IntegrationTokenRequest(bot_id=systems.bot_id),
-            )
-        assert missing.value.status_code == 404
-
-        session.add(NotificationRoute(
-            integration_id=system.id, bot_id=systems.bot_id, chat_ids=[],
-        ))
-        await session.flush()
         issued = await integrations.issue_notification_token(
-            session, system.id, IntegrationTokenRequest(bot_id=systems.bot_id),
+            session, system.id, IntegrationTokenRequest(),
         )
-    assert issued["token"].startswith("ntf_") and issued["bot_id"] == systems.bot_id
+    assert issued["token"].startswith("ntf_") and "bot_id" not in issued
 
 
 async def test_replace_routes_validates_members_and_reconciles(systems):

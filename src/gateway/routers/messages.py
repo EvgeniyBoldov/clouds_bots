@@ -28,6 +28,9 @@ from ..security import authorized, authorized_notification
 from ..services import work_requests
 from ..services.messages import (
     allows_notification,
+    has_system_link,
+    require_botx,
+    resolve_internal_target,
     authorize_run,
     enqueue_message,
 )
@@ -78,17 +81,18 @@ async def notification_status(
                 if job.notification_token_id
                 else None
             )
-            if (
-                not owner
-                or owner.integration_id != token.integration_id
-                or not await allows_notification(
-                    session,
-                    token,
-                    job.bot_id,
-                    job.chat_id,
+            internal_bot_id = job.payload.get("internal_bot_id")
+            if not owner or owner.integration_id != token.integration_id:
+                raise HTTPException(404, "Notification not found")
+            allowed = (
+                await has_system_link(session, token, uuid.UUID(internal_bot_id))
+                if internal_bot_id else
+                await allows_notification(
+                    session, token, job.bot_id, job.chat_id,
                     user_targeted=job.payload.get("user_huid") is not None,
                 )
-            ):
+            )
+            if not allowed:
                 raise HTTPException(404, "Notification not found")
         result = {"job_id": job.id, "status": job.status, "attempts": job.attempts}
         if job.payload.get("kind") == "create_chat":
@@ -183,44 +187,45 @@ async def create_group_chat(
     req: CreateChatRequest,
     token: NotificationToken | None = Depends(authorized_notification),  # noqa: B008
 ):
-    """Поставить в очередь создание группового чата от имени внутреннего бота.
-
-    Обработка возможна только по ключу внешней системы, привязанному к
-    маршруту BotX с внутренним ботом: бот определяется ключом. Весь JSON
-    запроса сохраняется в задании, а после создания — в карточке чата, откуда
-    бот может читать данные (``metadata["chat_settings"]`` во входящих
-    сообщениях). Недоступность BotX не теряет задание: воркер повторяет
-    создание с нарастающей паузой, пока CTS не ответит.
-    """
+    """Поставить в очередь создание группового чата от имени внутреннего бота."""
     if token is None:
         raise HTTPException(401, "Integration token required")
-    if token.bot_id is None:
-        raise HTTPException(
-            422, "A route-scoped token is required: it selects the BotX of the internal bot"
-        )
-    if req.bot_id is not None and req.bot_id != token.bot_id:
-        raise HTTPException(403, "bot_id does not match the token's BotX route")
-    bot_id = token.bot_id
     async with db.Session.begin() as session:
-        if not await allows_notification(session, token, bot_id, None, user_targeted=True):
-            raise HTTPException(403, "System is not authorized to act on this BotX")
-        record = await session.get(Bot, bot_id)
-        if not record or not record.enabled or not record.cts_url or not record.secret_key:
-            raise HTTPException(404, "Bot not found or not connected")
-        internal = await session.scalar(
-            select(InternalBot).where(InternalBot.botx_id == bot_id)
-        )
-        if internal is None:
-            raise HTTPException(
-                409, "This BotX connection has no internal bot; chat creation requires one"
+        if req.bot_slug is not None:
+            if req.bot_id is not None:
+                raise HTTPException(422, "Specify only bot_slug")
+            internal = await resolve_internal_target(session, token, req.bot_slug)
+            if not internal.groups_enabled:
+                raise HTTPException(409, "Group chats are disabled for this internal bot")
+            bot_id = (await require_botx(session, internal.botx_id)).id
+        else:
+            if token.bot_id is None:
+                raise HTTPException(
+                    422, "A route-scoped token is required: it selects the BotX of the internal bot"
+                )
+            if req.bot_id is not None and req.bot_id != token.bot_id:
+                raise HTTPException(403, "bot_id does not match the token's BotX route")
+            bot_id = token.bot_id
+            if not await allows_notification(session, token, bot_id, None, user_targeted=True):
+                raise HTTPException(403, "System is not authorized to act on this BotX")
+            record = await session.get(Bot, bot_id)
+            if not record or not record.enabled or not record.cts_url or not record.secret_key:
+                raise HTTPException(404, "Bot not found or not connected")
+            internal = await session.scalar(
+                select(InternalBot).where(InternalBot.botx_id == bot_id)
             )
+            if internal is None:
+                raise HTTPException(
+                    409, "This BotX connection has no internal bot; chat creation requires one"
+                )
         job = Job(
             bot_id=bot_id,
             chat_id=uuid.uuid4(),
             payload={
                 "kind": "create_chat",
                 "bot_id": str(bot_id),
-                "request": req.model_dump(mode="json"),
+                **({"internal_bot_id": str(internal.id)} if req.bot_slug else {}),
+                "request": req.model_dump(mode="json", exclude={"bot_slug"} if req.bot_slug is None else None),
             },
             notification_token_id=token.id,
         )
@@ -243,7 +248,7 @@ async def search_user(
     bot_id = req.bot_id or (token.bot_id if token else None)
     if bot_id is None:
         raise HTTPException(
-            422, "bot_id is required unless the token is scoped to a BotX route"
+            422, "Specify bot_id"
         )
     async with db.Session() as session:
         if token and not await allows_notification(
@@ -298,8 +303,8 @@ async def get_work(
         raise HTTPException(401, "Integration token required")
     async with db.Session() as session:
         work = await session.get(WorkRequest, request_id)
-        if not work or work.integration_id != token.integration_id or not await allows_notification(
-            session, token, work.bot_id, work.chat_id, user_targeted=work.chat_id is None,
+        if not work or work.integration_id != token.integration_id or not await has_system_link(
+            session, token, work.internal_bot_id,
         ):
             raise HTTPException(404, "Work request not found")
         return work_requests.public_status(work)

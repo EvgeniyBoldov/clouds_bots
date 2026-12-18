@@ -90,17 +90,8 @@ class ExampleBot(BaseBot):
     async def finish_work(self, request: HandlerRequest) -> str:
         return await self.close_work(request)
 
-    async def on_message(self, request: HandlerRequest) -> str:
-        return "Введите /help для списка команд или /ask с вопросом к агенту."
-
     async def on_group_message(self, request: HandlerRequest) -> str | None:
         # Отвечаем на один явный триггер. None оставляет остальные сообщения без ответа.
         if request.text.strip().casefold() == "пример: пинг":
             return "Пример получил обычное сообщение группы."
         return None
-
-    async def on_mention(self, request: HandlerRequest) -> str:
-        return "Вижу упоминание. Введите /help, чтобы выбрать команду."
-
-    async def on_reply(self, request: HandlerRequest) -> str:
-        return "Вижу ответ на сообщение бота."

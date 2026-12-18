@@ -82,7 +82,7 @@ docker compose --profile botx-emulator run --rm --user root --no-deps botx-emula
 
 The full contract — authorization, routing rules per BotX route, responses and delivery semantics — is documented in [docs/notifications-contract.md](docs/notifications-contract.md). To check a connection manually, press **Отправить сообщение** on the BotX card in the admin page: the dialog asks for the user's email and the text, and the gateway enqueues a personal message through that connection.
 
-In **Внешние системы**, register the sender and add a route through the BotX connection it should use. To issue an API key, press **Выпустить API-ключ**, limit it to one BotX route — the recommended binding for notification keys; the full key is shown once. The same call over the API is `POST /api/v1/admin/notification-integrations/{id}/tokens` with the admin credentials and JSON `{"bot_id":"<BotX UUID>","purpose":"notification"}` (omit `bot_id` for a legacy system-wide key). Store the API key returned in the `token` field in the sending service. A route-scoped key sends only through its BotX and does not require `bot_id`; a system-wide key works with any configured route when the sender supplies `bot_id`. One system may hold routes to several BotX connections; each route keeps its own chat allowlist.
+In **Внешние системы**, register the sender and issue a system-wide API key with **Выпустить API-ключ** or `POST /api/v1/admin/notification-integrations/{id}/tokens`. The full key is shown once. Use `bot_slug` with an active internal bot–system link, or `botx_slug` with a direct notification route to BotX. A direct route works without an internal bot. Previously issued route-scoped keys retain their original scope.
 
 Existing callers can still use the environment-wide `GATEWAY_NOTIFICATION_TOKEN`, `X-Admin-Token` or an admin session. The environment-wide API key works across connected bots.
 
@@ -90,16 +90,16 @@ Existing callers can still use the environment-wide `GATEWAY_NOTIFICATION_TOKEN`
 curl -X POST "$GATEWAY_URL/api/v1/messages" \
   -H "X-API-Key: $INTEGRATION_API_KEY" \
   -H 'Content-Type: application/json' \
-  -d '{"bot_id":"123e4567-e89b-12d3-a456-426655440000","chat_id":"123e4567-e89b-12d3-a456-426655440001","text":"Deployment complete"}'
+  -d '{"botx_slug":"support-botx","chat_id":"123e4567-e89b-12d3-a456-426655440001","text":"Deployment complete"}'
 ```
 
-For a personal notification, send the user's HUID and the route's API key. The gateway reuses the personal chat recorded by BotX ingress, looks it up on CTS if needed, and creates it when CTS reports it missing. You can still supply `email` for CTS identity lookup. The `202` response includes the resolved `user_huid` and the initially selected `chat_id`.
+For a personal notification, send the user's HUID, the bot slug and the system's API key. The gateway reuses the personal chat recorded by BotX ingress, looks it up on CTS if needed, and creates it when CTS reports it missing. You can still supply `email` for CTS identity lookup. The `202` response includes the resolved `user_huid` and the initially selected `chat_id`.
 
 ```sh
 curl -X POST "$GATEWAY_URL/api/v1/notifications" \
-  -H "X-API-Key: $BOTX_ROUTE_API_KEY" \
+  -H "X-API-Key: $INTEGRATION_API_KEY" \
   -H 'Content-Type: application/json' \
-  -d '{"user_huid":"123e4567-e89b-12d3-a456-426655440001","text":"Deployment complete"}'
+  -d '{"bot_slug":"support","user_huid":"123e4567-e89b-12d3-a456-426655440001","text":"Deployment complete"}'
 ```
 
 Routes with a chat allowlist apply to explicit `chat_id` sends. Personal notifications require a route without a chat allowlist. The gateway returns `202 Accepted` with a `job_id` and status `pending`. The worker sends through BotX and checks chat availability every `GATEWAY_CHAT_RECONCILE_SECONDS` seconds. If a personal chat becomes unavailable, the worker resolves the user's current chat on its next delivery attempt.
@@ -114,7 +114,7 @@ The `202` response of a user-targeted send includes the resolved `user_huid` and
 
 Use `GET /api/v1/messages/123` with the same API key to read the current `status` and number of `attempts`. `completed` means BotX confirmed the send. `failed` means all three attempts failed. The existing `/api/v1/notifications` URLs still work. Each POST creates a new job. If BotX accepted a message but its confirmation timed out (the send may already be in the chat), the job is recorded as `uncertain` and is never retried automatically; the operator can reconcile it from the delivery log.
 
-`POST /api/v1/chats` queues a group-chat creation on behalf of an internal bot: pass `chat_name` and `users`, each with a `mail` from the eXpress directory and a `role` of `admin` or `user`. The request is accepted only with a route-scoped integration key whose BotX connection has an internal bot — the key determines the BotX; the admin token is not accepted. The whole request JSON is stored in the job and later in the chat record (`metadata["chat_settings"]` of incoming messages), the worker resolves the mails on CTS, creates the chat, appoints `admin` members as chat administrators, and retries with a growing pause while BotX is unavailable (authorization failures fail immediately). The response is `202` with a `job_id`; poll `GET /api/v1/messages/{job_id}` for the `chat_id`, members and delivery status.
+`POST /api/v1/chats` queues a group-chat creation on behalf of an internal bot: pass `chat_name` and `users`, each with a `mail` from the eXpress directory and a `role` of `admin` or `user`. Pass `bot_slug` and a system key. An active link between the system and internal bot authorizes creation through the bot’s BotX connection. The whole request JSON is stored in the job and later in the chat record (`metadata["chat_settings"]` of incoming messages), the worker resolves the mails on CTS, creates the chat, appoints `admin` members as chat administrators, and retries with a growing pause while BotX is unavailable (authorization failures fail immediately). The response is `202` with a `job_id`; poll `GET /api/v1/messages/{job_id}` for the `chat_id`, members and delivery status.
 
 ## Requests from bots to external systems
 
@@ -311,18 +311,15 @@ Bearer-токена завершают поручение ошибкой `run_cr
 
 ### Запуск работ из ченжменеджмента
 
-Примените миграцию `0021_work_requests`, задайте `GATEWAY_SECRET_ENCRYPTION_KEY` и
-выберите шаблон **Ченжменеджмент** для внутреннего бота с включёнными группами.
-Назначьте боту локального агента и настройте для него или бота подключение к Почемучке
-по HTTPS с проверкой сертификата и авторизацией Bearer. Если у агента настроен список
-исполнителей, для работ доступны исполнители, наследующие это подключение.
-Для входящего вызова выпустите
-`X-API-Key` на маршрут бота без списка разрешённых чатов.
+Свяжите внешнюю систему с внутренним ботом с включёнными группами и рабочим BotX.
+Выпустите системный `X-API-Key`. Для передачи необязательных credentials задайте
+`GATEWAY_SECRET_ENCRYPTION_KEY`. Агент и A2A-подключение настраиваются для последующей обработки поручений.
 
 `POST /api/v1/work-requests` принимает такой JSON.
 
 ```json
 {
+  "bot_slug": "change-management",
   "launch_key": "CHG-42-execution-1",
   "external_id": "CHG-42",
   "chat_name": "Работы по CHG-42",
@@ -348,9 +345,7 @@ MCP-сервер, например `X-Action-Token`. В этом режиме с
 `status`, `chat_id` и `error`. После создания чата и назначения администраторов
 статус становится `active`. При окончательной ошибке запуска статус становится `failed`.
 
-Администратор работ может написать `/work Проверь статус заявки` или обратиться к боту
-через упоминание с обычным разрешением `use`. Бот передаёт поручение назначенному
-агенту. Воркер добавляет зашифрованные креды при отправке в Почемучку. Команда `/close`
+Адресованный боту текст обрабатывает назначенный агент. Команду `/work Проверь статус заявки` может вызвать администратор работы. Агент выбирает настроенного исполнителя A2A, а шлюз добавляет зашифрованные credentials этого чата при отправке поручения. Команда `/close`
 переводит запрос в `closed` и блокирует последующие выдачи секрета, в том числе при
 повторах. Зашифрованные креды остаются в БД. Внешняя система отзывает токен, в том
 числе для уже запущенных ранов.

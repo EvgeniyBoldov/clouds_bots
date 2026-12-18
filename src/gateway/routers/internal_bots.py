@@ -18,6 +18,7 @@ from ..backend.models import (
 from ..bots.base import message_command
 from ..schemas import BotTestMessageRequest, InternalBotAccessRequest, InternalBotRequest
 from ..security import authorized
+from ..services.bots import set_bot_slug
 from ..services.internal_bots import (
     internal_bot_info,
     require_test_chat,
@@ -52,6 +53,7 @@ async def create_internal_bot(req: InternalBotRequest):
         record = InternalBot(botx_id=req.botx_id, accesses=[])
         update_internal_settings(record, req)
         await update_internal_bot_system(session, record, req)
+        await set_bot_slug(session, record, req.slug)
         session.add(record)
         await session.flush()
         await update_internal_bot_agent(session, record, req)
@@ -70,6 +72,7 @@ async def update_internal_bot(internal_bot_id: uuid.UUID, req: InternalBotReques
         record = await session.get(InternalBot, internal_bot_id, with_for_update=True)
         if not record:
             raise HTTPException(404, "Internal bot not found")
+        await set_bot_slug(session, record, req.slug)
         update_internal_settings(record, req)
         await update_internal_bot_system(session, record, req)
         if change_connection:

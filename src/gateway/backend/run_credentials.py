@@ -127,8 +127,8 @@ async def _run_credentials_for_task(
         "work_request_id": task.work_request_id, "a2a_integration_id": client.system.id,
     }
     if task.work_request_id is not None:
-        entries = await credentials_for_submission(session_factory, task, client.system.id, client.url)
-        if (
+        entries = await credentials_for_submission(session_factory, task)
+        if entries is not None and (
             client.system.auth_type != "bearer" or not client.system.token
             or not client.url.startswith("https://") or not client.system.effective_verify_tls
         ):

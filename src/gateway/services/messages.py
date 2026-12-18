@@ -4,6 +4,7 @@ import uuid
 
 from fastapi import HTTPException
 from sqlalchemy import delete, or_, select
+from sqlalchemy.orm import raiseload
 
 from .. import db
 from ..backend.agent_events import conversation_key
@@ -14,10 +15,12 @@ from ..backend.integrations import HandlerRequest
 from ..backend.models import (
     AgentConversation,
     Bot,
+    BotSystemAccess,
     BotTestChat,
     Chat,
     ChatHistoryReset,
     InboundEvent,
+    InternalBot,
     Job,
     KopatychRun,
     Message,
@@ -115,6 +118,38 @@ async def clear_chat_history(request: HandlerRequest) -> str:
     return confirmation
 
 
+async def has_system_link(session, token: NotificationToken, internal_bot_id: uuid.UUID) -> bool:
+    if token.bot_id is not None:
+        return False
+    return (await session.scalar(select(BotSystemAccess.id).where(
+        BotSystemAccess.internal_bot_id == internal_bot_id,
+        BotSystemAccess.system_id == token.integration_id,
+        BotSystemAccess.enabled,
+    ))) is not None
+
+
+async def resolve_internal_target(session, token: NotificationToken | None, slug: str) -> InternalBot:
+    if token and token.bot_id is not None:
+        raise HTTPException(403, "Use a system-wide API key with bot_slug")
+    internal = await session.scalar(
+        select(InternalBot).options(raiseload(InternalBot.accesses)).where(InternalBot.slug == slug),
+    )
+    if internal is None:
+        raise HTTPException(404, "Internal bot not found")
+    if token and not await has_system_link(session, token, internal.id):
+        raise HTTPException(403, "External system is not linked to the internal bot")
+    return internal
+
+
+async def require_botx(session, bot_id: uuid.UUID | None) -> Bot:
+    if bot_id is None:
+        raise HTTPException(409, "Internal bot has no BotX connection")
+    bot = await session.get(Bot, bot_id)
+    if bot is None or not bot.enabled or not bot.cts_url or not bot.secret_key:
+        raise HTTPException(409, "BotX connection is disabled or incomplete")
+    return bot
+
+
 async def allows_notification(
     session,
     token: NotificationToken,
@@ -157,11 +192,20 @@ async def enqueue_message(req: SendMessageRequest, token: NotificationToken | No
     """
     async with db.Session.begin() as session:
         recipient_huid = req.user_huid
+        internal = None
+        bot_id = req.bot_id
+        if req.bot_slug is not None:
+            internal = await resolve_internal_target(session, token, req.bot_slug)
+            bot_id = (await require_botx(session, internal.botx_id)).id
+        elif req.botx_slug is not None:
+            bot_id = await session.scalar(select(Bot.id).where(Bot.slug == req.botx_slug))
+            if bot_id is None:
+                raise HTTPException(404, "BotX connection not found")
         if req.run_id is not None:
             if token is None:
                 raise HTTPException(401, "Integration token required")
             run = await authorize_run(session, token, req.run_id)
-            if req.bot_id is not None and req.bot_id != run.bot_id:
+            if bot_id is not None and bot_id != run.bot_id:
                 raise HTTPException(403, "bot_id does not match the assignment's bot")
             bot_id = run.bot_id
             # Уведомление по поручению уходит его автору в личный чат с ботом.
@@ -169,20 +213,22 @@ async def enqueue_message(req: SendMessageRequest, token: NotificationToken | No
                 recipient_huid = uuid.UUID(run.sender_id)
             except ValueError as exc:
                 raise HTTPException(409, "Assignment has no valid author HUID") from exc
-        else:
-            bot_id = req.bot_id or (token.bot_id if token else None)
         user_targeted = req.email is not None or recipient_huid is not None
+        if bot_id is None and token is not None:
+            bot_id = token.bot_id
         if bot_id is None:
             raise HTTPException(
-                422, "bot_id is required unless the token is scoped to a BotX route"
+                422, "Specify bot_slug or botx_slug"
             )
-        if token and not await allows_notification(
+        if token and internal is None and not await allows_notification(
             session, token, bot_id, req.chat_id, user_targeted=user_targeted,
         ):
             raise HTTPException(403, "System is not authorized to send to this BotX and chat")
         record = await session.get(Bot, bot_id)
-        if not record or not record.enabled or not record.cts_url or not record.secret_key:
-            raise HTTPException(404, "Bot not found or not connected")
+        if record is None:
+            raise HTTPException(404, "BotX connection not found")
+        if not record.enabled or not record.cts_url or not record.secret_key:
+            raise HTTPException(409 if req.botx_slug else 404, "BotX connection is disabled or incomplete")
         if req.chat_id is not None:
             chat_type = await session.scalar(select(Chat.chat_type).where(
                 Chat.bot_id == bot_id, Chat.chat_id == req.chat_id,
@@ -211,6 +257,8 @@ async def enqueue_message(req: SendMessageRequest, token: NotificationToken | No
         else:
             target_chat_id = req.chat_id
         payload = {"text": req.text, "kind": "notification"}
+        if internal:
+            payload["internal_bot_id"] = str(internal.id)
         if req.run_id is not None:
             payload["run_id"] = str(req.run_id)
         if recipient_huid is not None:

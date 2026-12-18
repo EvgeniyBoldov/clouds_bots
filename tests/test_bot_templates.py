@@ -1,4 +1,5 @@
 import asyncio
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
@@ -314,6 +315,8 @@ async def test_queued_example_routes_all_text_hooks_and_hides_legacy_credentials
 
     original = ExampleBot.on_group_message
     monkeypatch.setattr(ExampleBot, "on_group_message", check_group_hook)
+    submit = AsyncMock(return_value="Ответ агента")
+    monkeypatch.setattr(ExampleBot, "submit_agent_message", submit)
     bot = InternalBot(
         id=UUID("123e4567-e89b-12d3-a456-426655440003"),
         name="Example",
@@ -335,16 +338,13 @@ async def test_queued_example_routes_all_text_hooks_and_hides_legacy_credentials
     assert await dispatch.dispatch_internal_bot_message(
         bot, replace(message, text="обычный текст"), session=None,
     ) == ""
-    assert "вижу упоминание" in (await dispatch.dispatch_internal_bot_message(
-        bot, replace(message, metadata={"is_mentioned": True}), session=None,
-    )).lower()
-    assert "вижу ответ" in (await dispatch.dispatch_internal_bot_message(
-        bot, replace(message, metadata={"is_reply_to_bot": True, "is_mentioned": True}),
-        session=None,
-    )).lower()
-    assert "/ask" in await dispatch.dispatch_internal_bot_message(
-        bot, replace(message, chat_type="personal"), session=None,
-    )
+    for addressed in (
+        replace(message, metadata={"is_mentioned": True}),
+        replace(message, metadata={"is_reply_to_bot": True, "is_mentioned": True}),
+        replace(message, chat_type="personal"),
+    ):
+        assert await dispatch.dispatch_internal_bot_message(bot, addressed, session=None) == "Ответ агента"
+    assert submit.await_count == 3
     assert await dispatch.dispatch_internal_bot_message(
         bot, replace(message, text="/unknown"), session=None,
     ) == ""
@@ -421,9 +421,10 @@ def test_change_management_requires_admin_and_delegates_work(monkeypatch):
     assert asyncio.run(bot.dispatch(request("/work поручение", "/work"))).text is None
     assert submit.await_args.kwargs["text"] == "поручение"
 
-    submit.reset_mock()
+    agent = AsyncMock(return_value=None)
+    monkeypatch.setattr(ChangeManagementBot, "submit_agent_message", agent)
     from dataclasses import replace
 
     personal = replace(request("просто текст"), chat_type="personal")
     assert asyncio.run(bot.dispatch(personal)).text is None
-    submit.assert_awaited_once()
+    agent.assert_awaited_once_with(personal)

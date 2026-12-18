@@ -194,18 +194,15 @@ def test_close_work_delegates_to_the_template_policy():
 
 def test_text_hooks():
     bot = ExampleBot()
-    assert "пример: пинг" not in dispatch(
-        bot, request("пример: пинг"),
-    ).text
-    assert dispatch(bot, request("пример: пинг")).text == (
-        "Пример получил обычное сообщение группы."
-    )
+    bot.submit_agent_message = AsyncMock(return_value="Ответ агента")
+    assert dispatch(bot, request("пример: пинг")).text == "Пример получил обычное сообщение группы."
     assert dispatch(bot, request("что-то")).text is None
-    assert "упоминание" in dispatch(
-        bot, request("привет", metadata={"is_mentioned": True}),
-    ).text.lower()
-    assert "ответ" in dispatch(
-        bot, request("привет", metadata={"is_reply_to_bot": True}),
-    ).text.lower()
-    personal = replace(request("просто текст"), chat_type="personal")
-    assert "/help" in dispatch(bot, personal).text
+    bot.submit_agent_message.assert_not_awaited()
+    addressed = [
+        request("привет", metadata={"is_mentioned": True}),
+        request("привет", metadata={"is_reply_to_bot": True}),
+        replace(request("просто текст"), chat_type="personal"),
+    ]
+    for message in addressed:
+        assert dispatch(bot, message).text == "Ответ агента"
+    assert bot.submit_agent_message.await_count == len(addressed)

@@ -53,6 +53,7 @@ class BotXCreateRequest(BaseModel):
     bot_id: uuid.UUID
     cts_url: AnyHttpUrl
     secret_key: str = Field(min_length=1, max_length=4096)
+    slug: str | None = Field(default=None, pattern=EXTERNAL_SLUG_PATTERN)
     name: str = Field(min_length=1, max_length=200)
 
 
@@ -94,6 +95,7 @@ class InternalBotAccessRequest(BaseModel):
 class InternalBotRequest(InternalBotAccessRequest):
     a2a_confirmation_enabled: bool | None = None
     a2a_input_enabled: bool | None = None
+    slug: str | None = Field(default=None, pattern=EXTERNAL_SLUG_PATTERN)
     name: str = Field(min_length=1, max_length=200)
     template_id: str = Field(min_length=1, max_length=64)
     groups_enabled: bool = True
@@ -176,6 +178,7 @@ class BotXBindingRequest(BaseModel):
 
 class BotXUpdateRequest(BaseModel):
     internal_bot_id: uuid.UUID | None = None
+    slug: str | None = Field(default=None, pattern=EXTERNAL_SLUG_PATTERN)
     name: str = Field(min_length=1, max_length=200)
     cts_url: AnyHttpUrl | None = None
     secret_key: str | None = Field(default=None, min_length=1, max_length=4096)
@@ -259,7 +262,7 @@ class NotificationIntegrationRequest(BaseModel):
 
 
 class IntegrationTokenRequest(BaseModel):
-    bot_id: uuid.UUID | None = None
+    model_config = ConfigDict(extra="forbid")
     purpose: Literal["notification"] = "notification"
 
 
@@ -276,6 +279,8 @@ class MessageContent(BaseModel):
 
 class SendMessageRequest(MessageContent):
     bot_id: uuid.UUID | None = None
+    bot_slug: str | None = Field(default=None, pattern=EXTERNAL_SLUG_PATTERN)
+    botx_slug: str | None = Field(default=None, pattern=EXTERNAL_SLUG_PATTERN)
     run_id: uuid.UUID | None = None
     chat_id: uuid.UUID | None = None
     user_huid: uuid.UUID | None = None
@@ -283,6 +288,8 @@ class SendMessageRequest(MessageContent):
 
     @model_validator(mode="after")
     def validate_recipient(self) -> "SendMessageRequest":
+        if sum(value is not None for value in (self.bot_id, self.bot_slug, self.botx_slug)) > 1:
+            raise ValueError("Specify only one of bot_slug, botx_slug or bot_id")
         targets = (self.chat_id, self.run_id, self.user_huid, self.email)
         if sum(target is not None for target in targets) != 1:
             raise ValueError("Specify exactly one of chat_id, run_id, user_huid or email")
@@ -328,9 +335,9 @@ class ChatMemberRequest(BaseModel):
 
 
 class CreateChatRequest(BaseModel):
-    chat_name: str = Field(min_length=1, max_length=200)
-    # Accepted for compatibility; must match the token's BotX route when given.
     bot_id: uuid.UUID | None = None
+    chat_name: str = Field(min_length=1, max_length=200)
+    bot_slug: str | None = Field(default=None, pattern=EXTERNAL_SLUG_PATTERN)
     users: list[ChatMemberRequest] = Field(min_length=1, max_length=100)
 
     @field_validator("chat_name")
@@ -379,10 +386,18 @@ class WorkCredentialInput(BaseModel):
     payload: dict = Field(repr=False)
 
 
-class StartWorkRequest(CreateChatRequest):
+class StartWorkRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    a2a_system_slug: str | None = Field(default=None, pattern=EXTERNAL_SLUG_PATTERN)
+    bot_slug: str = Field(pattern=EXTERNAL_SLUG_PATTERN)
+    chat_name: str = Field(min_length=1, max_length=200)
+    users: list[ChatMemberRequest] = Field(min_length=1, max_length=100)
     launch_key: str = Field(min_length=1, max_length=255)
     external_id: str = Field(min_length=1, max_length=255)
-    credentials: list[WorkCredentialInput] = Field(min_length=1, max_length=16, repr=False)
+    credentials: list[WorkCredentialInput] = Field(default_factory=list, max_length=16, repr=False)
+
+    @model_validator(mode="after")
+    def validate_chat(self) -> "StartWorkRequest":
+        chat = CreateChatRequest(chat_name=self.chat_name, users=self.users)
+        self.chat_name = chat.chat_name
+        return self

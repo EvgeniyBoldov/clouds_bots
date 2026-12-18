@@ -3057,13 +3057,14 @@ async def test_external_work_scopes_a2a_credentials_and_blocks_queued_retry_afte
         session.add(NotificationRoute(integration_id=system.id, bot_id=world.bot_id, chat_ids=[]))
         await session.flush()
         session.add(NotificationToken(
-            integration_id=system.id, bot_id=world.bot_id, digest=main.notification_token_digest(api_key),
+            integration_id=system.id, digest=main.notification_token_digest(api_key),
             prefix="ntf_work",
         ))
 
     world.internal.template_id = template_id
     raw_token = "temporary-work-token"
     body = {
+        "bot_slug": world.internal.slug,
         "launch_key": "launch-1", "external_id": "CHG-42", "chat_name": "Работы CHG-42",
         "users": [{"mail": "admin@example.org", "role": "admin"}, {"mail": "member@example.org"}],
         "credentials": [{
@@ -3102,6 +3103,19 @@ async def test_external_work_scopes_a2a_credentials_and_blocks_queued_retry_afte
                 await worker
         assert status["status"] == "active" and status["chat_id"] == str(world.chat_a)
 
+        async with world.sessions.begin() as session:
+            agent = await session.get(Agent, world.agent_id)
+            target = ExternalA2AAgent(
+                integration_id=world.system_id, name="Work executor",
+                slug="work-executor", description="Executes work tasks",
+            )
+            session.add(target)
+            await session.flush()
+            target_id = target.id
+            agent.planner_system_id = None
+            agent.a2a_targets_configured = True
+            session.add(AgentA2ATarget(agent_id=agent.id, target_id=target_id))
+
         async def command_from(user, text):
             return await dispatch.dispatch_queued_message(world.internal, world.bot_id, world.chat_a, {
                 "kind": "message", "is_group": True, "sender_id": user,
@@ -3109,14 +3123,18 @@ async def test_external_work_scopes_a2a_credentials_and_blocks_queued_retry_afte
             })
 
         assert "нет права" in await command_from(world.user_b, "/work Измени заявку")
-        assert await command_from(world.user_a, "/work Проверь заявку") == ""
+        assert await dispatch.dispatch_queued_message(world.internal, world.bot_id, world.chat_a, {
+            "kind": "message", "is_group": True, "is_mentioned": True,
+            "sender_id": world.user_b, "message_id": str(uuid4()), "text": "Проверь заявку",
+        }) == ""
         llm = ScriptedLLM(
-            {"task": {"text": "Проверь заявку"}},
-            {"task": {"text": "Измени заявку"}},
+            {"task": {"text": "Проверь заявку", "target": target_id}},
+            {"task": {"text": "Измени заявку", "target": target_id}},
         )
         await process(world, llm, world.botx)
         first = world.portal.requests[0]
         assert llm.envelope(0)["work"] == {"external_id": "CHG-42", "status": "active"}
+        assert first["agent"] == "work-executor"
         assert first["data"]["referenced_context"]["external_id"] == "CHG-42"
         assert world.portal.run_credentials[0]["credentials"][0]["payload"] == {"token": raw_token}
         assert raw_token not in json.dumps(first)
@@ -3384,8 +3402,7 @@ async def test_work_request_retries_before_creation_and_records_its_outcome(worl
     monkeypatch.setattr(botx_client, "BotXClient", CTS)
     async with world.sessions.begin() as session:
         work = WorkRequest(integration_id=world.system_id, internal_bot_id=world.internal.id, bot_id=world.bot_id,
-                           launch_key="test", external_id="test", a2a_system_id=world.system_id,
-                           a2a_url="https://portal.test", parameters={}, credentials="test")
+                           launch_key="test", external_id="test", parameters={}, credentials="test")
         session.add(work)
         await session.flush()
         session.add(Job(bot_id=world.bot_id, chat_id=work.id, payload={
@@ -3683,8 +3700,7 @@ async def test_worker_restart_cascades_uncertain_to_work_request(world, monkeypa
     """Recovery parks a create_chat job and marks its WorkRequest uncertain."""
     async with world.sessions.begin() as session:
         work = WorkRequest(integration_id=world.system_id, internal_bot_id=world.internal.id, bot_id=world.bot_id,
-                           launch_key=f"recovery-{marker}", external_id="recovery", a2a_system_id=world.system_id,
-                           a2a_url="https://portal.test", parameters={}, credentials="test")
+                           launch_key=f"recovery-{marker}", external_id="recovery", parameters={}, credentials="test")
         session.add(work)
         await session.flush()
         payload = {"kind": "create_chat", "request": {"chat_name": "Work", "users": []},

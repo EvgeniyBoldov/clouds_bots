@@ -19,8 +19,8 @@ async def find_chat_work(session, bot_id: UUID, chat_id: UUID) -> WorkRequest | 
 
 
 async def credentials_for_submission(
-    session_factory, task: AgentTask, system_id: int, url: str,
-) -> list[dict]:
+    session_factory, task: AgentTask,
+) -> list[dict] | None:
     async with session_factory.begin() as session:
         work = await session.get(
             WorkRequest, task.work_request_id,
@@ -31,8 +31,8 @@ async def credentials_for_submission(
             or work.internal_bot_id != task.internal_bot_id or work.chat_id != task.chat_id
         ):
             raise RunCredentialError("Работы завершены или недоступны.")
-        if (work.a2a_system_id, work.a2a_url) != (system_id, url):
-            raise RunCredentialError("Подключение A2A не разрешено для этих работ.")
+        if work.credentials is None:
+            return None
         try:
             if not work.credentials.startswith(secrets.PREFIX):
                 raise ValueError("Invalid encrypted storage")
